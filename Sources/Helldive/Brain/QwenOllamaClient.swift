@@ -589,8 +589,9 @@ public actor QwenOllamaClient {
                 formatJSON: true
             )
             let pt = try parseJSON(PointJSON.self, from: result.content)
+            let targetShort = String(targetDescription.prefix(40))
             if pt.found == false {
-                DiagnosticsLog.log(String(format: "FOVEATED_REFINE skipped (found=false) %.0fms target=\"%@\"", result.metrics.totalMs, targetDescription.prefix(40)))
+                DiagnosticsLog.log(String(format: "FOVEATED_REFINE skipped (found=false) %.0fms target=\"%@\"", result.metrics.totalMs, targetShort))
                 return nil
             }
             var px = pt.x, py = pt.y
@@ -604,12 +605,12 @@ public actor QwenOllamaClient {
                 let shiftY = refined.y - rough.y
                 let dist = hypot(shiftX, shiftY)
                 if dist > 175.0 {
-                    DiagnosticsLog.log(String(format: "FOVEATED_REFINE rejected (shift=%.0fpt > 175pt) target=\"%@\"", dist, targetDescription.prefix(40)))
+                    DiagnosticsLog.log(String(format: "FOVEATED_REFINE rejected (shift=%.0fpt > 175pt) target=\"%@\"", dist, targetShort))
                     return nil
                 }
-                DiagnosticsLog.log(String(format: "FOVEATED_REFINE %.0fms target=\"%@\" cropPx=(%.0f,%.0f)/%d shift=(%+.0f,%+.0f)pt", result.metrics.totalMs, targetDescription.prefix(40), px, py, cropPixelSize, shiftX, shiftY))
+                DiagnosticsLog.log(String(format: "FOVEATED_REFINE %.0fms target=\"%@\" cropPx=(%.0f,%.0f)/%d shift=(%+.0f,%+.0f)pt", result.metrics.totalMs, targetShort, px, py, cropPixelSize, shiftX, shiftY))
             } else {
-                DiagnosticsLog.log(String(format: "FOVEATED_REFINE %.0fms target=\"%@\" cropPx=(%.0f,%.0f)/%d -> quartz=(%.0f,%.0f)", result.metrics.totalMs, targetDescription.prefix(40), px, py, cropPixelSize, qx, qy))
+                DiagnosticsLog.log(String(format: "FOVEATED_REFINE %.0fms target=\"%@\" cropPx=(%.0f,%.0f)/%d -> quartz=(%.0f,%.0f)", result.metrics.totalMs, targetShort, px, py, cropPixelSize, qx, qy))
             }
             return refined
         } catch {
