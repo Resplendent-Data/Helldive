@@ -458,9 +458,10 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                 return "Dry-run keys: [\(chain.joined(separator: " → "))]"
             }
             if !chain.isEmpty {
-                await executeKeyChain(chain)
+                let report = await executeKeyChain(chain)
+                return report
             }
-            return "Keys: [\(chain.joined(separator: " → "))]"
+            return "Keys: []"
 
         case .scroll:
             let dir = (decision.scrollDirection ?? "").lowercased()
@@ -847,35 +848,115 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         }
     }
 
-    /// Executes a fast sequence of hotkeys/chords and inline `type:...` entries (abortable between every step!).
+    /// Executes a fast sequence of hotkeys/chords and inline text entries (abortable between every step!).
+    /// Automatically types unprefixed text strings (e.g. `"Office 53 Calle Palmeras"`, `"00901"`) when they are not
+    /// recognized key/hotkey names, and returns an honest report of everything executed (or any unmapped shortcuts).
     @MainActor
-    private func executeKeyChain(_ steps: [String]) async {
+    @discardableResult
+    private func executeKeyChain(_ steps: [String]) async -> String {
+        var executed: [String] = []
+        var unmapped: [String] = []
         for (idx, step) in steps.enumerated() {
-            if isAbortRequested { return }
+            if isAbortRequested { break }
             let trimmed = step.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            if trimmed.lowercased().hasPrefix("type:") {
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("type:") {
                 let text = String(trimmed.dropFirst(5))
                 if !text.isEmpty {
                     postUnicodeString(text)
+                    executed.append("typed:\"\(text.prefix(24))\"")
                 }
-            } else if trimmed.lowercased().hasPrefix("wait:") {
+            } else if lower.hasPrefix("wait:") {
                 let ms = UInt64(Double(trimmed.dropFirst(5)) ?? 150)
                 try? await Task.sleep(nanoseconds: min(ms, 2000) * 1_000_000)
-            } else {
+                executed.append("wait:\(ms)ms")
+            } else if postMediaKeyIfMatched(lower) {
+                executed.append(trimmed)
+            } else if canResolveKeyChord(trimmed) {
                 postKeyChord(trimmed)
+                executed.append(trimmed)
+            } else if !Self.looksLikeModifierChord(lower) && !Self.looksLikeSpecialKeyIdentifier(lower) {
+                // Model passed plain text inside `keys` (e.g. ["Office 53 Calle Palmeras", "tab", "00901"]) — type it faithfully!
+                postUnicodeString(trimmed)
+                executed.append("typed:\"\(trimmed.prefix(24))\"")
+            } else {
+                DiagnosticsLog.log("KEY_UNMAPPED chord=\(trimmed)")
+                unmapped.append(trimmed)
             }
             if idx + 1 < steps.count {
-                let curLower = trimmed.lowercased()
-                let nextIsType = steps[idx + 1].trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("type:")
+                let nextTrimmed = steps[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                let nextLower = nextTrimmed.lowercased()
+                let nextIsType = nextLower.hasPrefix("type:") || (!canResolveKeyChord(nextTrimmed) && !Self.looksLikeModifierChord(nextLower))
                 let pauseNs: UInt64 = {
-                    if curLower == "cmd+t" || curLower == "cmd+n" { return 260_000_000 }
-                    if nextIsType { return 160_000_000 }
+                    if lower == "cmd+t" || lower == "cmd+n" { return 260_000_000 }
+                    if nextIsType { return 140_000_000 }
                     return 85_000_000
                 }()
                 try? await Task.sleep(nanoseconds: pauseNs)
             }
         }
+        var summary = "Keys: [\(executed.joined(separator: " → "))]"
+        if !unmapped.isEmpty {
+            summary += " (UNMAPPED/SKIPPED: [\(unmapped.joined(separator: ", "))])"
+        }
+        return summary
+    }
+
+    private static func looksLikeModifierChord(_ lower: String) -> Bool {
+        let prefixes = ["cmd+", "command+", "ctrl+", "control+", "opt+", "option+", "alt+", "shift+"]
+        return prefixes.contains(where: { lower.hasPrefix($0) })
+    }
+
+    private static func looksLikeSpecialKeyIdentifier(_ lower: String) -> Bool {
+        lower.contains("_") && !lower.contains(" ") && (lower.hasPrefix("audio_") || lower.hasPrefix("media_") || lower.hasPrefix("key_"))
+    }
+
+    private func canResolveKeyChord(_ chord: String) -> Bool {
+        let parts = chord.lowercased().split(separator: "+").map(String.init)
+        guard !parts.isEmpty else { return false }
+        let knownMods: Set<String> = ["cmd", "command", "shift", "opt", "option", "alt", "ctrl", "control"]
+        for mod in parts.dropLast() {
+            if !knownMods.contains(mod) { return false }
+        }
+        let keyName = parts.last ?? ""
+        return virtualKeyCode(for: keyName) != nil
+    }
+
+    /// Fires genuine macOS HID media keys (`NX_KEYTYPE_*`) for volume & playback controls.
+    private func postMediaKeyIfMatched(_ lower: String) -> Bool {
+        let keyType: Int32? = {
+            switch lower {
+            case "volume_up", "audio_volume_up", "vol_up", "sound_up": return 0      // NX_KEYTYPE_SOUND_UP
+            case "volume_down", "audio_volume_down", "vol_down", "sound_down": return 1 // NX_KEYTYPE_SOUND_DOWN
+            case "mute", "audio_mute", "volume_mute": return 7                       // NX_KEYTYPE_MUTE
+            case "play", "pause", "play_pause", "media_play_pause", "audio_play": return 16 // NX_KEYTYPE_PLAY
+            case "next", "next_track", "media_next", "audio_next": return 17         // NX_KEYTYPE_NEXT
+            case "previous", "prev", "prev_track", "previous_track", "media_prev": return 18 // NX_KEYTYPE_PREVIOUS
+            default: return nil
+            }
+        }()
+        guard let kt = keyType else { return false }
+        for isDown in [true, false] {
+            let flags = NSEvent.ModifierFlags(rawValue: isDown ? 0xa00 : 0xb00)
+            let data1 = Int((Int32(kt) << 16) | (isDown ? 0x0a00 : 0x0b00))
+            if let ev = NSEvent.otherEvent(
+                with: .systemDefined,
+                location: .zero,
+                modifierFlags: flags,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 8,
+                data1: data1,
+                data2: -1
+            )?.cgEvent {
+                ev.setIntegerValueField(.eventSourceUserData, value: Self.helldiveEventMagic)
+                ev.post(tap: .cghidEventTap)
+            }
+            if isDown { usleep(15_000) }
+        }
+        return true
     }
 
     private func postKeyChord(_ chord: String) {

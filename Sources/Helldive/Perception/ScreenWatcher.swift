@@ -398,7 +398,9 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
     /// `~/Library/Logs/Helldive-last-frame.jpg` so you can always inspect literally what Helldive saw.
     public func captureActiveWindowSnapshot(
         windowFrame: CGRect?,
-        overrideRegionQuartz: CGRect? = nil
+        overrideRegionQuartz: CGRect? = nil,
+        maxWidthOverride: CGFloat? = nil,
+        patchAlignOverride: CGFloat? = nil
     ) -> ScreenFrameSnapshot? {
         captureQueue.sync {
             guard let pb = self.latestPixelBuffer, let fullDisp = self.latestDisplay else {
@@ -476,9 +478,13 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                     CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.85
                 ]
 
-                // Exact multiple-of-40 dimensions (ZERO black padding in Inkling2ImageProcessor!).
-                // For smaller windows (like 970px Chess) or zoomed regions, scale cleanly up to 1040-1280px for sharp detail.
-                let maxTargetW = isZoomedRegion ? regionZoomTargetWidth : activeWindowLLMMaxWidth
+                // Compute target dimensions:
+                // - Cloud VLMs use exact aspect-preserving even dimensions up to `maxWidthOverride` (e.g. 1680px) so tiny
+                //   form inputs and vertical browser tabs stay crisp with ZERO vertical squash!
+                // - Local Inkling-2-Mini keeps 40px-aligned 1280px targets for zero black padding in Inkling2ImageProcessor.
+                let align = max(2.0, patchAlignOverride ?? patchAlign)
+                let baseMaxW = maxWidthOverride ?? activeWindowLLMMaxWidth
+                let maxTargetW = isZoomedRegion ? max(regionZoomTargetWidth, min(baseMaxW, 1280)) : baseMaxW
                 let rawScale: CGFloat = {
                     if pxW > maxTargetW {
                         return maxTargetW / pxW
@@ -488,8 +494,8 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                     }
                     return 1.0
                 }()
-                let llmW = max(Int(patchAlign), Int(((pxW * rawScale) / patchAlign).rounded()) * Int(patchAlign))
-                let llmH = max(Int(patchAlign), Int(((pxH * rawScale) / patchAlign).rounded()) * Int(patchAlign))
+                let llmW = max(Int(align), Int(((pxW * rawScale) / align).rounded()) * Int(align))
+                let llmH = max(Int(align), Int(((pxH * rawScale) / align).rounded()) * Int(align))
                 let sx = CGFloat(llmW) / pxW
                 let sy = CGFloat(llmH) / pxH
                 let llmCI = croppedCI

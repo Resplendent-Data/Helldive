@@ -405,6 +405,7 @@ public actor QwenOllamaClient {
         let effort = (!isCloudBackend && harnessContext.reasoningEffort == "max") ? "high" : harnessContext.reasoningEffort
         let maxTokens = isCloudBackend ? 8192 : 2048
         var result: StreamResult
+        var preservedThinking = ""
         do {
             result = try await streamChat(
                 messages: messages,
@@ -416,20 +417,36 @@ public actor QwenOllamaClient {
                 onThinkingUpdate: onThinkingUpdate
             )
             if result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                preservedThinking = result.thinking.trimmingCharacters(in: .whitespacesAndNewlines)
+                DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] empty content (finish=\(result.finishReason) rc=\(preservedThinking.count)) -> finalizing JSON WITH preserved reasoning!")
                 throw ThinkingSpiralError.emptyContent
             }
         } catch is ThinkingSpiralError {
-            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] empty content -> direct JSON recovery (effort=none)!")
             onThinkingUpdate?("Finalizing decision…")
-            result = try await streamChat(
-                messages: messages,
+            var recoveryMessages = messages
+            if !preservedThinking.isEmpty {
+                let snippet = preservedThinking.count > 3000
+                    ? "…" + String(preservedThinking.suffix(3000))
+                    : preservedThinking
+                recoveryMessages.append([
+                    "role": "user",
+                    "content": "Your reasoning for this turn:\n\(snippet)\n\nNow output ONLY the single valid JSON action object based on your reasoning above.",
+                ])
+            }
+            var rec = try await streamChat(
+                messages: recoveryMessages,
                 reasoningEffort: "none",
                 thinkingBudget: nil,
-                maxTokens: 320,
+                maxTokens: 420,
                 formatJSON: true,
                 maxThinkingChars: 0,
                 onThinkingUpdate: nil
             )
+            if rec.thinking.isEmpty && !preservedThinking.isEmpty {
+                rec.thinking = preservedThinking
+                rec.metrics.thinkingChars = preservedThinking.count
+            }
+            result = rec
         }
         result.metrics.usedVisionCache = result.cachedTokens > 250
 
@@ -643,6 +660,7 @@ public actor QwenOllamaClient {
     private struct StreamResult {
         var content: String
         var thinking: String
+        var finishReason: String
         var cachedTokens: Int
         var metrics: LatencyMetrics
     }
@@ -700,6 +718,7 @@ public actor QwenOllamaClient {
         var ttftMs: Double?
         var content = ""
         var thinking = ""
+        var finishReason = "unknown"
         var lastSnippetEmit = 0.0
         var promptTokens = 0
         var cachedTokens = 0
@@ -727,31 +746,35 @@ public actor QwenOllamaClient {
                 }
 
                 if let choices = obj["choices"] as? [[String: Any]],
-                   let first = choices.first,
-                   let delta = first["delta"] as? [String: Any] {
-                    let th = (delta["reasoning_content"] as? String)
-                        ?? (delta["reasoning"] as? String)
-                        ?? ""
-                    let ct = (delta["content"] as? String) ?? ""
-                    if ttftMs == nil, (!th.isEmpty || !ct.isEmpty) {
-                        ttftMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                   let first = choices.first {
+                    if let fr = first["finish_reason"] as? String, !fr.isEmpty {
+                        finishReason = fr
                     }
-                    if !th.isEmpty {
-                        thinking.append(th)
-                        if maxThinkingChars > 0 && content.isEmpty && thinking.count > maxThinkingChars {
-                            throw ThinkingSpiralError.exceededThinkingBudget
+                    if let delta = first["delta"] as? [String: Any] {
+                        let th = (delta["reasoning_content"] as? String)
+                            ?? (delta["reasoning"] as? String)
+                            ?? ""
+                        let ct = (delta["content"] as? String) ?? ""
+                        if ttftMs == nil, (!th.isEmpty || !ct.isEmpty) {
+                            ttftMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                         }
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if let cb = onThinkingUpdate, now - lastSnippetEmit >= 0.45 {
-                            lastSnippetEmit = now
-                            let snippet = Self.extractLiveThinkingSnippet(from: thinking)
-                            if !snippet.isEmpty {
-                                cb(snippet)
+                        if !th.isEmpty {
+                            thinking.append(th)
+                            if maxThinkingChars > 0 && content.isEmpty && thinking.count > maxThinkingChars {
+                                throw ThinkingSpiralError.exceededThinkingBudget
+                            }
+                            let now = CFAbsoluteTimeGetCurrent()
+                            if let cb = onThinkingUpdate, now - lastSnippetEmit >= 0.45 {
+                                lastSnippetEmit = now
+                                let snippet = Self.extractLiveThinkingSnippet(from: thinking)
+                                if !snippet.isEmpty {
+                                    cb(snippet)
+                                }
                             }
                         }
-                    }
-                    if !ct.isEmpty {
-                        content.append(ct)
+                        if !ct.isEmpty {
+                            content.append(ct)
+                        }
                     }
                 }
             }
@@ -773,7 +796,7 @@ public actor QwenOllamaClient {
             thinkingChars: thinking.count,
             usedVisionCache: cachedTokens > 400
         )
-        return StreamResult(content: content, thinking: thinking, cachedTokens: cachedTokens, metrics: metrics)
+        return StreamResult(content: content, thinking: thinking, finishReason: finishReason, cachedTokens: cachedTokens, metrics: metrics)
     }
 
     /// Extracts a clean, human-readable 1-line phrase from streaming `reasoning_content` for the live top pill.

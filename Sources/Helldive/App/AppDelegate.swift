@@ -731,9 +731,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 let captureRegion: CGRect? = captureFullScreen ? nil : session.activeInspectRegionQuartz
                 session.useFullScreenNextStep = false
 
+                let captureMaxW: CGFloat? = brainConfig.isCloud ? 1680.0 : nil
+                let captureAlign: CGFloat? = brainConfig.isCloud ? 2.0 : nil
                 guard let curFrame = screenWatcher.captureActiveWindowSnapshot(
                     windowFrame: captureWindowFrame,
-                    overrideRegionQuartz: captureRegion
+                    overrideRegionQuartz: captureRegion,
+                    maxWidthOverride: captureMaxW,
+                    patchAlignOverride: captureAlign
                 ) else {
                     DiagnosticsLog.log("BLOCKED cmd=\(command) — no screen frame available (Screen Recording permission missing)")
                     telemetry.mode = .error
@@ -1304,7 +1308,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             changeDesc = String(format: "visual change detected (global=%.3f, local=%.3f)", diff, localDiff)
                         }
                         let titleNote = settleRes.titleChanged ? ", window title changed" : ""
-                        return "Executed \(decision.action.rawValue) (\(actionSummary)): \(changeDesc)\(titleNote), settled in \(settleRes.waitedMs)ms."
+                        let detail = (decision.action == .key || decision.action == .type) ? execReport : actionSummary
+                        return "Executed \(decision.action.rawValue) (\(detail)): \(changeDesc)\(titleNote), settled in \(settleRes.waitedMs)ms."
                     }()
 
                     session.appendTurn(
