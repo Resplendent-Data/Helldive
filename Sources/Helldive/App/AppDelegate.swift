@@ -28,6 +28,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dryRunMenuItem: NSMenuItem?
     private var hudMenuItem: NSMenuItem?
     private var debugMaskMenuItem: NSMenuItem?
+    private var brainModeMenuItem: NSMenuItem?
+    private var brainConfig: BrainBackendConfig = BrainBackendConfig.load()
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -40,22 +42,59 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         startLayoutTicker()
         Task { [weak self] in
             guard let self else { return }
-            await self.omlxServer.startIfNeeded { [weak self] status in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.telemetry.cacheStatus = status
-                    self.overlay.updateTelemetry(self.telemetry)
-                }
+            await self.applyBrainBackendConfig(self.brainConfig)
+        }
+    }
+
+    private func applyBrainBackendConfig(_ cfg: BrainBackendConfig) async {
+        brainConfig = cfg
+        if cfg.isCloud, let urlStr = cfg.baseURL, let url = URL(string: urlStr), let key = cfg.apiKey, let model = cfg.model {
+            await brain.configure(baseURL: url, apiKey: key, model: model, isCloud: true)
+            telemetry.cacheStatus = "CLOUD · \(model)"
+            telemetry.statusMessage = "Ready (\(model)) · ⌥Space to command"
+            brainModeMenuItem?.title = "Brain: Cloud (\(model)) — Switch to Local oMLX"
+            overlay.updateTelemetry(telemetry)
+            return
+        }
+
+        await brain.configure(
+            baseURL: URL(string: "http://127.0.0.1:11436")!,
+            apiKey: "helldive-local",
+            model: "Inkling-2-Mini-oQ4e-mtp",
+            isCloud: false
+        )
+        brainModeMenuItem?.title = "Brain: Local (Inkling-2-Mini) — Switch to Cloud"
+        await omlxServer.startIfNeeded { [weak self] status in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.telemetry.cacheStatus = status
+                self.overlay.updateTelemetry(self.telemetry)
             }
-            // Seed oMLX system-prefix boundary immediately so EVERY VLM turn gets ~100% system KV cache hits!
-            // (Skip eager 6GB CoreML Clef load at startup — the main VLM makes 100% of routing & action decisions!)
-            if await self.omlxServer.isReady() {
-                await self.brain.seedSystemPrefix()
-                await MainActor.run {
-                    self.telemetry.cacheStatus = "oMLX ready"
-                    self.overlay.updateTelemetry(self.telemetry)
-                }
-            }
+        }
+        if await omlxServer.isReady() {
+            await brain.seedSystemPrefix()
+            telemetry.cacheStatus = "oMLX ready"
+            telemetry.statusMessage = "Ready (Local Inkling-2-Mini) · ⌥Space to command"
+            overlay.updateTelemetry(telemetry)
+        }
+    }
+
+    @objc private func toggleBrainBackendMenu() {
+        var next = BrainBackendConfig.load()
+        if next.isCloud {
+            next.backend = "local"
+            next.save()
+        } else if (next.baseURL?.isEmpty == false), (next.apiKey?.isEmpty == false), (next.model?.isEmpty == false) {
+            next.backend = "cloud"
+            next.save()
+        } else {
+            telemetry.statusMessage = "No cloud config in ~/Library/Application Support/Helldive/brain-config.json"
+            overlay.updateTelemetry(telemetry)
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.applyBrainBackendConfig(next)
         }
     }
 
@@ -129,6 +168,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let prewarmItem = NSMenuItem(title: "Force Vision Cache Pre-Warm Now", action: #selector(forcePrewarm), keyEquivalent: "")
         prewarmItem.target = self
         menu.addItem(prewarmItem)
+
+        let brainItem = NSMenuItem(
+            title: brainConfig.isCloud
+                ? "Brain: Cloud (\(brainConfig.model ?? "cloud")) — Switch to Local oMLX"
+                : "Brain: Local (Inkling-2-Mini) — Switch to Cloud",
+            action: #selector(toggleBrainBackendMenu),
+            keyEquivalent: ""
+        )
+        brainItem.target = self
+        brainModeMenuItem = brainItem
+        menu.addItem(brainItem)
 
         menu.addItem(.separator())
 
@@ -721,8 +771,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         if let r = watchRect {
                             overlay.showHighlight(quartzRect: r, duration: 1.2)
                         }
+                        let waitBaseline = (watchRect == thinkRegion) ? thinkBaseSig : nil
                         let waitRes = await screenWatcher.waitForPixelChange(
                             regionQuartz: watchRect,
+                            baselineSignature: waitBaseline,
                             timeoutSeconds: timeout,
                             shouldCancel: { [cursorDriver] in cursorDriver.isAbortRequested }
                         )

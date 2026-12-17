@@ -758,18 +758,21 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         return Double(diffSum) / Double(pixels * 255)
     }
 
-    /// Zero-GPU pixel-change watcher for `wait_for_change` (e.g. waiting for a chess opponent's move, web page load, or Blender render).
+    /// Zero-GPU pixel-change watcher for `wait_for_change` (e.g. waiting for a page load, opponent move, or render).
     /// Polls `SCStream`'s latest pixel buffer at ~10 Hz (<0.5% CPU, 0% GPU) and wakes the instant the watched region changes and settles!
+    /// Accepts an optional `baselineSignature` captured when the model received its screenshot, so if the screen ALREADY
+    /// finished changing while the model was thinking, `wait_for_change` detects it immediately instead of timing out!
     public func waitForPixelChange(
         regionQuartz: CGRect?,
+        baselineSignature: [UInt8]? = nil,
         timeoutSeconds: Double = 12.0,
         minDiff: Double = 0.006,
-        settleMs: Int = 280,
+        settleMs: Int = 260,
         shouldCancel: @Sendable () -> Bool
     ) async -> (changed: Bool, diff: Double, waitedMs: Int) {
         let clampedTimeout = min(max(timeoutSeconds, 0.5), 35.0)
         let start = CFAbsoluteTimeGetCurrent()
-        guard let baseline = captureRegionLumaSignature(regionQuartz: regionQuartz) else {
+        guard let baseline = baselineSignature ?? captureRegionLumaSignature(regionQuartz: regionQuartz) else {
             try? await Task.sleep(nanoseconds: 500_000_000)
             return (false, 0.0, 500)
         }
@@ -777,6 +780,16 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         var maxObservedDiff = 0.0
         var changeDetectedAt: CFAbsoluteTime?
         var lastChangedGrid: [UInt8]?
+
+        // Check immediately once against provided baseline so transitions that completed mid-thought return fast!
+        if baselineSignature != nil, let immediate = captureRegionLumaSignature(regionQuartz: regionQuartz) {
+            let d = Self.lumaSignatureDiff(baseline, immediate)
+            if d >= minDiff {
+                maxObservedDiff = d
+                changeDetectedAt = start
+                lastChangedGrid = immediate
+            }
+        }
 
         while true {
             if Task.isCancelled || shouldCancel() {

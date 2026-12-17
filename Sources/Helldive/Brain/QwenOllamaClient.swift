@@ -1,13 +1,55 @@
 import CoreGraphics
 import Foundation
 
-/// Local Apple Silicon VLM Brain client talking directly to Helldive's embedded zero-Ollama `oMLX` sidecar
-/// (`mlx-community/Inkling-2-Mini-oQ4e-mtp` — Apache 2.0, Lightning MTP 80-99 tok/s, tiered vision KV prefix cache!).
-/// Keeps the `QwenOllamaClient` type name for drop-in compatibility across Helldive.
+/// Local-only JSON config loaded from `~/Library/Application Support/Helldive/brain-config.json` (never committed to Git).
+/// Allows instant switching between local zero-Ollama `oMLX` (`Inkling-2-Mini`) and a frontier cloud benchmark VLM (e.g. Ollama Cloud).
+public struct BrainBackendConfig: Codable, Sendable {
+    public var backend: String // "local" | "cloud"
+    public var baseURL: String?
+    public var apiKey: String?
+    public var model: String?
+    public var defaultReasoningEffort: String?
+
+    public var isCloud: Bool {
+        backend.lowercased() == "cloud"
+            && (baseURL?.isEmpty == false)
+            && (apiKey?.isEmpty == false)
+            && (model?.isEmpty == false)
+    }
+
+    public static var configURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Helldive/brain-config.json")
+    }
+
+    public static func load() -> BrainBackendConfig {
+        guard let data = try? Data(contentsOf: configURL),
+              let cfg = try? JSONDecoder().decode(BrainBackendConfig.self, from: data) else {
+            return BrainBackendConfig(backend: "local", baseURL: nil, apiKey: nil, model: nil, defaultReasoningEffort: nil)
+        }
+        return cfg
+    }
+
+    public func save() {
+        let dir = Self.configURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(self) {
+            try? data.write(to: Self.configURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.configURL.path)
+        }
+    }
+}
+
+/// Unified OpenAI-compatible VLM Brain client supporting both:
+/// - Local zero-Ollama `oMLX` (`mlx-community/Inkling-2-Mini-oQ4e-mtp`)
+/// - Optional frontier cloud ceiling benchmarks (e.g. Ollama Cloud `deepseek-v4.1-flash:1214`) via `brain-config.json`.
 public actor QwenOllamaClient {
-    public let baseURL: URL
-    public let apiKey: String
-    public let model: String
+    public private(set) var baseURL: URL
+    public private(set) var apiKey: String
+    public private(set) var model: String
+    public private(set) var isCloudBackend: Bool
     public let numCtx: Int
 
     private let session: URLSession
@@ -61,11 +103,13 @@ public actor QwenOllamaClient {
         baseURL: URL = URL(string: "http://127.0.0.1:11436")!,
         apiKey: String = "helldive-local",
         model: String = "Inkling-2-Mini-oQ4e-mtp",
+        isCloudBackend: Bool = false,
         numCtx: Int = 8192
     ) {
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.model = model
+        self.isCloudBackend = isCloudBackend
         self.numCtx = numCtx
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 120
@@ -73,13 +117,28 @@ public actor QwenOllamaClient {
         self.session = URLSession(configuration: cfg)
     }
 
+    public func configure(baseURL: URL, apiKey: String, model: String, isCloud: Bool) {
+        cancelActiveRequests()
+        self.baseURL = baseURL
+        self.apiKey = apiKey
+        self.model = model
+        self.isCloudBackend = isCloud
+        self.hasSeededSystemPrefix = false
+        DiagnosticsLog.log("BRAIN_CONFIG backend=\(isCloud ? "cloud" : "local") model=\(model) host=\(baseURL.host ?? "unknown")")
+    }
+
+    public func backendDisplayLabel() -> String {
+        isCloudBackend ? "Cloud · \(model)" : "Local · \(model)"
+    }
+
     public func cachedSnapshot() -> ScreenFrameSnapshot? {
         cachedFrame
     }
 
     public func cacheStatusDescription() -> String {
+        if isCloudBackend { return "CLOUD · \(model)" }
         if isPrewarming { return "PRE-WARMING..." }
-        guard let f = cachedFrame else { return "COLD" }
+        guard let f = cachedFrame else { return "READY · \(model)" }
         let age = Date().timeIntervalSince(f.timestamp)
         return String(format: "WARM %dx%d · %.1fs ago", f.width, f.height, age)
     }
@@ -114,7 +173,7 @@ public actor QwenOllamaClient {
     /// (`[{"role":"system","content":systemPrompt}]` with no user turn). Because `Inkling-2-Mini` is a hybrid/looped
     /// model, this single 500ms call unlocks ~100% system-prefix cache hits on EVERY fresh VLM screenshot & text step!
     public func seedSystemPrefix() async {
-        if hasSeededSystemPrefix || isCommandSessionActive || isBusyWithCommand { return }
+        if isCloudBackend || hasSeededSystemPrefix || isCommandSessionActive || isBusyWithCommand { return }
         do {
             let result = try await streamChat(
                 messages: [["role": "system", "content": Self.systemPrompt]],
@@ -193,7 +252,7 @@ public actor QwenOllamaClient {
         isBusyWithCommand = true
         defer { isBusyWithCommand = false }
 
-        if !hasSeededSystemPrefix {
+        if !isCloudBackend && !hasSeededSystemPrefix {
             do {
                 let seed = try await streamChat(
                     messages: [["role": "system", "content": Self.systemPrompt]],
@@ -339,7 +398,7 @@ public actor QwenOllamaClient {
         }
         result.metrics.usedVisionCache = result.cachedTokens > 250
 
-        if hasSeededSystemPrefix && result.cachedTokens == 0 && result.metrics.promptTokens > 300 {
+        if !isCloudBackend && hasSeededSystemPrefix && result.cachedTokens == 0 && result.metrics.promptTokens > 300 {
             hasSeededSystemPrefix = false
             DiagnosticsLog.log("oMLX prefix cache evicted (cached=0) -> will auto-reseed system prefix on next turn")
         }
@@ -513,6 +572,7 @@ public actor QwenOllamaClient {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("Helldive/1.0", forHTTPHeaderField: "User-Agent")
 
         var payload: [String: Any] = [
             "model": model,
