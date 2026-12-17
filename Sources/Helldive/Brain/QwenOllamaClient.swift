@@ -70,6 +70,7 @@ public actor QwenOllamaClient {
     /// Defines ONLY the coordinate space and available actions — ZERO scenario-specific prescriptions!
     private static let systemPrompt = """
     You are Helldive, a silent macOS computer-use agent. You have no voice output; communicate with the user visually via on-screen annotation cards (`annotate` / `explain`) or your brief `speak` status text.
+    Style rule: You are strictly forbidden from using em dashes (U+2014) anywhere in any text you write, type, or display (including `text`, `speak`, and annotation cards). Use commas, periods, colons, or regular hyphens instead.
     Each turn provides live visual screenshots and objective system context.
     Coordinates are exact image pixel integers (x in 0..W, y in 0..H) with (0,0) at top-left. Boxes are [x1,y1,x2,y2].
     Respond with ONE valid JSON object ONLY (no markdown fences). Omit unused fields. Always include "action", "done" (bool), and "speak" (short visual status/reply).
@@ -96,6 +97,7 @@ public actor QwenOllamaClient {
 
     private static let deepOverlayPrompt = """
     You are Helldive's visual explainer. Using the screenshot, OCR items, and AX tree, create 1 to 3 concise, non-overlapping on-screen callout cards anchored directly to UI elements.
+    Style rule: Never use em dashes (U+2014) anywhere in card titles or bodies.
     CRITICAL: `box` MUST be tight corner format `[x1, y1, x2, y2]` in 0..1000 (x2 > x1, y2 > y1).
     Respond with ONLY a valid JSON object (no markdown):
     {"cards":[{"target_id":null,"x":500,"y":300,"box":[480,290,520,310],"title":"Short Title","body":"1-2 crisp sentences."}]}
