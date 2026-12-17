@@ -1185,6 +1185,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let preActionSig = screenWatcher.captureRegionLumaSignature(regionQuartz: effectRegion)
                     let preLocalSig = localClickRegion.flatMap { screenWatcher.captureRegionLumaSignature(regionQuartz: $0, cols: 16, rows: 16) }
                     let preWindowIdentity = "\(curAX.appName)|\(curAX.windowTitle)"
+                    let preDesktopWindows = ScreenWatcher.visibleDesktopWindowsSummary(maxWindows: 8)
 
                     let execReport = await cursorDriver.execute(
                         decision: decision,
@@ -1276,6 +1277,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     let diff = settleRes.diffFromPre
                     let localDiff = settleRes.localDiffFromPre
+                    let postDesktopWindows = ScreenWatcher.visibleDesktopWindowsSummary(maxWindows: 8)
+                    let bgWindowChanges = ScreenWatcher.detectBackgroundWindowChanges(
+                        before: preDesktopWindows,
+                        after: postDesktopWindows,
+                        activeApp: curAX.appName
+                    )
+                    if !bgWindowChanges.isEmpty {
+                        DiagnosticsLog.log("BG_WINDOW_CHANGED step=\(step) \(bgWindowChanges.joined(separator: "; "))")
+                    }
                     let newIdTag = settleRes.titleChanged ? " newWin=\"\(settleRes.newIdentity.prefix(48))\"" : ""
                     RunRecorder.shared.recordEffect(
                         step: step,
@@ -1308,8 +1318,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             changeDesc = String(format: "visual change detected (global=%.3f, local=%.3f)", diff, localDiff)
                         }
                         let titleNote = settleRes.titleChanged ? ", window title changed" : ""
+                        let bgNote = bgWindowChanges.isEmpty ? "" : "; background window updated: \(bgWindowChanges.joined(separator: "; "))"
                         let detail = (decision.action == .key || decision.action == .type) ? execReport : actionSummary
-                        return "Executed \(decision.action.rawValue) (\(detail)): \(changeDesc)\(titleNote), settled in \(settleRes.waitedMs)ms."
+                        return "Executed \(decision.action.rawValue) (\(detail)): \(changeDesc)\(titleNote)\(bgNote), settled in \(settleRes.waitedMs)ms."
                     }()
 
                     session.appendTurn(

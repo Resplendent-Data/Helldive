@@ -276,7 +276,7 @@ public actor QwenOllamaClient {
         )
 
         // Build objective observation header for the current turn (used in live prompt AND saved into multi-turn history)
-        let winTag = axSnapshot.windowTitle.isEmpty ? "" : " | Window: \"\(axSnapshot.windowTitle.prefix(64))\""
+        let winTag = axSnapshot.windowTitle.isEmpty ? "" : " | Window: \"\(axSnapshot.windowTitle.prefix(128))\""
         let imgTag: String = {
             guard let f = frame, f.width > 0, f.height > 0 else { return "" }
             return " | Image: \(f.width)x\(f.height) px"
@@ -719,6 +719,8 @@ public actor QwenOllamaClient {
         var content = ""
         var thinking = ""
         var finishReason = "unknown"
+        var toolCallName = ""
+        var toolCallArgs = ""
         var lastSnippetEmit = 0.0
         var promptTokens = 0
         var cachedTokens = 0
@@ -755,7 +757,17 @@ public actor QwenOllamaClient {
                             ?? (delta["reasoning"] as? String)
                             ?? ""
                         let ct = (delta["content"] as? String) ?? ""
-                        if ttftMs == nil, (!th.isEmpty || !ct.isEmpty) {
+                        if let tcs = delta["tool_calls"] as? [[String: Any]], let firstTC = tcs.first {
+                            if let fn = firstTC["function"] as? [String: Any] {
+                                if let name = fn["name"] as? String, !name.isEmpty {
+                                    toolCallName.append(name)
+                                }
+                                if let args = fn["arguments"] as? String, !args.isEmpty {
+                                    toolCallArgs.append(args)
+                                }
+                            }
+                        }
+                        if ttftMs == nil, (!th.isEmpty || !ct.isEmpty || !toolCallName.isEmpty || !toolCallArgs.isEmpty) {
                             ttftMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                         }
                         if !th.isEmpty {
@@ -783,6 +795,16 @@ public actor QwenOllamaClient {
         }
         try Task.checkCancellation()
 
+        // If a cloud model (e.g. deepseek-v4.1-flash on Ollama Cloud) emitted its JSON action inside `delta.tool_calls`
+        // instead of `delta.content`, synthesize the exact JSON object directly (saving an entire ~800ms retry round-trip!).
+        if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           (!toolCallArgs.isEmpty || !toolCallName.isEmpty) {
+            if let synthesized = Self.synthesizeJSONFromToolCall(name: toolCallName, arguments: toolCallArgs) {
+                DiagnosticsLog.log("TOOL_CALL_ADAPTED name=\(toolCallName) argsLen=\(toolCallArgs.count) -> 0-retry JSON")
+                content = synthesized
+            }
+        }
+
         let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let firstMs = ttftMs ?? totalMs
         let genSec = max((totalMs - firstMs) / 1000.0, 0.001)
@@ -797,6 +819,27 @@ public actor QwenOllamaClient {
             usedVisionCache: cachedTokens > 400
         )
         return StreamResult(content: content, thinking: thinking, finishReason: finishReason, cachedTokens: cachedTokens, metrics: metrics)
+    }
+
+    /// Adapts an OpenAI `delta.tool_calls` emission (`name` + `arguments` JSON) back into our unified action JSON.
+    private static func synthesizeJSONFromToolCall(name: String, arguments: String) -> String? {
+        let trimmedArgs = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedArgs.isEmpty,
+           let data = trimmedArgs.data(using: .utf8),
+           var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if obj["action"] == nil && !trimmedName.isEmpty {
+                obj["action"] = trimmedName
+            }
+            if let out = try? JSONSerialization.data(withJSONObject: obj),
+               let str = String(data: out, encoding: .utf8) {
+                return str
+            }
+        }
+        if !trimmedName.isEmpty && trimmedArgs.isEmpty {
+            return "{\"action\":\"\(trimmedName)\"}"
+        }
+        return nil
     }
 
     /// Extracts a clean, human-readable 1-line phrase from streaming `reasoning_content` for the live top pill.

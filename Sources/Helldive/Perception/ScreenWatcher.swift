@@ -255,6 +255,56 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Ultra-fast (<0.3ms, ZERO Accessibility API) snapshot of visible normal-layer desktop windows via `CGWindowListCopyWindowInfo`.
+    /// Lets the harness objectively notice when an action (e.g. clicking an external link) opens or updates a window *behind* the active app!
+    public static func visibleDesktopWindowsSummary(maxWindows: Int = 6) -> [(app: String, title: String)] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var seenApps = Set<String>()
+        var result: [(app: String, title: String)] = []
+        for win in list {
+            let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0 else { continue }
+            guard let owner = win[kCGWindowOwnerName as String] as? String,
+                  !owner.isEmpty,
+                  owner != "Helldive",
+                  owner != "Window Server" else { continue }
+            let rawTitle = (win[kCGWindowName as String] as? String) ?? ""
+            let cleanTitle = stripTransientBrowserSuffixes(rawTitle)
+            if let boundsDict = win[kCGWindowBounds as String] as? [String: Any],
+               let w = boundsDict["Width"] as? CGFloat,
+               let h = boundsDict["Height"] as? CGFloat,
+               (w < 120 || h < 80) {
+                continue
+            }
+            let dedupKey = "\(owner)|\(cleanTitle)"
+            if seenApps.contains(dedupKey) { continue }
+            seenApps.insert(dedupKey)
+            result.append((app: owner, title: String(cleanTitle.prefix(80))))
+            if result.count >= maxWindows { break }
+        }
+        return result
+    }
+
+    /// Detects any background window (other than `activeApp`) whose title changed or newly appeared between two snapshots.
+    public static func detectBackgroundWindowChanges(
+        before: [(app: String, title: String)],
+        after: [(app: String, title: String)],
+        activeApp: String
+    ) -> [String] {
+        let beforeMap = Dictionary(grouping: before, by: \.app).mapValues { Set($0.map(\.title)) }
+        var changes: [String] = []
+        for item in after where item.app.lowercased() != activeApp.lowercased() {
+            guard !item.title.isEmpty else { continue }
+            let prevTitles = beforeMap[item.app] ?? []
+            if !prevTitles.contains(item.title) {
+                changes.append("\(item.app) → \"\(item.title)\"")
+            }
+        }
+        return changes
+    }
+
     public static func isAppSwitch(from pre: String, to cur: String) -> Bool {
         guard !pre.isEmpty, !cur.isEmpty else { return false }
         let preApp = pre.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
@@ -481,16 +531,25 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 // Compute target dimensions:
                 // - Cloud VLMs use exact aspect-preserving even dimensions up to `maxWidthOverride` (e.g. 1680px) so tiny
                 //   form inputs and vertical browser tabs stay crisp with ZERO vertical squash!
+                // - Zoomed crops (`inspect_region`) cap BOTH width AND height to `<= 1040px` so tall narrow sidebars
+                //   (e.g. 248x812) never blow up to 446x1462!
                 // - Local Inkling-2-Mini keeps 40px-aligned 1280px targets for zero black padding in Inkling2ImageProcessor.
                 let align = max(2.0, patchAlignOverride ?? patchAlign)
                 let baseMaxW = maxWidthOverride ?? activeWindowLLMMaxWidth
-                let maxTargetW = isZoomedRegion ? max(regionZoomTargetWidth, min(baseMaxW, 1280)) : baseMaxW
                 let rawScale: CGFloat = {
-                    if pxW > maxTargetW {
-                        return maxTargetW / pxW
+                    if isZoomedRegion {
+                        let maxZoomDim: CGFloat = 1040.0
+                        let longest = max(pxW, pxH, 1.0)
+                        if longest > maxZoomDim {
+                            return maxZoomDim / longest
+                        }
+                        if longest < 760 {
+                            return min(1.6, maxZoomDim / longest)
+                        }
+                        return 1.0
                     }
-                    if isZoomedRegion && pxW < 880 {
-                        return min(1.8, maxTargetW / max(pxW, 1))
+                    if pxW > baseMaxW {
+                        return baseMaxW / pxW
                     }
                     return 1.0
                 }()
@@ -544,7 +603,53 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 return snap
             }
 
-            // Full-screen fallback (1280x720 = exact 32x18 multiple of 40!)
+            // Full-screen fallback (uses crisp `maxWidthOverride` on Cloud, 1280x720 40-aligned on Local!)
+            if let maxW = maxWidthOverride, maxW > 1280 {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let fullCI = CIImage(cvPixelBuffer: pb)
+                let align = max(2.0, patchAlignOverride ?? 2.0)
+                let scale = min(1.0, maxW / max(fullW, 1.0))
+                let llmW = max(Int(align), Int(((fullW * scale) / align).rounded()) * Int(align))
+                let llmH = max(Int(align), Int(((fullH * scale) / align).rounded()) * Int(align))
+                let sx = CGFloat(llmW) / fullW
+                let sy = CGFloat(llmH) / fullH
+                let scaledCI = fullCI
+                    .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                    .cropped(to: CGRect(x: 0, y: 0, width: llmW, height: llmH))
+                let opts: [CIImageRepresentationOption: Any] = [
+                    CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.85
+                ]
+                if let llmJpeg = ciContext.jpegRepresentation(of: scaledCI, colorSpace: colorSpace, options: opts) {
+                    let exactFullDisplay = DisplayGeometry(
+                        displayID: fullDisp.displayID,
+                        quartzBounds: fullDisp.quartzBounds,
+                        scaleFactor: fullDisp.scaleFactor,
+                        imagePixelSize: CGSize(width: llmW, height: llmH)
+                    )
+                    let debugURL = FileManager.default.homeDirectoryForCurrentUser
+                        .appendingPathComponent("Library/Logs/Helldive-last-frame.jpg")
+                    try? llmJpeg.write(to: debugURL)
+                    let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    frameCounter += 1
+                    let snap = ScreenFrameSnapshot(
+                        id: frameCounter,
+                        timestamp: Date(),
+                        display: exactFullDisplay,
+                        jpegBase64: llmJpeg.base64EncodedString(),
+                        cgImage: nil,
+                        width: llmW,
+                        height: llmH,
+                        byteCount: llmJpeg.count,
+                        encodeLatencyMs: elapsedMs,
+                        changedFraction: 1.0
+                    )
+                    DiagnosticsLog.log(String(
+                        format: "PureVision frame #%llu fullScreen llm=%dx%d (%dKB) encode=%.0fms",
+                        snap.id, llmW, llmH, llmJpeg.count / 1024, elapsedMs
+                    ))
+                    return snap
+                }
+            }
             if let full = self.encodeSnapshotLocked(pixelBuffer: pb, display: fullDisp, changedFraction: 1.0, drawCoordinateGrid: false) {
                 self.latestSnapshot = full.snapshot
                 self.lastEncodedLuma = self.computeTinyLumaGrid(pixelBuffer: pb)
