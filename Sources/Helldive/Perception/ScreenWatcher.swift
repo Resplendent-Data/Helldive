@@ -980,8 +980,12 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             let left = min(max(pxX - w * 0.5, 0), fullW - w)
             let top = min(max(pxYTop - h * 0.5, 0), fullH - h)
 
-            // CoreImage uses bottom-left Y origin
+            // CoreImage uses bottom-left Y origin; derive exact Quartz bounds from the integral pixel rect (0px drift!)
             let ciRect = CGRect(x: left, y: fullH - top - h, width: w, height: h).integral
+            let exactLeft = ciRect.origin.x
+            let exactTop = fullH - ciRect.origin.y - ciRect.height
+            let exactW = ciRect.width
+            let exactH = ciRect.height
             let cropped = CIImage(cvPixelBuffer: pb)
                 .cropped(to: ciRect)
                 .transformed(by: CGAffineTransform(translationX: -ciRect.origin.x, y: -ciRect.origin.y))
@@ -994,10 +998,10 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             }
 
             let qRect = CGRect(
-                x: disp.quartzBounds.origin.x + (left / fullW) * disp.quartzBounds.width,
-                y: disp.quartzBounds.origin.y + (top / fullH) * disp.quartzBounds.height,
-                width: (w / fullW) * disp.quartzBounds.width,
-                height: (h / fullH) * disp.quartzBounds.height
+                x: disp.quartzBounds.origin.x + (exactLeft / fullW) * disp.quartzBounds.width,
+                y: disp.quartzBounds.origin.y + (exactTop / fullH) * disp.quartzBounds.height,
+                width: (exactW / fullW) * disp.quartzBounds.width,
+                height: (exactH / fullH) * disp.quartzBounds.height
             )
             return (jpeg.base64EncodedString(), qRect)
         }

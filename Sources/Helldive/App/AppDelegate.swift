@@ -1115,24 +1115,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         continue
                     }
 
-                    // 4. Optional model-requested 1:1 foveated crop refinement (`refine: true`)
-                    if decision.refine == true,
-                       [.click, .doubleClick, .rightClick, .middleClick].contains(decision.action),
-                       let mx = decision.x, let my = decision.y {
+                    // 4. 1:1 Foveated Target Lock-On (human eye-saccade -> fovea precision lock):
+                    // Runs on full-window/desktop clicks whenever the model names a `target` (or sets `refine: true`),
+                    // snapping rough full-window coordinates to ~2-5px accuracy inside a native 440x440 crop (~680ms, effort=none).
+                    let targetLabel = decision.target?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let wantsFoveatedLock = (session.activeInspectRegionQuartz == nil)
+                        && [.click, .doubleClick, .rightClick, .middleClick].contains(decision.action)
+                        && (decision.refine == true || (targetLabel?.isEmpty == false))
+                    var foveatedLockNote = ""
+                    if wantsFoveatedLock, let mx = decision.x, let my = decision.y {
                         let roughPt = usedDisplay.quartzPoint(fromModelX: mx, y: my)
-                        if let crop = screenWatcher.captureFoveatedCrop(aroundQuartz: roughPt, cropSizePx: 480) {
-                            telemetry.statusMessage = "\(stepPrefix)Zooming 1:1 on target..."
+                        let desc = (targetLabel?.isEmpty == false) ? targetLabel! : (decision.speak?.isEmpty == false ? decision.speak! : command)
+                        if let crop = screenWatcher.captureFoveatedCrop(aroundQuartz: roughPt, cropSizePx: 440) {
+                            telemetry.statusMessage = "\(stepPrefix)Locking onto “\(desc.prefix(34))”…"
                             overlay.updateTelemetry(telemetry)
-                            let desc = decision.speak?.isEmpty == false ? decision.speak! : command
                             if let refinedPt = await brain.refinePointInCrop(
                                 targetDescription: desc,
                                 cropBase64: crop.jpegBase64,
                                 cropQuartzBounds: crop.cropQuartzBounds,
-                                cropPixelSize: 480
+                                cropPixelSize: 440,
+                                roughQuartzPoint: roughPt
                             ) {
                                 let pxRefined = usedDisplay.modelPoint(fromQuartz: refinedPt)
+                                foveatedLockNote = " [foveated lock -> (\(pxRefined.x),\(pxRefined.y))]"
                                 decision = AgentDecision(
                                     action: decision.action, done: decision.done, refine: false,
+                                    target: decision.target,
                                     targetId: nil, app: decision.app, button: decision.button,
                                     modifiers: decision.modifiers,
                                     x: Double(pxRefined.x), y: Double(pxRefined.y),
@@ -1320,7 +1328,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         let titleNote = settleRes.titleChanged ? ", window title changed" : ""
                         let bgNote = bgWindowChanges.isEmpty ? "" : "; background window updated: \(bgWindowChanges.joined(separator: "; "))"
                         let detail = (decision.action == .key || decision.action == .type) ? execReport : actionSummary
-                        return "Executed \(decision.action.rawValue) (\(detail)): \(changeDesc)\(titleNote)\(bgNote), settled in \(settleRes.waitedMs)ms."
+                        return "Executed \(decision.action.rawValue) (\(detail))\(foveatedLockNote): \(changeDesc)\(titleNote)\(bgNote), settled in \(settleRes.waitedMs)ms."
                     }()
 
                     session.appendTurn(

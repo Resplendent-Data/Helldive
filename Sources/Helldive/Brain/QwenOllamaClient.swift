@@ -75,7 +75,7 @@ public actor QwenOllamaClient {
     Respond with ONE valid JSON object ONLY (no markdown fences). Omit unused fields. Always include "action", "done" (bool), and "speak" (short visual status/reply).
 
     Actions:
-    - click | double_click | right_click | middle_click: {x, y, modifiers?, then_keys?, refine?}
+    - click | double_click | right_click | middle_click: {x, y, target?, modifiers?, then_keys?} (set concise "target" e.g. "blue Post button" for 1:1 foveated lock-on)
     - drag: {x, y, end_x, end_y, button?, modifiers?}
     - hover | point: {x, y}
     - type: {text, then_keys?}
@@ -547,39 +547,73 @@ public actor QwenOllamaClient {
         }
     }
 
-    /// 1:1 Foveated Zoom Refinement: locates pinpoint coordinates inside a magnified 480x480 native pixel crop!
+    /// 1:1 Foveated Zoom Lock-On: locates pinpoint center coordinates inside a native 1:1 `440x440` pixel crop
+    /// centered on the model's rough `(x, y)` estimate! Runs at `effort=none` (~680ms on Cloud) with `found` guard
+    /// so it never degrades an already-accurate click if the label isn't cleanly visible.
     public func refinePointInCrop(
         targetDescription: String,
         cropBase64: String,
         cropQuartzBounds: CGRect,
-        cropPixelSize: Int = 480
+        cropPixelSize: Int = 440,
+        roughQuartzPoint: CGPoint? = nil
     ) async -> CGPoint? {
         isBusyWithCommand = true
         defer { isBusyWithCommand = false }
 
         let sz = Double(cropPixelSize)
         let messages: [[String: Any]] = [
-            ["role": "system", "content": "Output ONLY valid JSON: {\"x\":240,\"y\":240} (exact pixel integer coords x in 0..\(cropPixelSize), y in 0..\(cropPixelSize) inside this \(cropPixelSize)x\(cropPixelSize) zoomed crop)."],
+            [
+                "role": "system",
+                "content": "You locate a UI target inside a \(cropPixelSize)x\(cropPixelSize) px zoomed screenshot crop. Output ONLY valid JSON: {\"found\":true,\"x\":220,\"y\":220} with exact pixel center integers (x in 0..\(cropPixelSize), y in 0..\(cropPixelSize), top-left 0,0). If the target is not clearly visible in this crop, output {\"found\":false,\"x\":0,\"y\":0}.",
+            ],
             [
                 "role": "user",
                 "content": [
                     ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(cropBase64)"]],
-                    ["type": "text", "text": "IMAGE_SIZE: \(cropPixelSize)x\(cropPixelSize) px. Return exact pixel center x,y of: \(targetDescription)"],
+                    ["type": "text", "text": "Image: \(cropPixelSize)x\(cropPixelSize) px zoomed crop. Return the exact pixel center of: \(targetDescription)"],
                 ],
             ],
         ]
 
-        struct PointJSON: Decodable { let x: Double; let y: Double }
+        struct PointJSON: Decodable {
+            let found: Bool?
+            let x: Double
+            let y: Double
+        }
         do {
-            let result = try await streamChat(messages: messages, reasoningEffort: "minimal", thinkingBudget: 12, maxTokens: 120, formatJSON: true)
+            let result = try await streamChat(
+                messages: messages,
+                reasoningEffort: isCloudBackend ? "none" : "minimal",
+                thinkingBudget: isCloudBackend ? nil : 12,
+                maxTokens: 160,
+                formatJSON: true
+            )
             let pt = try parseJSON(PointJSON.self, from: result.content)
+            if pt.found == false {
+                DiagnosticsLog.log(String(format: "FOVEATED_REFINE skipped (found=false) %.0fms target=\"%@\"", result.metrics.totalMs, targetDescription.prefix(40)))
+                return nil
+            }
             var px = pt.x, py = pt.y
             if px <= 1.0 && py <= 1.0 && (px > 0 || py > 0) { px *= sz; py *= sz }
-            let qx = cropQuartzBounds.origin.x + CGFloat(min(max(px / sz, 0), 1.0)) * cropQuartzBounds.width
-            let qy = cropQuartzBounds.origin.y + CGFloat(min(max(py / sz, 0), 1.0)) * cropQuartzBounds.height
-            DiagnosticsLog.log(String(format: "FOVEATED_REFINE %.0fms cropPx=(%.0f,%.0f)/%d -> quartz=(%.0f,%.0f)", result.metrics.totalMs, px, py, cropPixelSize, qx, qy))
-            return CGPoint(x: qx, y: qy)
+            guard px >= 2, px <= sz - 2, py >= 2, py <= sz - 2 else { return nil }
+            let qx = cropQuartzBounds.origin.x + CGFloat(px / sz) * cropQuartzBounds.width
+            let qy = cropQuartzBounds.origin.y + CGFloat(py / sz) * cropQuartzBounds.height
+            let refined = CGPoint(x: qx, y: qy)
+            if let rough = roughQuartzPoint {
+                let shiftX = refined.x - rough.x
+                let shiftY = refined.y - rough.y
+                let dist = hypot(shiftX, shiftY)
+                if dist > 175.0 {
+                    DiagnosticsLog.log(String(format: "FOVEATED_REFINE rejected (shift=%.0fpt > 175pt) target=\"%@\"", dist, targetDescription.prefix(40)))
+                    return nil
+                }
+                DiagnosticsLog.log(String(format: "FOVEATED_REFINE %.0fms target=\"%@\" cropPx=(%.0f,%.0f)/%d shift=(%+.0f,%+.0f)pt", result.metrics.totalMs, targetDescription.prefix(40), px, py, cropPixelSize, shiftX, shiftY))
+            } else {
+                DiagnosticsLog.log(String(format: "FOVEATED_REFINE %.0fms target=\"%@\" cropPx=(%.0f,%.0f)/%d -> quartz=(%.0f,%.0f)", result.metrics.totalMs, targetDescription.prefix(40), px, py, cropPixelSize, qx, qy))
+            }
+            return refined
         } catch {
+            DiagnosticsLog.log("FOVEATED_REFINE failed: \(error.localizedDescription)")
             return nil
         }
     }

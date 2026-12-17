@@ -330,6 +330,7 @@ public struct AgentDecision: Codable, Sendable {
     public let action: AgentActionKind
     public let done: Bool?
     public let refine: Bool?
+    public let target: String?
     public let targetId: String?
     public let app: String?
     public let button: String?         // "left" | "right" | "middle" (for drag)
@@ -363,6 +364,7 @@ public struct AgentDecision: Codable, Sendable {
         action: AgentActionKind,
         done: Bool? = nil,
         refine: Bool? = nil,
+        target: String? = nil,
         targetId: String? = nil,
         app: String? = nil,
         button: String? = nil,
@@ -394,6 +396,7 @@ public struct AgentDecision: Codable, Sendable {
         self.action = action
         self.done = done
         self.refine = refine
+        self.target = target
         self.targetId = targetId
         self.app = app
         self.button = button
@@ -424,7 +427,7 @@ public struct AgentDecision: Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case action, done, refine
+        case action, done, refine, target
         case targetId = "target_id"
         case app, button, modifiers
         case x, y
