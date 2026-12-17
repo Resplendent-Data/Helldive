@@ -15,16 +15,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let omlxServer = EmbeddedOMLXServer()
     private let brain = QwenOllamaClient()
     private let harness = AgentHarness()
+    private let voiceEngine = VoiceEngine()
 
     private var telemetry = TelemetryState()
     private var activeCommandTask: Task<Void, Never>?
     private var activeDeepTask: Task<Void, Never>?
     private var cursorAutoHideTask: Task<Void, Never>?
+    private var activeStepUserInterruptHandler: (() -> Void)?
+    private var isVoiceModeEnabled: Bool = false
+    private var lastVoiceSpokenSummary: String = ""
     private var cacheAgeTimer: Timer?
     private var layoutTimer: Timer?
     private var layoutTickCounter: Int = 0
     private var cachedCaretFrame: CGRect?
     private var cachedWindowFrame: CGRect?
+    private var voiceModeMenuItem: NSMenuItem?
     private var dryRunMenuItem: NSMenuItem?
     private var hudMenuItem: NSMenuItem?
     private var debugMaskMenuItem: NSMenuItem?
@@ -51,7 +56,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if cfg.isCloud, let urlStr = cfg.baseURL, let url = URL(string: urlStr), let key = cfg.apiKey, let model = cfg.model {
             await brain.configure(baseURL: url, apiKey: key, model: model, isCloud: true)
             telemetry.cacheStatus = "CLOUD · \(model)"
-            telemetry.statusMessage = "Ready (\(model)) · ⌥Space to command"
+            telemetry.statusMessage = "Ready (\(model)) · ⌥Space type · ⌥⇧Space voice"
             brainModeMenuItem?.title = "Brain: Cloud (\(model)) — Switch to Local oMLX"
             overlay.updateTelemetry(telemetry)
             return
@@ -74,7 +79,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if await omlxServer.isReady() {
             await brain.seedSystemPrefix()
             telemetry.cacheStatus = "oMLX ready"
-            telemetry.statusMessage = "Ready (Local Inkling-2-Mini) · ⌥Space to command"
+            telemetry.statusMessage = "Ready (Local Inkling-2-Mini) · ⌥Space type · ⌥⇧Space voice"
             overlay.updateTelemetry(telemetry)
         }
     }
@@ -99,6 +104,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        voiceEngine.stop()
         cursorDriver.stopWatchdog()
         activeCommandTask?.cancel()
         activeDeepTask?.cancel()
@@ -136,6 +142,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let cmdItem = NSMenuItem(title: "Open Command Bar (⌥Space)", action: #selector(toggleCommandBar), keyEquivalent: "")
         cmdItem.target = self
         menu.addItem(cmdItem)
+
+        let voiceItem = NSMenuItem(title: "Continuous Voice Mode (⌥⇧Space)", action: #selector(toggleVoiceModeMenu), keyEquivalent: "")
+        voiceItem.target = self
+        voiceItem.state = .off
+        voiceModeMenuItem = voiceItem
+        menu.addItem(voiceItem)
+
+        let resetSessionItem = NSMenuItem(title: "Reset Conversation Context", action: #selector(resetConversationContext), keyEquivalent: "")
+        resetSessionItem.target = self
+        menu.addItem(resetSessionItem)
 
         let clearItem = NSMenuItem(title: "Clear Overlays & Cursor", action: #selector(clearOverlays), keyEquivalent: "")
         clearItem.target = self
@@ -190,6 +206,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         axPermItem.target = self
         menu.addItem(axPermItem)
 
+        let micPermItem = NSMenuItem(title: "Open Microphone Settings...", action: #selector(openMicrophoneSettings), keyEquivalent: "")
+        micPermItem.target = self
+        menu.addItem(micPermItem)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit Helldive", action: #selector(quitApp), keyEquivalent: "q")
@@ -220,6 +240,83 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 self?.commandBar.toggle()
             }
+        }
+
+        cursorDriver.onToggleVoiceMode = { [weak self] in
+            Task { @MainActor in
+                self?.toggleVoiceMode()
+            }
+        }
+
+        voiceEngine.onStateChanged = { [weak self] state, message in
+            guard let self else { return }
+            switch state {
+            case .off:
+                self.isVoiceModeEnabled = false
+                self.voiceModeMenuItem?.state = .off
+                self.telemetry.voiceActive = false
+                self.telemetry.voiceListening = false
+                self.telemetry.voiceTranscript = ""
+                if self.telemetry.mode == .idle {
+                    self.telemetry.statusMessage = "Voice off · ⌥Space type · ⌥⇧Space voice"
+                }
+            case .loadingModels:
+                self.telemetry.voiceActive = true
+                self.telemetry.voiceListening = false
+                self.telemetry.statusMessage = message
+            case .ready:
+                self.isVoiceModeEnabled = true
+                self.voiceModeMenuItem?.state = .on
+                self.telemetry.voiceActive = true
+                self.telemetry.voiceListening = false
+                self.telemetry.voiceTranscript = ""
+                if self.telemetry.mode == .idle {
+                    self.telemetry.statusMessage = message
+                }
+            case .listening:
+                self.telemetry.voiceActive = true
+                self.telemetry.voiceListening = true
+            case .transcribing:
+                self.telemetry.voiceActive = true
+                self.telemetry.voiceListening = true
+                if self.telemetry.voiceTranscript.isEmpty {
+                    self.telemetry.voiceTranscript = "…"
+                }
+            case .speaking:
+                self.telemetry.voiceActive = true
+                self.telemetry.voiceListening = false
+            case .error:
+                self.isVoiceModeEnabled = false
+                self.voiceModeMenuItem?.state = .off
+                self.telemetry.voiceActive = false
+                self.telemetry.voiceListening = false
+                self.telemetry.voiceTranscript = ""
+                self.telemetry.mode = .error
+                self.telemetry.statusMessage = message
+            }
+            self.overlay.updateTelemetry(self.telemetry)
+        }
+
+        voiceEngine.onSpeechStarted = { [weak self] in
+            guard let self else { return }
+            self.telemetry.voiceListening = true
+            self.telemetry.voiceTranscript = ""
+            self.overlay.updateTelemetry(self.telemetry)
+        }
+
+        voiceEngine.onPartialTranscript = { [weak self] partial in
+            guard let self else { return }
+            self.telemetry.voiceListening = true
+            self.telemetry.voiceTranscript = partial
+            self.overlay.updateTelemetry(self.telemetry)
+        }
+
+        voiceEngine.onFinalUtterance = { [weak self] utterance, asrMs in
+            guard let self else { return }
+            self.telemetry.voiceListening = false
+            self.telemetry.voiceTranscript = ""
+            self.overlay.updateTelemetry(self.telemetry)
+            self.handleVoiceUtterance(utterance, asrMs: asrMs)
         }
 
         cursorDriver.onHumanTakeover = { [weak self] in
@@ -415,12 +512,108 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Continuous Full-Duplex Voice Mode & Mid-Flight Steering
+
+    private func toggleVoiceMode() {
+        if voiceEngine.isRunning || isVoiceModeEnabled {
+            voiceEngine.stop()
+            isVoiceModeEnabled = false
+            voiceModeMenuItem?.state = .off
+            telemetry.voiceActive = false
+            telemetry.voiceListening = false
+            telemetry.voiceTranscript = ""
+            if telemetry.mode == .idle {
+                telemetry.statusMessage = "Voice off · ⌥Space type · ⌥⇧Space voice"
+            }
+            overlay.updateTelemetry(telemetry)
+        } else {
+            isVoiceModeEnabled = true
+            voiceModeMenuItem?.state = .on
+            telemetry.voiceActive = true
+            telemetry.statusMessage = "Starting continuous voice (ANE)…"
+            overlay.updateTelemetry(telemetry)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.voiceEngine.start()
+                if self.voiceEngine.isRunning {
+                    self.voiceEngine.speak("Listening.", interruptExisting: true)
+                }
+            }
+        }
+    }
+
+    private func speakIfVoiceMode(_ text: String, force: Bool = false) {
+        guard isVoiceModeEnabled, voiceEngine.isRunning else { return }
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        if !force && cleaned.lowercased() == lastVoiceSpokenSummary.lowercased() { return }
+        lastVoiceSpokenSummary = cleaned
+        voiceEngine.speak(cleaned, interruptExisting: true)
+    }
+
+    private func handleVoiceUtterance(_ utterance: String, asrMs: Double) {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let normalized = trimmed
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        DiagnosticsLog.log(String(format: "VOICE_DISPATCH (asr=%.0fms, running=%@) \"%@\"", asrMs, activeCommandTask != nil ? "true" : "false", trimmed))
+
+        // 1. Instant voice stop / pause commands
+        let pausePhrases: Set<String> = [
+            "stop", "stop it", "stop that", "hold on", "pause", "freeze", "wait a second", "wait", "hang on",
+        ]
+        let abortPhrases: Set<String> = [
+            "cancel", "cancel that", "never mind", "nevermind", "abort", "forget it",
+        ]
+        if abortPhrases.contains(normalized) {
+            if activeCommandTask != nil || activeDeepTask != nil {
+                handleInterrupt(mode: .aborted, message: "Stopped by voice")
+                speakIfVoiceMode("Stopped.", force: true)
+            } else {
+                harness.clearAllSessions()
+                telemetry.statusMessage = "Context cleared · Listening"
+                overlay.updateTelemetry(telemetry)
+                speakIfVoiceMode("Okay, cleared.", force: true)
+            }
+            return
+        }
+        if pausePhrases.contains(normalized) {
+            if activeCommandTask != nil || activeDeepTask != nil {
+                handleInterrupt(mode: .humanOverride, message: "Paused by voice")
+                speakIfVoiceMode("Paused.", force: true)
+            } else {
+                speakIfVoiceMode("Ready whenever you are.", force: true)
+            }
+            return
+        }
+
+        // 2. LIVE MID-FLIGHT STEERING: Helldive is actively working right now — inject into the live session
+        // and immediately pivot the in-flight think/wait step WITHOUT wiping session history or scratchpad!
+        if activeCommandTask != nil, let activeSession = harness.activeSession {
+            activeSession.enqueueUserMessage(trimmed)
+            DiagnosticsLog.log("VOICE_MIDFLIGHT_STEER step=\(activeSession.stepCount) msg=\"\(trimmed)\"")
+            RunRecorder.shared.recordEvent(type: "voice_steer", step: activeSession.stepCount, detail: trimmed)
+            telemetry.statusMessage = "Adapting: “\(trimmed.prefix(48))”"
+            overlay.updateTelemetry(telemetry)
+            activeStepUserInterruptHandler?()
+            return
+        }
+
+        // 3. Idle or paused: run continuously, preserving recent session context automatically
+        handleUserCommand(trimmed, fromVoice: true)
+    }
+
     // MARK: - Unified App-Agnostic Continuous Observe -> Act -> Verify Loop
 
-    private func handleUserCommand(_ command: String) {
+    private func handleUserCommand(_ command: String, fromVoice: Bool = false) {
         activeCommandTask?.cancel()
         activeDeepTask?.cancel()
         cursorAutoHideTask?.cancel()
+        activeStepUserInterruptHandler = nil
         cursorDriver.requestAbort()
 
         activeCommandTask = Task { @MainActor in
@@ -428,19 +621,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             cursorDriver.clearAbort()
             await brain.beginCommandSession()
             defer {
+                self.activeStepUserInterruptHandler = nil
+                self.activeCommandTask = nil
                 self.cursorDriver.endCommandSession()
                 Task { await self.brain.endCommandSession() }
             }
-            DiagnosticsLog.log("CMD_START “\(command)”")
-            // Return focus to the previously active target app before observing/acting
-            if let targetApp = axInspector.currentTargetApplication() {
-                targetApp.activate()
+            DiagnosticsLog.log("CMD_START source=\(fromVoice ? "voice" : "text") “\(command)”")
+            // When launched from the Command Bar, return focus to the previously active target app first.
+            // In continuous voice mode, the user's app is already focused — zero focus-switch latency!
+            if !fromVoice {
+                if let targetApp = axInspector.currentTargetApplication() {
+                    targetApp.activate()
+                }
+                try? await Task.sleep(nanoseconds: 35_000_000)
             }
-            try? await Task.sleep(nanoseconds: 35_000_000)
             cursorDriver.beginCommandSession()
 
             let defaultEffort = brainConfig.defaultReasoningEffort ?? (brainConfig.isCloud ? "max" : "minimal")
-            let resolution = harness.resolveSession(for: command, defaultReasoningEffort: defaultEffort)
+            let resolution = harness.resolveSession(for: command, defaultReasoningEffort: defaultEffort, preferContinuity: true)
             let session: HarnessSession
             let isResumedSession: Bool
             switch resolution {
@@ -449,8 +647,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 isResumedSession = true
                 telemetry.mode = .multiStep
                 telemetry.statusMessage = steered
-                    ? "Steering “\(s.originalGoal.prefix(34))”…"
+                    ? "Adapting: “\(command.prefix(44))”…"
                     : "Resuming “\(s.originalGoal.prefix(34))” (step \(s.stepCount + 1))…"
+                RunRecorder.shared.recordEvent(type: fromVoice ? "voice_continue" : "text_continue", step: s.stepCount, detail: command)
             case let .fresh(s):
                 session = s
                 isResumedSession = false
@@ -460,14 +659,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             overlay.updateTelemetry(telemetry)
             if let mouseLoc = CGEvent(source: nil)?.location {
-                overlay.moveCursor(toQuartz: CGPoint(x: mouseLoc.x + 28, y: mouseLoc.y + 22), badge: isResumedSession ? "Resuming…" : "Working…", instant: true)
+                overlay.moveCursor(toQuartz: CGPoint(x: mouseLoc.x + 28, y: mouseLoc.y + 22), badge: isResumedSession ? "Adapting…" : "Working…", instant: true)
             }
 
             // Pure Context & Execution Loop:
-            // Harness ONLY observes, delivers clean multi-turn visual/OS context, settles frames, and executes.
+            // Harness ONLY observes, delivers clean multi-turn visual/OS/voice context, settles frames, and executes.
             // The model makes 100% of routing, action, viewport, thinking, and completion decisions!
             @MainActor final class StaleObservationFlag {
                 var triggered = false
+                var userSpoke = false
                 var idChanged = false
                 var reason = ""
             }
@@ -503,13 +703,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     telemetry.mode = .error
                     telemetry.statusMessage = "No screen capture! Re-enable Helldive in Screen Recording Settings & relaunch"
                     overlay.updateTelemetry(telemetry)
+                    speakIfVoiceMode("I can't see the screen. Please check Screen Recording permissions.", force: true)
                     return
                 }
 
                 let curAppProfile = appRegistry.compactPromptSummary()
 
-                // Deep-Agent Context Compaction: compact ONLY when prompt tokens approach threshold (28k cloud / 10k local)
-                let compactThreshold = brainConfig.isCloud ? 28_000 : 10_000
+                // Deep-Agent Context Compaction: compact before TTFT degrades or context hits ceiling (14k cloud / 8k local)
+                let compactThreshold = brainConfig.isCloud ? 14_000 : 8_000
                 if session.needsCompaction(thresholdTokens: compactThreshold) {
                     let oldTurns = session.oldestTurnsForCompaction(keepRecent: 6)
                     if !oldTurns.isEmpty {
@@ -526,6 +727,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
 
+                // Drain any live user voice/text utterances queued for this turn
+                let turnUserMessages = session.drainPendingUserMessages()
+                let turnUserMessageJoined: String? = turnUserMessages.isEmpty ? nil : turnUserMessages.joined(separator: " | ")
+
                 // Capture <0.3ms baseline RGB signature matching the exact frame we're handing to the VLM
                 // so Layer 2 perception hygiene can re-observe if a slow page paints mid-thought.
                 let thinkRegion: CGRect? = captureFullScreen ? nil : (session.activeInspectRegionQuartz ?? curAX.windowFrame)
@@ -533,11 +738,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 let thinkBaseIdentity = "\(curAX.appName)|\(curAX.windowTitle)"
 
                 telemetry.mode = .multiStep
-                telemetry.statusMessage = "\(stepPrefix)Thinking in \(curAX.appName)…"
+                telemetry.statusMessage = turnUserMessages.isEmpty
+                    ? "\(stepPrefix)Thinking in \(curAX.appName)…"
+                    : "\(stepPrefix)Adapting to “\(turnUserMessages.last!.prefix(38))”…"
                 overlay.updateTelemetry(telemetry)
-                DiagnosticsLog.log("OBS[\(step)/\(session.stepBudget)] app=\(curAX.appName) win=\"\(curAX.windowTitle.prefix(45))\" zoomed=\(session.activeInspectRegionQuartz != nil) fullScreen=\(captureFullScreen)")
+                DiagnosticsLog.log("OBS[\(step)/\(session.stepBudget)] app=\(curAX.appName) win=\"\(curAX.windowTitle.prefix(45))\" zoomed=\(session.activeInspectRegionQuartz != nil) fullScreen=\(captureFullScreen) liveMsgs=\(turnUserMessages.count)")
 
-                let turnCtx = session.buildTurnContext()
+                let turnCtx = session.buildTurnContext(liveUserMessages: turnUserMessages)
 
                 do {
                     let staleFlag = StaleObservationFlag()
@@ -558,6 +765,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 }
                             }
                         )
+                    }
+
+                    // Allow live mid-flight voice utterances to pivot in-flight thinking immediately
+                    self.activeStepUserInterruptHandler = {
+                        staleFlag.userSpoke = true
+                        staleFlag.reason = "live_user_speech"
+                        decideTask.cancel()
                     }
 
                     // Layer 2 — Mid-Thinking Stale-Frame Invalidation (0% GPU @ ~6 Hz, pure perception hygiene):
@@ -599,10 +813,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 staleWatchdog?.cancel()
                             }
                         )
+                        self.activeStepUserInterruptHandler = nil
                         staleWatchdog?.cancel()
                     } catch {
+                        self.activeStepUserInterruptHandler = nil
                         staleWatchdog?.cancel()
+                        if staleFlag.userSpoke && !Task.isCancelled && !cursorDriver.isAbortRequested {
+                            // Preserve any earlier messages from this aborted step right ahead of the new utterance
+                            session.prependPendingUserMessages(turnUserMessages)
+                            session.stepCount -= 1
+                            staleRestartsForCurrentState = 0
+                            DiagnosticsLog.log("VOICE_PIVOT_REOBSERVE step=\(step) -> immediately re-observing with new live user speech!")
+                            continue
+                        }
                         if staleFlag.triggered && !Task.isCancelled && !cursorDriver.isAbortRequested {
+                            session.prependPendingUserMessages(turnUserMessages)
                             staleRestartsForCurrentState += 1
                             session.stepCount -= 1
                             DiagnosticsLog.log("STALE_FRAME_ABORT step=\(step) retry=\(staleRestartsForCurrentState)/2 (\(staleFlag.reason)) -> settling & re-observing fresh screen!")
@@ -619,7 +844,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 initialWaitMs: 180,
                                 maxSettleMs: 1800,
                                 quietPeriodMs: 220,
-                                shouldCancel: { [cursorDriver] in cursorDriver.isAbortRequested }
+                                shouldCancel: { [cursorDriver, session] in cursorDriver.isAbortRequested || session.hasPendingUserMessages }
                             )
                             DiagnosticsLog.log(String(format: "STALE_FRAME_SETTLED waited=%dms diff=%.3f titleChanged=%@", settleRes.waitedMs, settleRes.diffFromPre, settleRes.titleChanged ? "true" : "false"))
                             continue
@@ -712,6 +937,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             stepNumber: step,
                             observationHeader: stepObsHeader,
                             frameBase64: curFrame.jpegBase64,
+                            userMessage: turnUserMessageJoined,
                             assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
                             resultSummary: "Saved notes to persistent workspace scratchpad (\(session.workspaceNotes.count) chars total).",
@@ -731,6 +957,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             stepNumber: step,
                             observationHeader: stepObsHeader,
                             frameBase64: curFrame.jpegBase64,
+                            userMessage: turnUserMessageJoined,
                             assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
                             resultSummary: "Switched next observation to full desktop capture.",
@@ -759,6 +986,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 stepNumber: step,
                                 observationHeader: stepObsHeader,
                                 frameBase64: curFrame.jpegBase64,
+                                userMessage: turnUserMessageJoined,
                                 assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
                                 resultSummary: "Zoom cleared; next frame shows full active window.",
@@ -778,6 +1006,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 stepNumber: step,
                                 observationHeader: stepObsHeader,
                                 frameBase64: curFrame.jpegBase64,
+                                userMessage: turnUserMessageJoined,
                                 assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
                                 resultSummary: "Zoomed viewport to requested region (sticky=\(sticky)).",
@@ -790,6 +1019,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 stepNumber: step,
                                 observationHeader: stepObsHeader,
                                 frameBase64: curFrame.jpegBase64,
+                                userMessage: turnUserMessageJoined,
                                 assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
                                 resultSummary: "Cleared zoom region.",
@@ -799,7 +1029,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         continue
                     }
 
-                    // 3. Passive 0%-GPU visual wait (`wait_for_change`)
+                    // 3. Passive 0%-GPU visual wait (`wait_for_change`) — exits instantly if user speaks mid-wait!
                     if decision.action == .waitForChange {
                         staleRestartsForCurrentState = 0
                         let watchRect: CGRect? = {
@@ -822,18 +1052,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             regionQuartz: watchRect,
                             baselineSignature: waitBaseline,
                             timeoutSeconds: timeout,
-                            shouldCancel: { [cursorDriver] in cursorDriver.isAbortRequested }
+                            shouldCancel: { [cursorDriver, session] in cursorDriver.isAbortRequested || session.hasPendingUserMessages }
                         )
                         if Task.isCancelled || cursorDriver.isAbortRequested { return }
-                        let effectNote = waitRes.changed
-                            ? String(format: "wait_for_change detected pixel change (diff=%.3f) after %dms.", waitRes.diff, waitRes.waitedMs)
-                            : String(format: "wait_for_change timed out after %dms with no pixel change.", waitRes.waitedMs)
+                        let effectNote = session.hasPendingUserMessages
+                            ? String(format: "wait_for_change interrupted early after %dms because user spoke.", waitRes.waitedMs)
+                            : (waitRes.changed
+                                ? String(format: "wait_for_change detected pixel change (diff=%.3f) after %dms.", waitRes.diff, waitRes.waitedMs)
+                                : String(format: "wait_for_change timed out after %dms with no pixel change.", waitRes.waitedMs))
                         DiagnosticsLog.log("HARNESS_WAIT_CHANGE \(effectNote)")
                         RunRecorder.shared.recordEffect(step: step, action: "wait_for_change", diff: waitRes.diff, settleMs: waitRes.waitedMs, titleChanged: false)
                         session.appendTurn(
                             stepNumber: step,
                             observationHeader: stepObsHeader,
                             frameBase64: curFrame.jpegBase64,
+                            userMessage: turnUserMessageJoined,
                             assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
                             resultSummary: effectNote,
@@ -885,6 +1118,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     telemetry.statusMessage = "\(stepPrefix)\(actionSummary)"
                     overlay.updateTelemetry(telemetry)
 
+                    // In Voice Mode, speak a brief live acknowledgment right when responding to a fresh user utterance
+                    // (without narrating repetitive intermediate steps!)
+                    let isDoneFlag = decision.done ?? (decision.action == .point || decision.action == .hover)
+                    let isTerminalAction = decision.action == .done || decision.action == .annotate || decision.action == .dismissOverlays || isDoneFlag
+                    if isVoiceModeEnabled, !isTerminalAction, (!turnUserMessages.isEmpty || step == 1),
+                       let spoken = decision.speak?.trimmingCharacters(in: .whitespacesAndNewlines), !spoken.isEmpty {
+                        speakIfVoiceMode(spoken)
+                    }
+
                     let recPt: CGPoint? = {
                         if let mx = decision.x, let my = decision.y, (mx > 0 || my > 0) {
                             return usedDisplay.quartzPoint(fromModelX: mx, y: my)
@@ -933,19 +1175,45 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     if cursorDriver.isAbortRequested { return }
 
-                    // Strictly respect the model's completion decision (`done: true` or terminal actions)
-                    let isDoneFlag = decision.done ?? (decision.action == .point || decision.action == .hover)
-                    if decision.action == .done || decision.action == .annotate || decision.action == .dismissOverlays || isDoneFlag {
+                    // Strictly respect the model's completion decision (`done: true` or terminal actions),
+                    // EXCEPT if the user spoke a brand-new live message while this final step was executing!
+                    if isTerminalAction {
+                        if session.hasPendingUserMessages {
+                            session.appendTurn(
+                                stepNumber: step,
+                                observationHeader: stepObsHeader,
+                                frameBase64: curFrame.jpegBase64,
+                                userMessage: turnUserMessageJoined,
+                                assistantThinking: stepThinking,
+                                assistantJSON: stepRawJSON,
+                                resultSummary: "Completed prior step (\(actionSummary)), and user spoke a new message.",
+                                hadVisualChange: nil
+                            )
+                            continue
+                        }
+                        // Preserve the final turn in session history too so conversational follow-ups know what just completed!
+                        session.appendTurn(
+                            stepNumber: step,
+                            observationHeader: stepObsHeader,
+                            frameBase64: curFrame.jpegBase64,
+                            userMessage: turnUserMessageJoined,
+                            assistantThinking: stepThinking,
+                            assistantJSON: stepRawJSON,
+                            resultSummary: "Completed (\(actionSummary)).",
+                            hadVisualChange: nil
+                        )
                         let elapsed = CFAbsoluteTimeGetCurrent() - cmdStart
                         harness.completeActiveSession()
                         telemetry.mode = .idle
                         telemetry.statusMessage = String(format: "✓ %@ (%.1fs)", actionSummary, elapsed)
                         overlay.updateTelemetry(telemetry)
+                        speakIfVoiceMode(actionSummary, force: true)
                         scheduleCursorAutoHide()
                         return
                     }
 
-                    // Layer 1 — Reactive Visual Settling (pure perception hygiene: wait for real paint/animations to settle)
+                    // Layer 1 — Reactive Visual Settling (pure perception hygiene: wait for real paint/animations to settle;
+                    // breaks immediately if the user speaks mid-settle!)
                     let settle = HarnessSession.settleWindowMs(for: decision)
                     let settleRes = await screenWatcher.waitForWindowToSettle(
                         regionQuartz: effectRegion,
@@ -957,7 +1225,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         initialWaitMs: settle.maxMs,
                         maxSettleMs: 2600,
                         quietPeriodMs: 190,
-                        shouldCancel: { [cursorDriver] in cursorDriver.isAbortRequested }
+                        shouldCancel: { [cursorDriver, session] in cursorDriver.isAbortRequested || session.hasPendingUserMessages }
                     )
                     if Task.isCancelled || cursorDriver.isAbortRequested { return }
 
@@ -1002,6 +1270,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         stepNumber: step,
                         observationHeader: stepObsHeader,
                         frameBase64: curFrame.jpegBase64,
+                        userMessage: turnUserMessageJoined,
                         assistantThinking: stepThinking,
                         assistantJSON: stepRawJSON,
                         resultSummary: resultSummary,
@@ -1014,6 +1283,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     telemetry.mode = .error
                     telemetry.statusMessage = "Error: \(error.localizedDescription)"
                     overlay.updateTelemetry(telemetry)
+                    speakIfVoiceMode("Hit an error: \(error.localizedDescription)", force: true)
                     scheduleCursorAutoHide(after: 3.0)
                     return
                 }
@@ -1023,8 +1293,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = harness.pauseActiveSession()
             let elapsed = CFAbsoluteTimeGetCurrent() - cmdStart
             telemetry.mode = .paused
-            telemetry.statusMessage = String(format: "Paused at step %d (%.0fs) · ⌥Space “continue”", session.stepCount, elapsed)
+            telemetry.statusMessage = String(format: "Paused at step %d (%.0fs) · say “continue” or ⌥Space", session.stepCount, elapsed)
             overlay.updateTelemetry(telemetry)
+            speakIfVoiceMode("Paused at step \(session.stepCount). Say continue whenever you're ready.", force: true)
             scheduleCursorAutoHide()
         }
     }
@@ -1198,6 +1469,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         commandBar.toggle()
     }
 
+    @objc private func toggleVoiceModeMenu() {
+        toggleVoiceMode()
+    }
+
+    @objc private func resetConversationContext() {
+        harness.clearAllSessions()
+        telemetry.statusMessage = "Conversation context reset · ready for a fresh task"
+        overlay.updateTelemetry(telemetry)
+        speakIfVoiceMode("Context cleared.", force: true)
+    }
+
     @objc private func clearOverlays() {
         overlay.clearAnnotations()
         overlay.hideCursor()
@@ -1282,6 +1564,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openMicrophoneSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
             NSWorkspace.shared.open(url)
         }
     }

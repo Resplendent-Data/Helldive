@@ -528,8 +528,11 @@ public struct TelemetryState: Sendable {
     public var clefStatus: String = ""
     public var lastSys1: LatencyMetrics?
     public var lastSys2: LatencyMetrics?
-    public var statusMessage: String = "Ready · Press ⌥Space to command"
+    public var statusMessage: String = "Ready · ⌥Space type · ⌥⇧Space voice"
     public var dryRunMode: Bool = false
     public var screenRecordingGranted: Bool = false
     public var accessibilityGranted: Bool = false
+    public var voiceActive: Bool = false
+    public var voiceListening: Bool = false
+    public var voiceTranscript: String = ""
 }

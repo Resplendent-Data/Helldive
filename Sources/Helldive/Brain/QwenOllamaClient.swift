@@ -306,13 +306,16 @@ public actor QwenOllamaClient {
                     let prev = harnessContext.recentTurns[idx - 1]
                     if !prev.assistantThinking.isEmpty {
                         let isRecent = (totalPriorTurns - idx) <= 4
-                        let cap = isRecent ? 3200 : 1200
+                        let cap = isRecent ? 2400 : 600
                         let th = prev.assistantThinking.count > cap
                             ? String(prev.assistantThinking.prefix(cap)) + "…"
                             : prev.assistantThinking
                         userLines.append("Your reasoning on Step \(prev.stepNumber): \(th)")
                     }
                     userLines.append("Result of Step \(prev.stepNumber): \(prev.resultSummary)")
+                }
+                if let um = turn.userMessage, !um.isEmpty {
+                    userLines.append("User said: \"\(um)\"")
                 }
                 userLines.append(turn.observationHeader)
                 let turnText = userLines.joined(separator: "\n")
@@ -338,6 +341,10 @@ public actor QwenOllamaClient {
 
         // Current live observation turn
         var curLines: [String] = []
+        if !harnessContext.liveUserMessages.isEmpty {
+            let joined = harnessContext.liveUserMessages.joined(separator: " | ")
+            curLines.append("User just said: \"\(joined)\"")
+        }
         if harnessContext.recentTurns.isEmpty {
             curLines.append("Goal: \(harnessContext.goal)")
             if let compacted = harnessContext.compactedContext, !compacted.isEmpty {
@@ -348,8 +355,8 @@ public actor QwenOllamaClient {
             }
         } else if let lastTurn = harnessContext.recentTurns.last {
             if !lastTurn.assistantThinking.isEmpty {
-                let th = lastTurn.assistantThinking.count > 3200
-                    ? String(lastTurn.assistantThinking.prefix(3200)) + "…"
+                let th = lastTurn.assistantThinking.count > 2400
+                    ? String(lastTurn.assistantThinking.prefix(2400)) + "…"
                     : lastTurn.assistantThinking
                 curLines.append("Your reasoning on Step \(lastTurn.stepNumber): \(th)")
             }

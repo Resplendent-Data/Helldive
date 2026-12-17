@@ -49,6 +49,8 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <string>Helldive watches your screen locally via ScreenCaptureKit to feed your local vision model.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Helldive uses macOS Accessibility to inspect UI elements and execute cooperative cursor actions.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Helldive listens locally on your Mac via Apple Neural Engine (Silero VAD + Parakeet) for continuous hands-free voice control.</string>
 </dict>
 </plist>
 EOF

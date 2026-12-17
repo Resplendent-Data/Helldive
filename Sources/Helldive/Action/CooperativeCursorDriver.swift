@@ -15,6 +15,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
     public var onHumanTakeover: (@Sendable () -> Void)?
     public var onEmergencyStop: (@Sendable () -> Void)?
     public var onToggleCommandBar: (@Sendable () -> Void)?
+    public var onToggleVoiceMode: (@Sendable () -> Void)?
 
     private let stateLock = NSLock()
     private var _isCommandSessionActive: Bool = false
@@ -27,6 +28,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var hotKeyRef: EventHotKeyRef?
+    private var voiceHotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
 
     public init() {}
@@ -121,17 +123,33 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         return true
     }
 
-    /// Register Carbon global hotkey (Option+Space) so it consumes the keystroke cleanly without typing a space.
+    /// Register Carbon global hotkeys:
+    /// - Option+Space (`id=1`): toggle text Command Bar
+    /// - Option+Shift+Space (`id=2`): toggle Continuous Full-Duplex Voice Mode
     public func registerGlobalHotkey() {
         if hotKeyRef != nil { return }
         var eventSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, userData in
-                guard let userData else { return noErr }
+            { _, event, userData in
+                guard let userData, let event else { return noErr }
                 let driver = Unmanaged<CooperativeCursorDriver>.fromOpaque(userData).takeUnretainedValue()
-                driver.onToggleCommandBar?()
+                var hkID = EventHotKeyID()
+                let status = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                if status == noErr && hkID.id == 2 {
+                    driver.onToggleVoiceMode?()
+                } else {
+                    driver.onToggleCommandBar?()
+                }
                 return noErr
             },
             1,
@@ -139,14 +157,23 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             refcon,
             &hotKeyHandlerRef
         )
-        let hotKeyID = EventHotKeyID(signature: OSType(0x48445645), id: 1) // 'HDVE'
+        let cmdHotKeyID = EventHotKeyID(signature: OSType(0x48445645), id: 1) // 'HDVE' #1
         RegisterEventHotKey(
             UInt32(kVK_Space),
             UInt32(optionKey),
-            hotKeyID,
+            cmdHotKeyID,
             GetApplicationEventTarget(),
             0,
             &hotKeyRef
+        )
+        let voiceHotKeyID = EventHotKeyID(signature: OSType(0x48445645), id: 2) // 'HDVE' #2
+        RegisterEventHotKey(
+            UInt32(kVK_Space),
+            UInt32(optionKey | shiftKey),
+            voiceHotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &voiceHotKeyRef
         )
     }
 
@@ -154,6 +181,10 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         if let hk = hotKeyRef {
             UnregisterEventHotKey(hk)
             hotKeyRef = nil
+        }
+        if let vhk = voiceHotKeyRef {
+            UnregisterEventHotKey(vhk)
+            voiceHotKeyRef = nil
         }
         if let handler = hotKeyHandlerRef {
             RemoveEventHandler(handler)

@@ -2,19 +2,21 @@ import CoreGraphics
 import Foundation
 
 /// A single completed turn in the agent's full multi-turn conversation history.
-/// Preserves the model's reasoning tokens (`assistantThinking`), exact JSON action, and objective execution result!
+/// Preserves the model's reasoning tokens (`assistantThinking`), live user voice/text interjections,
+/// exact JSON action, and objective execution result!
 public struct HarnessTurnRecord: Sendable {
     public let stepNumber: Int
     public let observationHeader: String
     public var frameBase64: String?
+    public let userMessage: String?
     public let assistantThinking: String
     public let assistantJSON: String
     public let resultSummary: String
 }
 
 /// Immutable pure-context snapshot handed to the VLM on each turn.
-/// Deep-Agent architecture: preserves full multi-turn history + reasoning tokens, external scratchpad notes,
-/// and LLM-compacted older context when token count grows large — ZERO harness decision overrides!
+/// Deep-Agent architecture: preserves full multi-turn history + reasoning tokens, live user voice/text messages,
+/// external scratchpad notes, and LLM-compacted older context when token count grows large — ZERO harness decision overrides!
 public struct HarnessTurnContext: Sendable {
     public let goal: String
     public let stepNumber: Int
@@ -24,6 +26,7 @@ public struct HarnessTurnContext: Sendable {
     public let workspaceNotes: String?
     public let compactedContext: String?
     public let recentTurns: [HarnessTurnRecord]
+    public let liveUserMessages: [String]
     public let activeViewportNote: String?
     public let factualNote: String?
     public let reasoningEffort: String
@@ -35,11 +38,14 @@ public struct HarnessTurnContext: Sendable {
 /// 2. Provide an external persistent scratchpad (`workspace_notes.md`) and un-truncated `plan`/`memory` outside the rolling thread.
 /// 3. Trigger real LLM context compaction ONLY when `lastPromptTokens` approaches the model's budget.
 /// 4. Report objective observations without overriding or making decisions for the model.
-public final class HarnessSession {
+public final class HarnessSession: @unchecked Sendable {
     public let id: UUID = UUID()
     public let createdAt: Date = Date()
+    public var lastActivityAt: Date = Date()
     public let originalGoal: String
     public var steeringNotes: [String] = []
+    private let pendingLock = NSLock()
+    private var _pendingUserMessages: [String] = []
     public var stepCount: Int = 0
     public var stepBudget: Int = 120
     public var defaultReasoningEffort: String
@@ -71,8 +77,47 @@ public final class HarnessSession {
 
     public var effectiveGoal: String {
         if steeringNotes.isEmpty { return originalGoal }
-        let tail = steeringNotes.suffix(2).joined(separator: "; ")
-        return "\(originalGoal) [User update: \(tail)]"
+        let tail = steeringNotes.suffix(3).joined(separator: "; ")
+        return "\(originalGoal) [User updates: \(tail)]"
+    }
+
+    /// Enqueue a live user utterance/message to be delivered to the model immediately on the next observation turn.
+    public func enqueueUserMessage(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingLock.lock()
+        _pendingUserMessages.append(trimmed)
+        pendingLock.unlock()
+        steeringNotes.append(trimmed)
+        if steeringNotes.count > 12 {
+            steeringNotes.removeFirst(steeringNotes.count - 12)
+        }
+        lastActivityAt = Date()
+        persistScratchpadToDisk()
+    }
+
+    /// Re-prepend undelivered messages ahead of any newly arrived utterances (e.g., when a mid-flight pivot aborts a step).
+    public func prependPendingUserMessages(_ messages: [String]) {
+        guard !messages.isEmpty else { return }
+        pendingLock.lock()
+        _pendingUserMessages = messages + _pendingUserMessages
+        pendingLock.unlock()
+    }
+
+    /// Atomically drains queued user messages for the upcoming VLM turn.
+    public func drainPendingUserMessages() -> [String] {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        guard !_pendingUserMessages.isEmpty else { return [] }
+        let msgs = _pendingUserMessages
+        _pendingUserMessages.removeAll()
+        return msgs
+    }
+
+    public var hasPendingUserMessages: Bool {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return !_pendingUserMessages.isEmpty
     }
 
     /// Persist model-emitted state fields (`plan`, `memory`, `think`, `clear_region`).
@@ -143,11 +188,13 @@ public final class HarnessSession {
         stepNumber: Int,
         observationHeader: String,
         frameBase64: String?,
+        userMessage: String? = nil,
         assistantThinking: String,
         assistantJSON: String,
         resultSummary: String,
         hadVisualChange: Bool?
     ) {
+        lastActivityAt = Date()
         if let changed = hadVisualChange {
             consecutiveNoChange = changed ? 0 : (consecutiveNoChange + 1)
         } else {
@@ -162,6 +209,7 @@ public final class HarnessSession {
             stepNumber: stepNumber,
             observationHeader: observationHeader,
             frameBase64: frameBase64,
+            userMessage: userMessage,
             assistantThinking: assistantThinking.trimmingCharacters(in: .whitespacesAndNewlines),
             assistantJSON: assistantJSON,
             resultSummary: resultSummary
@@ -213,7 +261,7 @@ public final class HarnessSession {
         }
     }
 
-    public func buildTurnContext() -> HarnessTurnContext {
+    public func buildTurnContext(liveUserMessages: [String] = []) -> HarnessTurnContext {
         let viewportNote: String? = {
             if useFullScreenNextStep {
                 return "Viewport: full desktop screenshot."
@@ -240,6 +288,7 @@ public final class HarnessSession {
             workspaceNotes: workspaceNotes.isEmpty ? nil : workspaceNotes,
             compactedContext: compactedContext,
             recentTurns: turnHistory,
+            liveUserMessages: liveUserMessages,
             activeViewportNote: viewportNote,
             factualNote: factualNote,
             reasoningEffort: recommendedReasoningEffort()
@@ -266,11 +315,16 @@ public final class HarnessSession {
     }
 }
 
-/// Manages active & paused sessions with cooperative human Pause/Resume/Steer semantics.
+/// Manages continuous conversational sessions with mid-flight steering & seamless Pause/Resume.
 @MainActor
 public final class AgentHarness {
     public private(set) var activeSession: HarnessSession?
     public private(set) var pausedSession: HarnessSession?
+    /// Keeps the most recent completed or paused session warm for 10 minutes so continuous voice/text follow-ups
+    /// retain full multi-turn reasoning & workspace notes unless the user explicitly resets.
+    public private(set) var recentSession: HarnessSession?
+
+    private static let sessionContinuityWindowSeconds: TimeInterval = 600
 
     public init() {}
 
@@ -279,47 +333,66 @@ public final class AgentHarness {
         case fresh(HarnessSession)
     }
 
-    public func resolveSession(for command: String, defaultReasoningEffort: String = "minimal") -> SessionResolution {
+    public func resolveSession(
+        for command: String,
+        defaultReasoningEffort: String = "minimal",
+        preferContinuity: Bool = true
+    ) -> SessionResolution {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         let lc = trimmed.lowercased()
 
-        if let paused = pausedSession {
-            let pureResumes: Set<String> = [
-                "resume", "continue", "keep going", "go on", "carry on", "unpause",
-            ]
-            if pureResumes.contains(lc) {
-                paused.isPaused = false
-                paused.defaultReasoningEffort = defaultReasoningEffort
-                if paused.stepCount >= paused.stepBudget - 10 {
-                    paused.stepBudget += 60
-                }
-                paused.consecutiveNoChange = 0
-                activeSession = paused
-                pausedSession = nil
-                DiagnosticsLog.log("HARNESS resumed session id=\(paused.id.uuidString.prefix(6)) goal=\"\(paused.originalGoal)\" step=\(paused.stepCount)/\(paused.stepBudget) effort=\(defaultReasoningEffort)")
-                return .resumed(paused, steered: false)
-            }
+        // Explicit clean-slate reset phrases
+        let resetPrefixes = ["new task", "start over", "fresh session", "reset session", "new session", "forget everything"]
+        let forceFresh = resetPrefixes.contains(where: { lc == $0 || lc.hasPrefix($0 + " ") || lc.hasPrefix($0 + ":") || lc.hasPrefix($0 + ",") })
 
-            let steerPrefixes = ["steer ", "steer:", "instead ", "actually ", "next ", "now try ", "try "]
-            if steerPrefixes.contains(where: { lc.hasPrefix($0) }) {
-                paused.isPaused = false
-                paused.defaultReasoningEffort = defaultReasoningEffort
-                paused.steeringNotes.append(trimmed)
-                if paused.stepCount >= paused.stepBudget - 10 {
-                    paused.stepBudget += 60
+        if !forceFresh, let candidate = pausedSession ?? recentSession {
+            let age = Date().timeIntervalSince(candidate.lastActivityAt)
+            if age <= Self.sessionContinuityWindowSeconds {
+                let pureResumes: Set<String> = [
+                    "resume", "continue", "keep going", "go on", "carry on", "unpause", "keep playing",
+                ]
+                candidate.isPaused = false
+                candidate.defaultReasoningEffort = defaultReasoningEffort
+                candidate.lastActivityAt = Date()
+                if candidate.stepCount >= candidate.stepBudget - 15 {
+                    candidate.stepBudget += 60
                 }
-                paused.consecutiveNoChange = 0
-                activeSession = paused
-                pausedSession = nil
-                DiagnosticsLog.log("HARNESS steered session id=\(paused.id.uuidString.prefix(6)) steer=\"\(trimmed)\"")
-                return .resumed(paused, steered: true)
+                candidate.consecutiveNoChange = 0
+
+                if pureResumes.contains(lc) {
+                    activeSession = candidate
+                    pausedSession = nil
+                    recentSession = candidate
+                    DiagnosticsLog.log("HARNESS resumed session id=\(candidate.id.uuidString.prefix(6)) goal=\"\(candidate.originalGoal)\" step=\(candidate.stepCount)/\(candidate.stepBudget) effort=\(defaultReasoningEffort)")
+                    return .resumed(candidate, steered: false)
+                }
+
+                if preferContinuity || pausedSession != nil {
+                    candidate.enqueueUserMessage(trimmed)
+                    activeSession = candidate
+                    pausedSession = nil
+                    recentSession = candidate
+                    DiagnosticsLog.log("HARNESS continued session id=\(candidate.id.uuidString.prefix(6)) step=\(candidate.stepCount) msg=\"\(trimmed)\"")
+                    return .resumed(candidate, steered: true)
+                }
             }
         }
 
         pausedSession = nil
-        let fresh = HarnessSession(goal: trimmed, defaultReasoningEffort: defaultReasoningEffort)
+        let cleanGoal: String = {
+            if forceFresh {
+                for p in resetPrefixes where lc.hasPrefix(p) {
+                    let rest = trimmed.dropFirst(p.count).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":,.-")))
+                    if !rest.isEmpty { return rest }
+                }
+            }
+            return trimmed
+        }()
+
+        let fresh = HarnessSession(goal: cleanGoal, defaultReasoningEffort: defaultReasoningEffort)
         activeSession = fresh
-        DiagnosticsLog.log("HARNESS new session id=\(fresh.id.uuidString.prefix(6)) budget=\(fresh.stepBudget) effort=\(defaultReasoningEffort) goal=\"\(trimmed)\"")
+        recentSession = fresh
+        DiagnosticsLog.log("HARNESS new session id=\(fresh.id.uuidString.prefix(6)) budget=\(fresh.stepBudget) effort=\(defaultReasoningEffort) goal=\"\(cleanGoal)\"")
         return .fresh(fresh)
     }
 
@@ -327,9 +400,11 @@ public final class AgentHarness {
     public func pauseActiveSession() -> HarnessSession? {
         guard let session = activeSession else { return nil }
         activeSession = nil
+        session.lastActivityAt = Date()
         if session.stepCount >= 1 {
             session.isPaused = true
             pausedSession = session
+            recentSession = session
             DiagnosticsLog.log("HARNESS paused session id=\(session.id.uuidString.prefix(6)) at step \(session.stepCount)/\(session.stepBudget)")
             return session
         }
@@ -339,9 +414,15 @@ public final class AgentHarness {
     public func clearAllSessions() {
         activeSession = nil
         pausedSession = nil
+        recentSession = nil
+        DiagnosticsLog.log("HARNESS cleared all sessions")
     }
 
     public func completeActiveSession() {
+        if let s = activeSession {
+            s.lastActivityAt = Date()
+            recentSession = s
+        }
         activeSession = nil
         pausedSession = nil
     }

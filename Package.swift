@@ -10,18 +10,22 @@ let package = Package(
         .executable(name: "Helldive", targets: ["Helldive"])
     ],
     dependencies: [
-        .package(url: "https://github.com/FluidInference/FluidUse.git", branch: "main")
+        .package(url: "https://github.com/FluidInference/FluidUse.git", branch: "main"),
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.12.0"),
     ],
     targets: [
         .executableTarget(
             name: "Helldive",
             dependencies: [
-                .product(name: "FluidUse", package: "FluidUse")
+                .product(name: "FluidUse", package: "FluidUse"),
+                .product(name: "FluidAudio", package: "FluidAudio"),
             ],
             path: "Sources/Helldive",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreMedia"),

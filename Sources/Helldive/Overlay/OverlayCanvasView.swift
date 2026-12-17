@@ -746,38 +746,52 @@ public final class OverlayCanvasView: NSView {
     }
 
     private func drawTelemetryPill(in ctx: CGContext) {
+        let isVoiceSpeakingNow = telemetry.voiceListening
         let isActiveWork: Bool
         let dotColor: NSColor
-        switch telemetry.mode {
-        case .idle:
-            dotColor = NSColor(calibratedRed: 0.28, green: 0.88, blue: 0.52, alpha: 1.0)
-            isActiveWork = false
-        case .prewarming:
-            dotColor = NSColor(calibratedRed: 0.28, green: 0.88, blue: 0.52, alpha: 0.78)
-            isActiveWork = false
-        case .thinkingFast, .acting:
-            dotColor = NSColor(calibratedRed: 0.22, green: 0.82, blue: 1.0, alpha: 1.0)
+        if isVoiceSpeakingNow {
+            dotColor = NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.42, alpha: 1.0)
             isActiveWork = true
-        case .thinkingDeep:
-            dotColor = NSColor(calibratedRed: 0.72, green: 0.52, blue: 1.0, alpha: 1.0)
-            isActiveWork = true
-        case .multiStep:
-            dotColor = NSColor(calibratedRed: 0.30, green: 0.86, blue: 1.0, alpha: 1.0)
-            isActiveWork = true
-        case .paused, .humanOverride, .aborted:
-            dotColor = NSColor(calibratedRed: 1.0, green: 0.58, blue: 0.22, alpha: 1.0)
-            isActiveWork = false
-        case .error:
-            dotColor = NSColor(calibratedRed: 1.0, green: 0.30, blue: 0.34, alpha: 1.0)
-            isActiveWork = false
+        } else {
+            switch telemetry.mode {
+            case .idle:
+                dotColor = telemetry.voiceActive
+                    ? NSColor(calibratedRed: 0.24, green: 0.90, blue: 0.68, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.28, green: 0.88, blue: 0.52, alpha: 1.0)
+                isActiveWork = false
+            case .prewarming:
+                dotColor = NSColor(calibratedRed: 0.28, green: 0.88, blue: 0.52, alpha: 0.78)
+                isActiveWork = false
+            case .thinkingFast, .acting:
+                dotColor = NSColor(calibratedRed: 0.22, green: 0.82, blue: 1.0, alpha: 1.0)
+                isActiveWork = true
+            case .thinkingDeep:
+                dotColor = NSColor(calibratedRed: 0.72, green: 0.52, blue: 1.0, alpha: 1.0)
+                isActiveWork = true
+            case .multiStep:
+                dotColor = NSColor(calibratedRed: 0.30, green: 0.86, blue: 1.0, alpha: 1.0)
+                isActiveWork = true
+            case .paused, .humanOverride, .aborted:
+                dotColor = NSColor(calibratedRed: 1.0, green: 0.58, blue: 0.22, alpha: 1.0)
+                isActiveWork = false
+            case .error:
+                dotColor = NSColor(calibratedRed: 1.0, green: 0.30, blue: 0.34, alpha: 1.0)
+                isActiveWork = false
+            }
         }
 
-        // Keep the top pill crystal clear and human-readable: show what Helldive is actively working on!
+        // Keep the top pill crystal clear and human-readable: show live speech OR what Helldive is actively working on!
         var primaryText: String
-        if !telemetry.statusMessage.isEmpty {
-            primaryText = telemetry.statusMessage
+        if isVoiceSpeakingNow {
+            if !telemetry.voiceTranscript.isEmpty {
+                primaryText = "🎙 “\(telemetry.voiceTranscript.suffix(76))”"
+            } else {
+                primaryText = "🎙 Listening…"
+            }
+        } else if !telemetry.statusMessage.isEmpty {
+            primaryText = telemetry.voiceActive ? "🎙 " + telemetry.statusMessage : telemetry.statusMessage
         } else {
-            primaryText = "Helldive · Ready (⌥Space)"
+            primaryText = telemetry.voiceActive ? "🎙 Voice live · Just talk" : "Helldive · ⌥Space type · ⌥⇧Space voice"
         }
         if telemetry.dryRunMode {
             primaryText = "[DRY-RUN] " + primaryText
