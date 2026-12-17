@@ -21,9 +21,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activeCommandTask: Task<Void, Never>?
     private var activeDeepTask: Task<Void, Never>?
     private var cursorAutoHideTask: Task<Void, Never>?
+    private var replyCardAutoDismissTask: Task<Void, Never>?
     private var activeStepUserInterruptHandler: (() -> Void)?
     private var isVoiceModeEnabled: Bool = false
-    private var lastVoiceSpokenSummary: String = ""
     private var cacheAgeTimer: Timer?
     private var layoutTimer: Timer?
     private var layoutTickCounter: Int = 0
@@ -282,9 +282,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 if self.telemetry.voiceTranscript.isEmpty {
                     self.telemetry.voiceTranscript = "…"
                 }
-            case .speaking:
-                self.telemetry.voiceActive = true
-                self.telemetry.voiceListening = false
             case .error:
                 self.isVoiceModeEnabled = false
                 self.voiceModeMenuItem?.state = .off
@@ -512,7 +509,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - Continuous Full-Duplex Voice Mode & Mid-Flight Steering
+    // MARK: - Silent Continuous Listening & Annotation-Card Replies
 
     private func toggleVoiceMode() {
         if voiceEngine.isActiveOrStarting || isVoiceModeEnabled {
@@ -530,25 +527,62 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             isVoiceModeEnabled = true
             voiceModeMenuItem?.state = .on
             telemetry.voiceActive = true
-            telemetry.statusMessage = "Starting continuous voice (ANE)…"
+            telemetry.statusMessage = "Starting silent continuous listening (ANE)…"
             overlay.updateTelemetry(telemetry)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.voiceEngine.start()
-                if self.voiceEngine.isRunning {
-                    self.voiceEngine.speak("Listening.", interruptExisting: true)
-                }
             }
         }
     }
 
-    private func speakIfVoiceMode(_ text: String, force: Bool = false) {
-        guard isVoiceModeEnabled, voiceEngine.isRunning else { return }
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Shows a single non-occluding on-screen annotation card (completely silent — zero TTS!).
+    /// Automatically dodges text blocks, caret, and mouse cursor via `NonOccludingLayoutEngine`,
+    /// and auto-dismisses cleanly after `autoDismissSeconds` so it never clutters the screen.
+    private func showReplyCard(
+        title: String = "Helldive",
+        body: String,
+        anchorQuartz: CGPoint? = nil,
+        sourceBundleID: String? = nil,
+        autoDismissSeconds: Double = 9.0
+    ) {
+        let cleaned = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
-        if !force && cleaned.lowercased() == lastVoiceSpokenSummary.lowercased() { return }
-        lastVoiceSpokenSummary = cleaned
-        voiceEngine.speak(cleaned, interruptExisting: true)
+
+        let display = screenWatcher.currentDisplayGeometry()
+        let anchor: CGPoint = anchorQuartz ?? {
+            if let wf = cachedWindowFrame, wf.width > 40, wf.height > 40 {
+                return CGPoint(x: wf.midX, y: min(wf.minY + 120, wf.midY))
+            }
+            return CGPoint(x: display.quartzBounds.midX, y: display.quartzBounds.minY + 140)
+        }()
+
+        let existing = overlay.activeAnnotations().filter { $0.tag != "reply" }
+        let replyNote = OverlayAnnotation(
+            tag: "reply",
+            anchorQuartzPoint: anchor,
+            highlightQuartzRect: nil,
+            title: title,
+            body: cleaned,
+            sourceBundleID: sourceBundleID
+        )
+        overlay.setAnnotations(existing + [replyNote])
+        runLayoutSolve(forceRefreshAX: true)
+
+        replyCardAutoDismissTask?.cancel()
+        if autoDismissSeconds > 0 {
+            replyCardAutoDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(autoDismissSeconds * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                self.overlay.dismissAnnotations(tags: ["reply"])
+            }
+        }
+    }
+
+    private func clearReplyCard() {
+        replyCardAutoDismissTask?.cancel()
+        replyCardAutoDismissTask = nil
+        overlay.dismissAnnotations(tags: ["reply"])
     }
 
     private func handleVoiceUtterance(_ utterance: String, asrMs: Double) {
@@ -562,7 +596,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         DiagnosticsLog.log(String(format: "VOICE_DISPATCH (asr=%.0fms, running=%@) \"%@\"", asrMs, activeCommandTask != nil ? "true" : "false", trimmed))
 
-        // 1. Instant voice stop / pause commands
+        // 1. Instant voice stop / pause commands (silent — visual pill + optional card only)
         let pausePhrases: Set<String> = [
             "stop", "stop it", "stop that", "hold on", "pause", "freeze", "wait a second", "wait", "hang on",
         ]
@@ -571,22 +605,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         ]
         if abortPhrases.contains(normalized) {
             if activeCommandTask != nil || activeDeepTask != nil {
-                handleInterrupt(mode: .aborted, message: "Stopped by voice")
-                speakIfVoiceMode("Stopped.", force: true)
+                handleInterrupt(mode: .aborted, message: "Stopped")
             } else {
                 harness.clearAllSessions()
+                clearReplyCard()
                 telemetry.statusMessage = "Context cleared · Listening"
                 overlay.updateTelemetry(telemetry)
-                speakIfVoiceMode("Okay, cleared.", force: true)
             }
             return
         }
         if pausePhrases.contains(normalized) {
             if activeCommandTask != nil || activeDeepTask != nil {
-                handleInterrupt(mode: .humanOverride, message: "Paused by voice")
-                speakIfVoiceMode("Paused.", force: true)
-            } else {
-                speakIfVoiceMode("Ready whenever you are.", force: true)
+                handleInterrupt(mode: .humanOverride, message: "Paused")
+                showReplyCard(title: "Paused", body: "Paused — say “continue” or give a new instruction anytime.", autoDismissSeconds: 5.0)
             }
             return
         }
@@ -613,6 +644,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         activeCommandTask?.cancel()
         activeDeepTask?.cancel()
         cursorAutoHideTask?.cancel()
+        clearReplyCard()
         activeStepUserInterruptHandler = nil
         cursorDriver.requestAbort()
 
@@ -703,7 +735,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     telemetry.mode = .error
                     telemetry.statusMessage = "No screen capture! Re-enable Helldive in Screen Recording Settings & relaunch"
                     overlay.updateTelemetry(telemetry)
-                    speakIfVoiceMode("I can't see the screen. Please check Screen Recording permissions.", force: true)
+                    showReplyCard(title: "Screen Recording Needed", body: "Re-enable Helldive in Screen Recording Settings and relaunch.", autoDismissSeconds: 10.0)
                     return
                 }
 
@@ -1118,14 +1150,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     telemetry.statusMessage = "\(stepPrefix)\(actionSummary)"
                     overlay.updateTelemetry(telemetry)
 
-                    // In Voice Mode, speak a brief live acknowledgment right when responding to a fresh user utterance
-                    // (without narrating repetitive intermediate steps!)
                     let isDoneFlag = decision.done ?? (decision.action == .point || decision.action == .hover)
                     let isTerminalAction = decision.action == .done || decision.action == .annotate || decision.action == .dismissOverlays || isDoneFlag
-                    if isVoiceModeEnabled, !isTerminalAction, (!turnUserMessages.isEmpty || step == 1),
-                       let spoken = decision.speak?.trimmingCharacters(in: .whitespacesAndNewlines), !spoken.isEmpty {
-                        speakIfVoiceMode(spoken)
-                    }
 
                     let recPt: CGPoint? = {
                         if let mx = decision.x, let my = decision.y, (mx > 0 || my > 0) {
@@ -1207,7 +1233,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         telemetry.mode = .idle
                         telemetry.statusMessage = String(format: "✓ %@ (%.1fs)", actionSummary, elapsed)
                         overlay.updateTelemetry(telemetry)
-                        speakIfVoiceMode(actionSummary, force: true)
+                        // Silent visual reply via non-occluding annotation card (unless the model already placed an `annotate` card or dismissed overlays)
+                        if decision.action != .annotate && decision.action != .dismissOverlays,
+                           let replyText = (decision.text?.isEmpty == false ? decision.text : decision.speak)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !replyText.isEmpty {
+                            showReplyCard(
+                                title: "Helldive",
+                                body: replyText,
+                                anchorQuartz: recPt,
+                                sourceBundleID: curBundleID,
+                                autoDismissSeconds: 9.0
+                            )
+                        }
                         scheduleCursorAutoHide()
                         return
                     }
@@ -1283,7 +1320,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     telemetry.mode = .error
                     telemetry.statusMessage = "Error: \(error.localizedDescription)"
                     overlay.updateTelemetry(telemetry)
-                    speakIfVoiceMode("Hit an error: \(error.localizedDescription)", force: true)
+                    showReplyCard(title: "Helldive Error", body: error.localizedDescription, sourceBundleID: curBundleID, autoDismissSeconds: 9.0)
                     scheduleCursorAutoHide(after: 3.0)
                     return
                 }
@@ -1295,7 +1332,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             telemetry.mode = .paused
             telemetry.statusMessage = String(format: "Paused at step %d (%.0fs) · say “continue” or ⌥Space", session.stepCount, elapsed)
             overlay.updateTelemetry(telemetry)
-            speakIfVoiceMode("Paused at step \(session.stepCount). Say continue whenever you're ready.", force: true)
+            showReplyCard(title: "Paused", body: "Paused at step \(session.stepCount). Say “continue” or press ⌥Space whenever you're ready.", autoDismissSeconds: 8.0)
             scheduleCursorAutoHide()
         }
     }
@@ -1475,9 +1512,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func resetConversationContext() {
         harness.clearAllSessions()
+        clearReplyCard()
         telemetry.statusMessage = "Conversation context reset · ready for a fresh task"
         overlay.updateTelemetry(telemetry)
-        speakIfVoiceMode("Context cleared.", force: true)
     }
 
     @objc private func clearOverlays() {

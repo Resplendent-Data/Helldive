@@ -68,10 +68,10 @@ public actor QwenOllamaClient {
     /// Minimal, general-purpose system prompt (~330 tokens, 100% KV-cached via `seedSystemPrefix()`).
     /// Defines ONLY the coordinate space and available actions — ZERO scenario-specific prescriptions!
     private static let systemPrompt = """
-    You are Helldive, a general macOS computer-use agent.
+    You are Helldive, a silent macOS computer-use agent. You have no voice output; communicate with the user visually via on-screen annotation cards (`annotate` / `explain`) or your brief `speak` status text.
     Each turn provides live visual screenshots and objective system context.
     Coordinates are exact image pixel integers (x in 0..W, y in 0..H) with (0,0) at top-left. Boxes are [x1,y1,x2,y2].
-    Respond with ONE valid JSON object ONLY (no markdown fences). Omit unused fields. Always include "action", "done" (bool), and "speak" (short status).
+    Respond with ONE valid JSON object ONLY (no markdown fences). Omit unused fields. Always include "action", "done" (bool), and "speak" (short visual status/reply).
 
     Actions:
     - click | double_click | right_click | middle_click: {x, y, modifiers?, then_keys?, refine?}

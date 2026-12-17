@@ -1,25 +1,21 @@
 @preconcurrency import AVFoundation
-import CoreAudio
 @preconcurrency import CoreML
 import FluidAudio
 import Foundation
 
-/// Full-duplex, 0%-GPU continuous voice engine running entirely on Apple Neural Engine (ANE):
-/// - Smart AEC: enables hardware VoiceProcessingIO on Built-In Mic+Speakers, bypasses it on Bluetooth/USB
-///   (preventing AirPods HFP ducking / VoiceProcessingIO CoreAudio hangs) with software self-echo protection
+/// Silent, 0%-GPU continuous listening engine running entirely on Apple Neural Engine (ANE):
+/// - Pure microphone capture (`AVAudioEngine` -> 16 kHz mono Float32) — zero audio output, zero TTS, zero music ducking
 /// - Silero VAD v6 (`FluidAudio.VadManager`, 256 ms streaming chunks on ANE) with 384 ms pre-roll ring buffer
 /// - Hesitation-aware smart endpointing (waits longer after filler/conjunction pauses, fires crisply on clean stops)
-/// - Parakeet-TDT-0.6B-v3 (`FluidAudio.AsrManager` on ANE, ~60-90 ms transcription, 0% Metal GPU)
-/// - Single-flight deduplicated model loading + generation-guarded start/stop lifecycle
-/// - Live partial transcripts + instant barge-in `AVSpeechSynthesizer` voice replies
-public final class VoiceEngine: NSObject, @unchecked Sendable {
+/// - Parakeet-TDT-0.6B-v3 (`FluidAudio.AsrManager` on ANE, ~60-150 ms transcription, 0% Metal GPU)
+/// - Single-flight deduplicated model loading + generation-guarded start/stop + auto-recovery on audio route change
+public final class VoiceEngine: @unchecked Sendable {
     public enum State: String, Sendable {
         case off
         case loadingModels
         case ready
         case listening
         case transcribing
-        case speaking
         case error
     }
 
@@ -51,9 +47,6 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
     private var _isRunning: Bool = false
     private var _isStarting: Bool = false
     private var _lifecycleGen: UInt64 = 0
-    private var _isSpeaking: Bool = false
-    private var _lastSpokenText: String = ""
-    private var _lastSpeechEndedAt: CFAbsoluteTime = 0
     private var _modelsLoaded: Bool = false
     private var _modelLoadTask: Task<(VadManager, AsrManager), Error>?
 
@@ -64,14 +57,7 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
     private var processingTask: Task<Void, Never>?
     private var chunkContinuation: AsyncStream<[Float]>.Continuation?
 
-    private let synthesizer = AVSpeechSynthesizer()
-    private var preferredVoice: AVSpeechSynthesisVoice?
-
-    public override init() {
-        super.init()
-        synthesizer.delegate = self
-        preferredVoice = Self.selectBestVoice()
-    }
+    public init() {}
 
     public var isRunning: Bool {
         stateLock.withLock { _isRunning }
@@ -81,14 +67,10 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
         stateLock.withLock { _isRunning || _isStarting }
     }
 
-    public var isSpeaking: Bool {
-        stateLock.withLock { _isSpeaking }
-    }
-
     // MARK: - Public Lifecycle (Single-Flight, Generation-Guarded)
 
     /// Loads Silero VAD + Parakeet-TDT-0.6B-v3 on ANE (deduplicated & off MainActor), requests mic access,
-    /// and starts continuous full-duplex listening. Safe to toggle rapidly!
+    /// and starts continuous silent listening. Safe to toggle rapidly.
     public func start() async {
         let myGen: UInt64? = stateLock.withLock {
             if _isRunning || _isStarting { return nil }
@@ -136,8 +118,8 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
                     _isStarting = false
                 }
             }
-            DiagnosticsLog.log("VOICE_STARTED continuous ANE Silero VAD + Parakeet-v3 live")
-            emitState(.ready, "Voice live — just talk")
+            DiagnosticsLog.log("VOICE_STARTED silent ANE Silero VAD + Parakeet-v3 live")
+            emitState(.ready, "Listening · just talk")
         } catch {
             DiagnosticsLog.log("VOICE_AUDIO_ERROR \(error.localizedDescription)")
             emitState(.error, "Audio capture failed: \(error.localizedDescription)")
@@ -145,8 +127,6 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
     }
 
     public func stop() {
-        stopSpeaking()
-
         stateLock.withLock {
             _lifecycleGen &+= 1
             _isRunning = false
@@ -176,54 +156,6 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
             audioEngine = nil
-        }
-    }
-
-    /// Speaks a short reply asynchronously. Automatically interrupted immediately if the user starts speaking (barge-in).
-    public func speak(_ text: String, interruptExisting: Bool = true) {
-        let cleaned = text
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if interruptExisting && self.synthesizer.isSpeaking {
-                self.synthesizer.stopSpeaking(at: .immediate)
-            }
-            let utterance = AVSpeechUtterance(string: cleaned)
-            utterance.voice = self.preferredVoice
-            utterance.rate = 0.53
-            utterance.pitchMultiplier = 1.0
-            utterance.volume = 0.92
-            utterance.preUtteranceDelay = 0.0
-            utterance.postUtteranceDelay = 0.05
-
-            self.stateLock.withLock {
-                self._isSpeaking = true
-                self._lastSpokenText = cleaned
-            }
-
-            DiagnosticsLog.log("VOICE_SPEAK \"\(cleaned.prefix(120))\"")
-            self.synthesizer.speak(utterance)
-        }
-    }
-
-    /// Instant barge-in stop (<10 ms).
-    public func stopSpeaking() {
-        stateLock.withLock {
-            let wasSpeaking = _isSpeaking
-            _isSpeaking = false
-            if wasSpeaking {
-                _lastSpeechEndedAt = CFAbsoluteTimeGetCurrent()
-            }
-        }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if self.synthesizer.isSpeaking || self.synthesizer.isPaused {
-                self.synthesizer.stopSpeaking(at: .immediate)
-            }
         }
     }
 
@@ -332,55 +264,13 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    // MARK: - Full-Duplex AVAudioEngine Capture + Resampling
-
-    /// Only enable Apple's VoiceProcessingIO AEC when both default input and output are Built-In
-    /// (MacBook mic + speakers). On Bluetooth (AirPods) or USB mics, VoiceProcessingIO can hang HAL
-    /// renegotiation or duck background music (e.g. YouTube Music) to mono telephone quality.
-    private static func shouldEnableHardwareVoiceProcessing() -> Bool {
-        let inTransport = defaultAudioDeviceTransportType(isInput: true)
-        let outTransport = defaultAudioDeviceTransportType(isInput: false)
-        return inTransport == kAudioDeviceTransportTypeBuiltIn && outTransport == kAudioDeviceTransportTypeBuiltIn
-    }
-
-    private static func defaultAudioDeviceTransportType(isInput: Bool) -> UInt32 {
-        var deviceID = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: isInput ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceID)
-        guard status == noErr, deviceID != kAudioObjectUnknown else { return 0 }
-
-        var transport: UInt32 = 0
-        var tSize = UInt32(MemoryLayout<UInt32>.size)
-        var tAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyTransportType,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let tStatus = AudioObjectGetPropertyData(deviceID, &tAddr, 0, nil, &tSize, &transport)
-        return tStatus == noErr ? transport : 0
-    }
+    // MARK: - Silent AVAudioEngine Capture + 16 kHz Resampling
 
     private func startAudioPipeline() throws {
         tearDownAudioPipeline()
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
-
-        let useHardwareAEC = Self.shouldEnableHardwareVoiceProcessing()
-        var aecActive = false
-        if useHardwareAEC {
-            do {
-                try inputNode.setVoiceProcessingEnabled(true)
-                aecActive = true
-            } catch {
-                DiagnosticsLog.log("VOICE_AEC VoiceProcessingIO unavailable (\(error.localizedDescription)) — using software echo guard")
-            }
-        }
 
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
@@ -389,10 +279,7 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
             ])
         }
 
-        DiagnosticsLog.log(String(
-            format: "VOICE_AUDIO_START sr=%.0f ch=%d hwAEC=%@",
-            hwFormat.sampleRate, hwFormat.channelCount, aecActive ? "true" : "false"
-        ))
+        DiagnosticsLog.log(String(format: "VOICE_AUDIO_START sr=%.0f ch=%d silent=true", hwFormat.sampleRate, hwFormat.channelCount))
 
         // Convert to mono at hardware sample rate first (handles 1ch, 2ch, or multi-mic arrays cleanly)
         guard let monoInputFormat = AVAudioFormat(
@@ -535,8 +422,6 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
             if Task.isCancelled { break }
 
             let rms = Self.computeRMS(chunk)
-            let speakingNow = self.isSpeaking
-
             let vadRes: VadStreamResult
             do {
                 vadRes = try await vad.processStreamingChunk(chunk, state: vadState, config: segCfg)
@@ -546,11 +431,8 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
             }
 
             let prob = vadRes.probability
-
-            // While Helldive itself is speaking, require stronger speech confidence + energy for barge-in
-            // so faint speaker bleed won't self-interrupt, while real human speech interrupts immediately!
-            let startThreshold: Float = speakingNow ? 0.72 : 0.48
-            let minStartRMS: Float = speakingNow ? 0.014 : 0.0045
+            let startThreshold: Float = 0.48
+            let minStartRMS: Float = 0.0045
             let keepAliveThreshold: Float = 0.35
 
             if !isSpeechActive {
@@ -560,10 +442,6 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
                 }
 
                 if (prob >= startThreshold || vadRes.event?.isStart == true), rms >= minStartRMS {
-                    if speakingNow {
-                        DiagnosticsLog.log(String(format: "VOICE_BARGE_IN prob=%.2f rms=%.4f", prob, rms))
-                        stopSpeaking()
-                    }
                     isSpeechActive = true
                     utteranceSamples = preRoll
                     voicedChunkCount = 1
@@ -588,7 +466,7 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
                     consecutiveSilenceChunks += 1
                 }
 
-                // Live partial transcription every ~768 ms once >= 0.9s recorded (fast ~50ms on ANE!)
+                // Live partial transcription every ~768 ms once >= 0.9s recorded (~50ms on ANE)
                 chunksSinceLastPartial += 1
                 if chunksSinceLastPartial >= 3, utteranceSamples.count >= 14_400, consecutiveSilenceChunks < 2 {
                     chunksSinceLastPartial = 0
@@ -622,7 +500,7 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
                     vadState = await vad.makeStreamState()
 
                     guard hadEnoughVoice else {
-                        emitState(.ready, "Voice live — just talk")
+                        emitState(.ready, "Listening · just talk")
                         continue
                     }
 
@@ -632,11 +510,8 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
                     let asrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                     let cleaned = Self.cleanTranscript(text)
 
-                    if cleaned.isEmpty || isLikelySelfEcho(cleaned) {
-                        if !cleaned.isEmpty {
-                            DiagnosticsLog.log("VOICE_ECHO_IGNORED \"\(cleaned)\"")
-                        }
-                        emitState(.ready, "Voice live — just talk")
+                    if cleaned.isEmpty {
+                        emitState(.ready, "Listening · just talk")
                         continue
                     }
 
@@ -711,58 +586,5 @@ public final class VoiceEngine: NSObject, @unchecked Sendable {
             .joined(separator: " ")
         if ignoredFillers.contains(normalized) { return "" }
         return trimmed
-    }
-
-    /// Extra software echo guard when using external speakers / non-AEC mics.
-    private func isLikelySelfEcho(_ transcript: String) -> Bool {
-        let (spoken, endedAt, speaking) = stateLock.withLock {
-            (_lastSpokenText, _lastSpeechEndedAt, _isSpeaking)
-        }
-
-        guard !spoken.isEmpty else { return false }
-        let age = CFAbsoluteTimeGetCurrent() - endedAt
-        guard speaking || age < 2.2 else { return false }
-
-        let normHeard = transcript.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-        let normSpoken = Set(spoken.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty })
-        guard !normHeard.isEmpty, !normSpoken.isEmpty else { return false }
-
-        let overlap = normHeard.filter { normSpoken.contains($0) }.count
-        let ratio = Double(overlap) / Double(normHeard.count)
-        return ratio >= 0.78 && normHeard.count <= normSpoken.count + 2
-    }
-
-    private static func selectBestVoice() -> AVSpeechSynthesisVoice? {
-        let englishVoices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en-US") || $0.language.hasPrefix("en_US") }
-        if let premium = englishVoices.first(where: { $0.quality == .premium }) { return premium }
-        if let enhanced = englishVoices.first(where: { $0.quality == .enhanced && ($0.name == "Zoe" || $0.name == "Ava" || $0.name == "Samantha" || $0.name == "Evan") }) {
-            return enhanced
-        }
-        if let anyEnhanced = englishVoices.first(where: { $0.quality == .enhanced }) { return anyEnhanced }
-        return AVSpeechSynthesisVoice(language: "en-US")
-    }
-}
-
-extension VoiceEngine: AVSpeechSynthesizerDelegate {
-    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
-        stateLock.withLock { _isSpeaking = true }
-    }
-
-    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        stateLock.withLock {
-            _isSpeaking = false
-            _lastSpeechEndedAt = CFAbsoluteTimeGetCurrent()
-        }
-    }
-
-    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        stateLock.withLock {
-            _isSpeaking = false
-            _lastSpeechEndedAt = CFAbsoluteTimeGetCurrent()
-        }
     }
 }
