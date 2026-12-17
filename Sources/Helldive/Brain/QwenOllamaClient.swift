@@ -23,29 +23,31 @@ public actor QwenOllamaClient {
     private let minPrewarmCooldownSeconds: TimeInterval = 6.0
     private var activePrewarmTask: Task<Void, Never>?
 
-    /// Lean, pure-vision Agent Harness v1 system prompt (100% cached via `seedSystemPrefix()`).
-    /// Zero AX/OCR text dumps — Inkling looks directly at the crisp 40px-aligned screenshot of the active app window
-    /// and outputs coordinates in its native image-pixel space (`x: 0..IMG_W, y: 0..IMG_H`, ~1.5px mean error!).
+    /// Minimal, general-purpose system prompt (~330 tokens, 100% KV-cached via `seedSystemPrefix()`).
+    /// Defines ONLY the coordinate space and available actions — ZERO scenario-specific prescriptions!
     private static let systemPrompt = """
-    You are Helldive, a pure-vision macOS computer-use agent. Look directly at the fresh live screenshot of the active app window.
-    Coords: exact IMAGE PIXEL integers (x in 0..IMG_W, y in 0..IMG_H) matching the IMAGE_SIZE given on each turn, where (0,0) is TOP-LEFT. Boxes: [x1,y1,x2,y2] in image pixels.
-    Output ONE valid JSON object ONLY (no markdown fences). Omit null fields. ALWAYS include "action", "done" (bool), and "speak" (3-6 words).
-    Actions: click|double_click|right_click|middle_click|drag|hover|point|type|key|scroll|window_action|focus_app|wait_for_change|inspect_region|clear_region|dismiss_overlays|annotate|explain|wait|done
-    Fields: action, done, speak, app, x, y, end_x, end_y, button (left|right|middle), modifiers (["shift","cmd","opt","ctrl"]), refine (true for tiny icons), keys (["cmd+t","type:url","return"]), then_keys (hotkeys right after click/type/focus_app), text, scroll_dir (down|up|left|right|page_down|page_up|top|bottom), window_preset (maximize|left_half|right_half|top_half|bottom_half|center|wider|narrower|taller|shorter|custom), box ([x1,y1,x2,y2]), timeout_s (for wait_for_change), sticky (bool for inspect_region), clear_region (true to zoom out), plan (short checklist), memory (persistent notes), think ("fast"|"normal"|"deep"), dismiss_overlays, explain_prompt.
-    Rules:
-    - The screenshot is ALWAYS a brand-new live capture taken AFTER your previous action. First scan the ENTIRE screen (including the center!) for any blocking modal, popup, tutorial, or cookie dialog ("Got it!", "I Agree", "Continue", "Close", "X") — ALWAYS click to dismiss/confirm it BEFORE clicking dimmed elements behind it!
-    - Trust what the live screenshot shows right now: if a button you tried to click (like "Play") is still visible on screen, click it directly instead of calling `wait` or `wait_for_change`.
-    - `focus_app` LAUNCHES or focuses ANY installed macOS app by name (e.g. "Activity Monitor", "Google Chrome", "YouTube", "YouTube Music", "Blender", "Terminal") even if NOT in `RUNNING:[...]`. NEVER use `cmd+space` / Spotlight to open apps, and NEVER call `focus_app` on `ACTIVE_APP`.
-    - Prefer fast native hotkeys over hunting tiny chrome icons: e.g. `{"action":"key","keys":["cmd+t","type:chess.com","return"],"done":false}` to open a new browser tab & navigate in ONE step, `["cmd+w"]` to close the current tab, `["cmd+l","type:url","return"]` for address bar.
-    - Never `hover` before clicking. To search/replace text in a visible field in ONE step: `click` on the field + `"then_keys":["cmd+a","backspace","type:<query>","return"]`.
-    - Set `"done":true` ON the action that completes the ENTIRE goal — NEVER emit `wait` just to re-check a click! Set `"done":false` whenever more actions remain.
-    - Your screenshot is already full-resolution — do NOT call `inspect_region` when buttons or chess pieces are already clearly visible. Use `clear_region` to zoom back out if zoomed.
-    - For long-running tasks & board games (chess, 3D builds):
-      1) Keep `plan` and `memory` updated (e.g. your color, moves played like `1. e4 e5`, next tactical move).
-      2) Prefer ONE smooth `drag` from piece center `(x,y)` to destination square center `(end_x,end_y)` to move a piece in a single step! If a piece is already highlighted yellow with legal-move dots, click the destination square directly.
-      3) Use `wait_for_change` (`timeout_s:10`) ONLY after your move has visibly landed on the board and it is the opponent's turn to reply (or a render/download is in progress).
-      4) Check `LAST_EFFECT`: if `NO_CHANGE`, adjust coordinates or switch between `drag` and `click`. Set `"think":"deep"` before complex tactical moves.
-    - Think step-by-step concisely: (1) check for blocking popups/modals, (2) verify current state on the live screenshot, (3) choose exact action & pixel coordinates.
+    You are Helldive, a general macOS computer-use agent.
+    Each turn provides live visual screenshots and objective system context.
+    Coordinates are exact image pixel integers (x in 0..W, y in 0..H) with (0,0) at top-left. Boxes are [x1,y1,x2,y2].
+    Respond with ONE valid JSON object ONLY (no markdown fences). Omit unused fields. Always include "action", "done" (bool), and "speak" (short status).
+
+    Actions:
+    - click | double_click | right_click | middle_click: {x, y, modifiers?, then_keys?, refine?}
+    - drag: {x, y, end_x, end_y, button?, modifiers?}
+    - hover | point: {x, y}
+    - type: {text, then_keys?}
+    - key: {key? | keys: ["cmd+t","type:example.com","return"]}
+    - scroll: {scroll_dir: "down|up|left|right|page_down|page_up|top|bottom", x?, y?}
+    - window_action: {window_preset: "maximize|left_half|right_half|top_half|bottom_half|center|wider|narrower|taller|shorter"}
+    - focus_app: {app, then_keys?} (launches or focuses any macOS app by name)
+    - inspect_region: {box: [x1,y1,x2,y2], sticky?} (zoom into a sub-region)
+    - clear_region: {} (zoom back out to active window)
+    - full_screen: {} (capture the full desktop on the next turn)
+    - wait_for_change: {timeout_s?, box?} (wait passively until visual pixels change)
+    - explain: {explain_prompt?} | annotate: {x, y, text} | dismiss_overlays: {dismiss_overlays?}
+    - wait | done: {}
+
+    Optional persistent state fields: plan (string), memory (string), think ("fast"|"minimal"|"low"|"medium"|"high").
     """
 
     private static let deepOverlayPrompt = """
@@ -176,26 +178,22 @@ public actor QwenOllamaClient {
         isPrewarming = false
     }
 
-    /// Unified Agent Harness v1 step decision on oMLX `Inkling-2-Mini-oQ4e-mtp`!
+    /// Unified pure-context multi-turn step decision on oMLX `Inkling-2-Mini-oQ4e-mtp`.
+    /// Delivers real multi-turn visual history (previous frame + prior model JSON + objective result + live current frame)
+    /// and lets the model make 100% of decisions without harness overrides!
     public func decideNextStep(
         harnessContext: HarnessTurnContext,
-        thinkLevel: String,
         axSnapshot: AXSnapshot,
-        visionAnalysis: VisionAnalysis?,
         appProfileSummary: String,
         activeOverlays: [OverlayAnnotation],
-        clefHint: ClefRoutingDecision?,
         freshFrame: ScreenFrameSnapshot?,
-        frameWasFreshlyCaptured: Bool,
-        includeImage: Bool,
         onThinkingUpdate: (@Sendable (String) -> Void)? = nil
-    ) async throws -> (decision: AgentDecision, metrics: LatencyMetrics, usedDisplay: DisplayGeometry, thinking: String, rawJSON: String) {
+    ) async throws -> (decision: AgentDecision, metrics: LatencyMetrics, usedDisplay: DisplayGeometry, thinking: String, rawJSON: String, observationHeader: String) {
         cancelActiveRequests()
         isBusyWithCommand = true
         defer { isBusyWithCommand = false }
 
         if !hasSeededSystemPrefix {
-            // Seed exact system-prefix boundary once so every step hits oMLX's paged KV cache!
             do {
                 let seed = try await streamChat(
                     messages: [["role": "system", "content": Self.systemPrompt]],
@@ -209,69 +207,92 @@ public actor QwenOllamaClient {
             } catch {}
         }
 
-        let effort = Self.mapReasoningEffort(thinkLevel)
-        let frame = frameWasFreshlyCaptured ? (freshFrame ?? cachedFrame) : (cachedFrame ?? freshFrame)
-        let usedCache = (includeImage && !frameWasFreshlyCaptured && cachedFrame != nil && frame?.id == cachedFrame?.id)
+        let frame = freshFrame ?? cachedFrame
         let display = frame?.display ?? DisplayGeometry(
             displayID: CGMainDisplayID(),
             quartzBounds: CGDisplayBounds(CGMainDisplayID()),
             scaleFactor: 2.0
         )
 
-        let goal = harnessContext.goal
-        let modeTag = harnessContext.isLongRunning ? " | MODE: LONG_RUNNING" : ""
-        let winTag = axSnapshot.windowTitle.isEmpty ? "" : " | WIN: \"\(axSnapshot.windowTitle.prefix(52))\""
+        // Build objective observation header for the current turn (used in live prompt AND saved into multi-turn history)
+        let winTag = axSnapshot.windowTitle.isEmpty ? "" : " | Window: \"\(axSnapshot.windowTitle.prefix(64))\""
         let imgTag: String = {
-            guard includeImage, let f = frame, f.width > 0, f.height > 0 else { return "" }
-            return " | IMAGE_SIZE: \(f.width)x\(f.height) px (x:0..\(f.width), y:0..\(f.height))"
+            guard let f = frame, f.width > 0, f.height > 0 else { return "" }
+            return " | Image: \(f.width)x\(f.height) px"
         }()
-        var lines: [String] = [
-            "GOAL: \(goal)",
-            "STEP: \(harnessContext.stepNumber)/\(harnessContext.stepBudget) | ACTIVE_APP: \(axSnapshot.appName)\(winTag)\(imgTag)\(modeTag)",
-            "APPS: \(appProfileSummary)",
-        ]
-        if let plan = harnessContext.plan, !plan.isEmpty {
-            lines.append("PLAN: \(plan)")
-        }
-        if let memory = harnessContext.memory, !memory.isEmpty {
-            lines.append("MEMORY: \(memory)")
-        }
-        if !harnessContext.compactedMilestones.isEmpty {
-            lines.append("EARLIER_MILESTONES: " + harnessContext.compactedMilestones.joined(separator: " -> "))
-        }
-        if !recentTurns.isEmpty && harnessContext.recentSteps.isEmpty {
-            lines.append("RECENT_CMDS: " + recentTurns.suffix(2).map { "\"\($0.command)\"->\($0.outcome)" }.joined(separator: " | "))
-        } else if !recentTurns.isEmpty && goal.lowercased().count <= 24 {
-            lines.append("RECENT_CMDS: " + recentTurns.suffix(2).map { "\"\($0.command)\"->\($0.outcome)" }.joined(separator: " | "))
-        }
-        if !harnessContext.recentSteps.isEmpty {
-            lines.append("DONE_SO_FAR: " + harnessContext.recentSteps.enumerated().map { "[\($0.offset + 1)] \($0.element)" }.joined(separator: " | "))
-        }
-        if let effect = harnessContext.lastActionEffect, !effect.isEmpty {
-            lines.append("LAST_EFFECT: \(effect)")
-        }
-        if let regionNote = harnessContext.activeRegionNote {
-            lines.append("REGION: \(regionNote)")
-        }
-        if let stuck = harnessContext.stuckRecoveryHint {
-            lines.append("STUCK_RECOVERY: \(stuck)")
-        }
-        if !activeOverlays.isEmpty {
-            let ov = activeOverlays.map { "\($0.tag):\"\($0.title.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
-            lines.append("OVERLAYS: [\(ov)]")
-        }
-        if let cd = clefHint, cd.route == "switch_app" {
-            lines.append(String(format: "HINT: Target likely in a different app than %@ (%.0f%%); use focus_app.", axSnapshot.appName, cd.routeConfidence * 100))
-        }
-        lines.append("Output ONLY one valid JSON object (include action, done, speak; omit null fields).")
-        let userTurn = lines.joined(separator: "\n")
+        let cursorTag: String = {
+            guard display.quartzBounds.contains(axSnapshot.mousePosition) else { return "" }
+            let mp = display.modelPoint(fromQuartz: axSnapshot.mousePosition)
+            return " | Cursor: (\(mp.x), \(mp.y)) px"
+        }()
+        let observationHeader = "Step \(harnessContext.stepNumber)/\(harnessContext.stepBudget) | Active app: \(axSnapshot.appName)\(winTag)\(imgTag)\(cursorTag)"
 
-        // Clean 2-message format: 100% KV-cached system prompt + ONE fresh live screenshot turn
-        // (NEVER inject a fake "Live screen frame cached." + assistant "wait" turn, which misled Inkling into thinking screenshots were stale!)
+        // Assemble true multi-turn conversation:
+        // [system] -> [recent user/assistant turns with BEFORE image on the latest prior turn] -> [current live user turn with AFTER image]
         var messages: [[String: Any]] = [
             ["role": "system", "content": Self.systemPrompt],
         ]
-        if includeImage, let frame {
+
+        if !harnessContext.recentTurns.isEmpty {
+            for (idx, turn) in harnessContext.recentTurns.enumerated() {
+                var userLines: [String] = []
+                if idx == 0 {
+                    userLines.append("Goal: \(harnessContext.goal)")
+                    if !harnessContext.earlierHistory.isEmpty {
+                        userLines.append("Earlier steps: " + harnessContext.earlierHistory.joined(separator: " | "))
+                    }
+                } else {
+                    userLines.append("Result of previous action: \(harnessContext.recentTurns[idx - 1].resultSummary)")
+                }
+                userLines.append(turn.observationHeader)
+                let turnText = userLines.joined(separator: "\n")
+
+                if let prevB64 = turn.frameBase64 {
+                    messages.append([
+                        "role": "user",
+                        "content": [
+                            ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(prevB64)"]],
+                            ["type": "text", "text": turnText],
+                        ],
+                    ])
+                } else {
+                    messages.append(["role": "user", "content": turnText])
+                }
+                messages.append(["role": "assistant", "content": turn.assistantJSON])
+            }
+        }
+
+        // Current live observation turn
+        var curLines: [String] = []
+        if harnessContext.recentTurns.isEmpty {
+            curLines.append("Goal: \(harnessContext.goal)")
+            if !recentTurns.isEmpty {
+                curLines.append("Recent commands: " + recentTurns.suffix(2).map { "\"\($0.command)\" -> \($0.outcome)" }.joined(separator: " | "))
+            }
+        } else if let lastTurn = harnessContext.recentTurns.last {
+            curLines.append("Result of previous action: \(lastTurn.resultSummary)")
+        }
+        curLines.append(observationHeader)
+        curLines.append("Apps: \(appProfileSummary)")
+        if let plan = harnessContext.plan, !plan.isEmpty {
+            curLines.append("Plan: \(plan)")
+        }
+        if let memory = harnessContext.memory, !memory.isEmpty {
+            curLines.append("Memory: \(memory)")
+        }
+        if let vp = harnessContext.activeViewportNote {
+            curLines.append(vp)
+        }
+        if let note = harnessContext.factualNote {
+            curLines.append(note)
+        }
+        if !activeOverlays.isEmpty {
+            let ov = activeOverlays.map { "\($0.tag):\"\($0.title.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
+            curLines.append("Active overlays: [\(ov)]")
+        }
+        let currentTurnText = curLines.joined(separator: "\n")
+
+        if let frame {
             if harnessContext.stepNumber == 1 {
                 cachedFrame = frame
             }
@@ -279,24 +300,22 @@ public actor QwenOllamaClient {
                 "role": "user",
                 "content": [
                     ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(frame.jpegBase64)"]],
-                    ["type": "text", "text": "FRESH LIVE SCREENSHOT (captured NOW after all steps in DONE_SO_FAR):\n\(userTurn)"],
+                    ["type": "text", "text": currentTurnText],
                 ],
             ])
         } else {
-            messages.append(["role": "user", "content": userTurn])
+            messages.append(["role": "user", "content": currentTurnText])
         }
 
-        // Keep reasoning_effort="minimal" unified across all calls so 100% of `systemPrompt` hits oMLX's paged KV cache!
-        // Dynamically scale `thinking_budget` via AgentHarness (40 fast / 95 normal / 165-220 deep tactical or recovery).
-        let isFastStep = (effort == "none")
-        let budget = harnessContext.thinkingBudgetOverride ?? (isFastStep ? 40 : 95)
-        let maxTokens = budget + 240
+        // Let the model think freely — the SOLE controller on reasoning depth is `reasoning_effort` (no artificial thinking_budget cap!).
+        let effort = harnessContext.reasoningEffort
+        let maxTokens = 2048
         var result: StreamResult
         do {
             result = try await streamChat(
                 messages: messages,
-                reasoningEffort: "minimal",
-                thinkingBudget: budget,
+                reasoningEffort: effort,
+                thinkingBudget: nil,
                 maxTokens: maxTokens,
                 formatJSON: true,
                 maxThinkingChars: 0,
@@ -306,22 +325,21 @@ public actor QwenOllamaClient {
                 throw ThinkingSpiralError.emptyContent
             }
         } catch is ThinkingSpiralError {
-            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] empty content -> instant budget=16 recovery!")
+            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] empty content -> direct JSON recovery (effort=none)!")
             onThinkingUpdate?("Finalizing decision…")
             result = try await streamChat(
                 messages: messages,
-                reasoningEffort: "minimal",
-                thinkingBudget: 16,
-                maxTokens: 280,
+                reasoningEffort: "none",
+                thinkingBudget: nil,
+                maxTokens: 320,
                 formatJSON: true,
                 maxThinkingChars: 0,
                 onThinkingUpdate: nil
             )
         }
-        result.metrics.usedVisionCache = usedCache || result.cachedTokens > 400
+        result.metrics.usedVisionCache = result.cachedTokens > 250
 
-        // If oMLX's LRU cache evicted our system-prefix seed during a long session, mark it for automatic re-seed on next turn!
-        if hasSeededSystemPrefix && result.cachedTokens == 0 && result.metrics.promptTokens > 900 {
+        if hasSeededSystemPrefix && result.cachedTokens == 0 && result.metrics.promptTokens > 300 {
             hasSeededSystemPrefix = false
             DiagnosticsLog.log("oMLX prefix cache evicted (cached=0) -> will auto-reseed system prefix on next turn")
         }
@@ -332,35 +350,35 @@ public actor QwenOllamaClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRaw = result.content.replacingOccurrences(of: "\n", with: " ")
         DiagnosticsLog.log(String(
-            format: "STEP[%d/%d] budget=%d img=%@ frame=#%llu (%dx%d) prompt=%d cached=%d ttft=%.0fms total=%.0fms tok/s=%.1f rc=%d raw=%@",
-            harnessContext.stepNumber, harnessContext.stepBudget, budget, includeImage ? "true" : "false", frame?.id ?? 0,
+            format: "STEP[%d/%d] effort=%@ turns=%d frame=#%llu (%dx%d) prompt=%d cached=%d ttft=%.0fms total=%.0fms tok/s=%.1f rc=%d raw=%@",
+            harnessContext.stepNumber, harnessContext.stepBudget, effort, harnessContext.recentTurns.count, frame?.id ?? 0,
             frame?.width ?? 0, frame?.height ?? 0,
             result.metrics.promptTokens, result.cachedTokens, result.metrics.ttftMs, result.metrics.totalMs,
             result.metrics.decodeTokPerSec, result.metrics.thinkingChars, cleanRaw
         ))
         if !cleanThink.isEmpty {
-            DiagnosticsLog.log("THINK[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] \(cleanThink.prefix(320))")
+            DiagnosticsLog.log("THINK[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] \(cleanThink.prefix(360))")
         }
 
         do {
             let decision = try parseJSON(AgentDecision.self, from: result.content)
-            return (decision, result.metrics, display, result.thinking, cleanRaw)
+            return (decision, result.metrics, display, result.thinking, cleanRaw, observationHeader)
         } catch {
-            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] JSON parse fallback -> retrying once with budget=12")
+            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] JSON parse fallback -> retrying once with effort=none")
             var retry = try await streamChat(
                 messages: messages,
-                reasoningEffort: "minimal",
-                thinkingBudget: 12,
-                maxTokens: 260,
+                reasoningEffort: "none",
+                thinkingBudget: nil,
+                maxTokens: 280,
                 formatJSON: true,
                 maxThinkingChars: 0,
                 onThinkingUpdate: nil
             )
-            retry.metrics.usedVisionCache = usedCache || retry.cachedTokens > 400
+            retry.metrics.usedVisionCache = retry.cachedTokens > 250
             let retryRaw = retry.content.replacingOccurrences(of: "\n", with: " ")
             DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] RETRY raw=\(retryRaw)")
             let decision = try parseJSON(AgentDecision.self, from: retry.content)
-            return (decision, retry.metrics, display, retry.thinking, retryRaw)
+            return (decision, retry.metrics, display, retry.thinking, retryRaw, observationHeader)
         }
     }
 

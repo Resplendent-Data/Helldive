@@ -47,28 +47,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.overlay.updateTelemetry(self.telemetry)
                 }
             }
-            // Seed oMLX system-prefix boundary immediately so EVERY VLM & text step gets ~100% system KV cache hits!
+            // Seed oMLX system-prefix boundary immediately so EVERY VLM turn gets ~100% system KV cache hits!
+            // (Skip eager 6GB CoreML Clef load at startup — the main VLM makes 100% of routing & action decisions!)
             if await self.omlxServer.isReady() {
                 await self.brain.seedSystemPrefix()
-            }
-            await self.clefVision.loadAndWarm { [weak self] status in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.telemetry.clefStatus = status
+                await MainActor.run {
+                    self.telemetry.cacheStatus = "oMLX ready"
                     self.overlay.updateTelemetry(self.telemetry)
-                }
-            }
-            // Immediately warm Inkling-2-Mini-oQ4e-mtp into unified memory on the current frame so the first command is instant!
-            if await self.omlxServer.isReady(), let snap = self.screenWatcher.latestOrFreshSnapshot()?.snapshot {
-                await self.brain.prewarmVisionFrame(snap) { [weak self] prewarming, durationMs in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if !prewarming, let ms = durationMs {
-                            self.telemetry.lastPrewarmMs = ms
-                        }
-                        self.telemetry.cacheStatus = await self.brain.cacheStatusDescription()
-                        self.overlay.updateTelemetry(self.telemetry)
-                    }
                 }
             }
         }
@@ -427,189 +412,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 overlay.moveCursor(toQuartz: CGPoint(x: mouseLoc.x + 28, y: mouseLoc.y + 22), badge: isResumedSession ? "Resuming…" : "Working…", instant: true)
             }
 
-            let display = screenWatcher.currentDisplayGeometry()
-            let axSnap0 = axInspector.captureSnapshot(display: display)
-            telemetry.lastAXMs = axSnap0.captureLatencyMs
-            cachedCaretFrame = axSnap0.caretFrame
-            cachedWindowFrame = axSnap0.windowFrame
-
-            var didFastSwitch = false
-
-            // 0. Zero-LLM (<1 ms) Explicit App-Switch Fast Path (skipped when resuming an in-progress session)
-            if !isResumedSession, let fastSwitch = appRegistry.detectExplicitAppSwitch(command: command, activeAppName: axSnap0.appName) {
-                let preFastSig = screenWatcher.captureRegionLumaSignature(regionQuartz: nil)
-                let preFastIdentity = "\(axSnap0.appName)|\(axSnap0.windowTitle)"
-                telemetry.statusMessage = "Opening \(fastSwitch.appName)…"
-                overlay.updateTelemetry(telemetry)
-
-                let switchDecision = AgentDecision(
-                    action: .focusApp, done: fastSwitch.isPureSwitch, refine: false,
-                    app: fastSwitch.appName, speak: "Opening \(fastSwitch.appName)"
-                )
-                let report = await cursorDriver.execute(
-                    decision: switchDecision,
-                    display: display,
-                    axInspector: axInspector,
-                    appRegistry: appRegistry,
-                    overlay: overlay,
-                    sourceBundleID: axSnap0.bundleID.isEmpty ? nil : axSnap0.bundleID,
-                    dryRun: telemetry.dryRunMode
-                )
-                DiagnosticsLog.log("FAST_SWITCH app=\(fastSwitch.appName) pure=\(fastSwitch.isPureSwitch) report=\(report)")
-
-                if fastSwitch.isPureSwitch {
-                    let elapsed = CFAbsoluteTimeGetCurrent() - cmdStart
-                    harness.completeActiveSession()
-                    telemetry.mode = .idle
-                    telemetry.statusMessage = String(format: "✓ Opened %@ (%.1fs)", fastSwitch.appName, elapsed)
-                    overlay.updateTelemetry(telemetry)
-                    await brain.recordOutcome(command: command, outcome: report)
-                    scheduleCursorAutoHide()
-                    return
-                }
-
-                session.recordStep("Opening \(fastSwitch.appName) [focus_app]")
-                session.recordActionEffect(action: .focusApp, pixelDiff: nil, note: "switched_to:\(fastSwitch.appName)")
-                didFastSwitch = true
-                // Wait reactively for the newly focused/launched app window to actually appear & paint!
-                _ = await screenWatcher.waitForWindowToSettle(
-                    regionQuartz: nil,
-                    preActionSignature: preFastSig,
-                    preWindowIdentity: preFastIdentity,
-                    currentWindowIdentity: { [axInspector] in axInspector.currentWindowIdentity() },
-                    initialWaitMs: 450,
-                    maxSettleMs: 1800,
-                    quietPeriodMs: 180,
-                    shouldCancel: { [cursorDriver] in cursorDriver.isAbortRequested }
-                )
-            }
-
-            let freshFrame0: ScreenFrameSnapshot?
-            let cachedFrame0: ScreenFrameSnapshot?
-            let vision0: VisionAnalysis?
-            let wasFresh0: Bool
-            let clefDecision: ClefRoutingDecision?
-            let activeOverlays0 = overlay.activeAnnotations()
-            let sourceBundle0 = axSnap0.bundleID.isEmpty ? nil : axSnap0.bundleID
-
-            if didFastSwitch || isResumedSession {
-                freshFrame0 = nil
-                cachedFrame0 = nil
-                vision0 = nil
-                wasFresh0 = true
-                clefDecision = nil
-            } else {
-                let (ff, fv, wf) = await screenWatcher.freshSnapshotAndVisionIfNeeded()
-                freshFrame0 = ff
-                cachedFrame0 = await brain.cachedSnapshot()
-                vision0 = fv ?? screenWatcher.latestVisionAnalysis()
-                wasFresh0 = wf
-
-                if cachedFrame0 == nil && freshFrame0 == nil {
-                    DiagnosticsLog.log("BLOCKED cmd=\(command) — no screen frame available (Screen Recording permission missing)")
-                    telemetry.mode = .error
-                    telemetry.statusMessage = "No screen capture! Re-enable Helldive in Screen Recording Settings & relaunch"
-                    overlay.updateTelemetry(telemetry)
-                    return
-                }
-
-                // 1. Native in-process Clef Vision 0.8B (~300 ms): 100% App-Agnostic router & overlay pruner
-                let appProfile0 = appRegistry.compactPromptSummary()
-                let activeOverlaysSummary = activeOverlays0.isEmpty
-                    ? "none"
-                    : activeOverlays0.map { "\($0.tag):\($0.title)" }.joined(separator: ", ")
-                clefDecision = await clefVision.evaluateRoute(
-                    command: command,
-                    activeApp: axSnap0.appName,
-                    appRolesSummary: appProfile0,
-                    activeOverlaysSummary: activeOverlaysSummary,
-                    image: (freshFrame0 ?? cachedFrame0)?.cgImage
-                )
-            }
-
-            if let cd = clefDecision {
-                telemetry.clefStatus = String(format: "%@ %.0fms", cd.route, cd.latencyMs)
-
-                if !activeOverlays0.isEmpty && cd.overlaysRelevantProb < 0.30 {
-                    overlay.clearAnnotations()
-                    DiagnosticsLog.log("Clef0.8B auto-pruned stale overlays (prob=\(Int(cd.overlaysRelevantProb * 100))%)")
-                }
-
-                // Zero-Qwen4 Fast Path A: Dismiss Overlays
-                if cd.route == "dismiss_overlays" && cd.routeConfidence >= 0.68 {
-                    overlay.clearAnnotations()
-                    overlay.hideCursor()
-                    harness.completeActiveSession()
-                    telemetry.mode = .idle
-                    telemetry.statusMessage = "✓ Cleared overlays"
-                    overlay.updateTelemetry(telemetry)
-                    await brain.recordOutcome(command: command, outcome: "Cleared overlays")
-                    return
-                }
-
-                // Zero-Qwen4 Fast Path B: Direct visible click/point on clear OCR/AX match
-                let lowerCmd = command.lowercased()
-                let wantsSimpleClickOrPoint = (lowerCmd.hasPrefix("click ") || lowerCmd.hasPrefix("point ") || lowerCmd.hasPrefix("show me ") || lowerCmd.hasPrefix("press "))
-                    && !lowerCmd.contains(" and ") && !lowerCmd.contains(" then ")
-                if cd.route == "in_current_window" && cd.routeConfidence >= 0.62 && cd.targetVisibleProb >= 0.60 && wantsSimpleClickOrPoint {
-                    let uiCandidates = Self.buildUICandidates(command: command, axSnap: axSnap0, vision: vision0)
-                    if !uiCandidates.isEmpty,
-                       let pick = await clefVision.selectCandidate(
-                           command: command,
-                           activeApp: axSnap0.appName,
-                           candidates: uiCandidates,
-                           image: (freshFrame0 ?? cachedFrame0)?.cgImage
-                       ), let matched = pick.matchedCandidate, pick.probability >= 0.76,
-                       case let .uiElement(label, axID, quartzFrame) = matched.payload {
-                        let isPointOnly = lowerCmd.hasPrefix("point ") || lowerCmd.hasPrefix("show me ")
-                        let normCenter = display.normalizedPoint(fromQuartz: CGPoint(x: quartzFrame.midX, y: quartzFrame.midY))
-                        let normBox = display.normalizedBox(fromQuartz: quartzFrame).map(Double.init)
-                        let fastDecision = AgentDecision(
-                            action: isPointOnly ? .point : .click,
-                            done: true, refine: false, targetId: axID,
-                            x: Double(normCenter.x), y: Double(normCenter.y),
-                            box: normBox, speak: label
-                        )
-                        let report = await cursorDriver.execute(
-                            decision: fastDecision,
-                            display: display,
-                            axInspector: axInspector,
-                            appRegistry: appRegistry,
-                            overlay: overlay,
-                            sourceBundleID: sourceBundle0,
-                            dryRun: telemetry.dryRunMode
-                        )
-                        let elapsed = CFAbsoluteTimeGetCurrent() - cmdStart
-                        harness.completeActiveSession()
-                        telemetry.clefStatus = "ui \(Int(cd.latencyMs + pick.totalMs))ms"
-                        telemetry.mode = .idle
-                        telemetry.statusMessage = String(format: "✓ %@ (%.1fs)", label, elapsed)
-                        overlay.updateTelemetry(telemetry)
-                        await brain.recordOutcome(command: command, outcome: report)
-                        scheduleCursorAutoHide()
-                        return
-                    }
-                }
-
-                // Direct Tier 2 visual explainer
-                if cd.route == "explain_overlay" && cd.routeConfidence >= 0.72 {
-                    harness.completeActiveSession()
-                    telemetry.mode = .thinkingDeep
-                    telemetry.statusMessage = "Analyzing screen to explain…"
-                    overlay.updateTelemetry(telemetry)
-                    launchSystem2(
-                        prompt: command,
-                        axSnap: axSnap0,
-                        visionAnalysis: vision0,
-                        sourceBundleID: sourceBundle0,
-                        fallbackFrame: freshFrame0 ?? cachedFrame0
-                    )
-                    return
-                }
-            }
-
-            // 2. Agent Harness v1 Continuous Loop (supports 1-step clicks AND 150-step games/3D workflows with memory,
-            //    40px-aligned pure-vision captures, 1:1 inspect_region zoom, two-layer human settling, and stale-frame invalidation!)
+            // Pure Context & Execution Loop:
+            // Harness ONLY observes, delivers clean multi-turn visual/OS context, settles frames, and executes.
+            // The model makes 100% of routing, action, viewport, thinking, and completion decisions!
             @MainActor final class StaleObservationFlag {
                 var triggered = false
                 var idChanged = false
@@ -624,64 +429,46 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 let step = session.stepCount
 
                 let curDisplay = screenWatcher.currentDisplayGeometry()
-                let isFirstStep = (step == 1 && !didFastSwitch && !isResumedSession)
-                let wantsPureSwitchStep1: Bool = {
-                    guard isFirstStep, let cd = clefDecision else { return false }
-                    return cd.route == "switch_app" && cd.routeConfidence >= 0.65
-                }()
-                // Pure-Vision Active-Window Capture: always screenshot the active app window directly (~15ms, ZERO AX crawl, ZERO OCR wait!)
-                // unless Step 1 is a high-confidence off-screen app switch!
-                let useActiveCrop = (!wantsPureSwitchStep1)
-                let curAX = isFirstStep
-                    ? axSnap0
-                    : axInspector.captureSnapshot(display: curDisplay, timeBudgetMs: 3.0, maxElements: 0)
+                let curAX = axInspector.captureSnapshot(display: curDisplay, timeBudgetMs: 3.0, maxElements: 0)
                 let curBundleID = curAX.bundleID.isEmpty ? nil : curAX.bundleID
+                cachedCaretFrame = curAX.caretFrame
+                cachedWindowFrame = curAX.windowFrame
                 session.syncActiveApp(curAX.appName)
 
-                let curFrame: ScreenFrameSnapshot?
-                let curVision: VisionAnalysis? = nil
-                let curWasFresh: Bool
-                if !useActiveCrop {
-                    curFrame = freshFrame0 ?? cachedFrame0
-                    curWasFresh = wasFresh0
-                } else {
-                    let stepPrefix = session.isLongRunning ? "Step \(step) · " : ""
-                    telemetry.statusMessage = "\(stepPrefix)Looking at \(curAX.appName)…"
+                let stepPrefix = "Step \(step) · "
+                telemetry.statusMessage = "\(stepPrefix)Looking at \(curAX.appName)…"
+                overlay.updateTelemetry(telemetry)
+
+                let captureFullScreen = session.useFullScreenNextStep
+                let captureWindowFrame: CGRect? = captureFullScreen ? nil : curAX.windowFrame
+                let captureRegion: CGRect? = captureFullScreen ? nil : session.activeInspectRegionQuartz
+                session.useFullScreenNextStep = false
+
+                guard let curFrame = screenWatcher.captureActiveWindowSnapshot(
+                    windowFrame: captureWindowFrame,
+                    overrideRegionQuartz: captureRegion
+                ) else {
+                    DiagnosticsLog.log("BLOCKED cmd=\(command) — no screen frame available (Screen Recording permission missing)")
+                    telemetry.mode = .error
+                    telemetry.statusMessage = "No screen capture! Re-enable Helldive in Screen Recording Settings & relaunch"
                     overlay.updateTelemetry(telemetry)
-                    // If the last action pressed a global launcher hotkey (e.g. cmd+space Spotlight), capture FULL SCREEN so overlays aren't cropped!
-                    let captureWindowFrame: CGRect? = session.forceFullScreenNextStep ? nil : curAX.windowFrame
-                    let captureRegion: CGRect? = session.forceFullScreenNextStep ? nil : session.activeInspectRegionQuartz
-                    session.forceFullScreenNextStep = false
-                    // Fast ~15ms Pure-Vision screenshot of the exact active app window (ZERO bleed, 40px-aligned <=1280px!)
-                    curFrame = screenWatcher.captureActiveWindowSnapshot(
-                        windowFrame: captureWindowFrame,
-                        overrideRegionQuartz: captureRegion
-                    )
-                    curWasFresh = true
+                    return
                 }
 
                 let curAppProfile = appRegistry.compactPromptSummary()
-                let stepThink: String = useActiveCrop ? "low" : "off"
-                let includeImage: Bool = !wantsPureSwitchStep1
 
-                // Capture <0.3ms baseline signature matching the exact frame we're handing to Inkling
-                // so our Layer 2 Human Eye Watchdog can abort & re-observe if a slow page paints mid-thought!
-                let thinkRegion = session.activeInspectRegionQuartz ?? curAX.windowFrame
-                let thinkBaseSig = includeImage ? screenWatcher.captureRegionLumaSignature(regionQuartz: thinkRegion) : nil
+                // Capture <0.3ms baseline RGB signature matching the exact frame we're handing to Inkling
+                // so Layer 2 perception hygiene can re-observe if a slow page paints mid-thought.
+                let thinkRegion: CGRect? = captureFullScreen ? nil : (session.activeInspectRegionQuartz ?? curAX.windowFrame)
+                let thinkBaseSig = screenWatcher.captureRegionLumaSignature(regionQuartz: thinkRegion)
                 let thinkBaseIdentity = "\(curAX.appName)|\(curAX.windowTitle)"
 
-                let stepPrefix = session.isLongRunning ? "Step \(step) · " : ""
-                telemetry.mode = useActiveCrop ? .multiStep : .thinkingFast
-                telemetry.statusMessage = useActiveCrop
-                    ? "\(stepPrefix)Thinking in \(curAX.appName)…"
-                    : "Working on “\(command.prefix(44))”…"
+                telemetry.mode = .multiStep
+                telemetry.statusMessage = "\(stepPrefix)Thinking in \(curAX.appName)…"
                 overlay.updateTelemetry(telemetry)
-                DiagnosticsLog.log("OBS[\(step)/\(session.stepBudget)] app=\(curAX.appName) win=\"\(curAX.windowTitle.prefix(45))\" zoomed=\(session.activeInspectRegionQuartz != nil) pureVision=true")
+                DiagnosticsLog.log("OBS[\(step)/\(session.stepBudget)] app=\(curAX.appName) win=\"\(curAX.windowTitle.prefix(45))\" zoomed=\(session.activeInspectRegionQuartz != nil) fullScreen=\(captureFullScreen)")
 
-                let turnCtx = session.buildTurnContext(
-                    useActiveCrop: useActiveCrop,
-                    clefDeepProb: clefDecision?.needsDeepThinkingProb ?? 0.0
-                )
+                let turnCtx = session.buildTurnContext()
 
                 do {
                     let staleFlag = StaleObservationFlag()
@@ -689,15 +476,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let decideTask = Task {
                         try await self.brain.decideNextStep(
                             harnessContext: turnCtx,
-                            thinkLevel: stepThink,
                             axSnapshot: curAX,
-                            visionAnalysis: curVision,
                             appProfileSummary: curAppProfile,
                             activeOverlays: activeOverlaysNow,
-                            clefHint: (!useActiveCrop) ? clefDecision : nil,
                             freshFrame: curFrame,
-                            frameWasFreshlyCaptured: curWasFresh,
-                            includeImage: includeImage,
                             onThinkingUpdate: { snippet in
                                 Task { @MainActor in
                                     if self.telemetry.mode == .multiStep || self.telemetry.mode == .thinkingFast {
@@ -709,11 +491,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         )
                     }
 
-                    // Layer 2 — Human Eye Watchdog (Mid-Thinking Stale-Frame Invalidation, 0% GPU @ ~6 Hz):
-                    // If a slow web page or modal finishes painting (diff >= 0.055) OR the frontmost app switches
-                    // while Inkling is mid-thought, cancel the stale inference and re-observe fresh pixels!
-                    // (Never abort on diff=0.000 tab-title flickers like Chrome's " - Audio playing" sound badge!)
-                    let staleWatchdog: Task<Void, Never>? = (includeImage && staleRestartsForCurrentState < 2 && thinkBaseSig != nil)
+                    // Layer 2 — Mid-Thinking Stale-Frame Invalidation (0% GPU @ ~6 Hz, pure perception hygiene):
+                    // If a slow page/modal finishes painting (diff >= 0.055) or the frontmost app switches mid-thought,
+                    // cancel stale inference, let pixels settle, and hand the model the fresh screen.
+                    let staleWatchdog: Task<Void, Never>? = (staleRestartsForCurrentState < 2 && thinkBaseSig != nil)
                         ? Task { @MainActor in
                             while !Task.isCancelled {
                                 try? await Task.sleep(nanoseconds: 180_000_000)
@@ -740,8 +521,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     var usedDisplay: DisplayGeometry
                     var stepThinking: String
                     var stepRawJSON: String
+                    var stepObsHeader: String
                     do {
-                        (decision, metrics, usedDisplay, stepThinking, stepRawJSON) = try await withTaskCancellationHandler(
+                        (decision, metrics, usedDisplay, stepThinking, stepRawJSON, stepObsHeader) = try await withTaskCancellationHandler(
                             operation: { try await decideTask.value },
                             onCancel: {
                                 decideTask.cancel()
@@ -756,13 +538,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             session.stepCount -= 1
                             DiagnosticsLog.log("STALE_FRAME_ABORT step=\(step) retry=\(staleRestartsForCurrentState)/2 (\(staleFlag.reason)) -> settling & re-observing fresh screen!")
                             RunRecorder.shared.recordEvent(type: "stale_frame_abort", step: step, detail: staleFlag.reason)
-                            telemetry.statusMessage = "\(stepPrefix)Page updated — looking again…"
+                            telemetry.statusMessage = "\(stepPrefix)Screen updated — looking again…"
                             overlay.updateTelemetry(telemetry)
                             let settleRegion = staleFlag.idChanged ? curAX.windowFrame : thinkRegion
                             let settleBaseSig = (settleRegion == thinkRegion) ? thinkBaseSig : nil
-                            if staleFlag.idChanged, let z = session.activeInspectRegionQuartz, (z.width < 550 || z.height < 280) {
-                                session.clearInspectRegion()
-                            }
                             let settleRes = await screenWatcher.waitForWindowToSettle(
                                 regionQuartz: settleRegion,
                                 preActionSignature: settleBaseSig,
@@ -783,7 +562,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     if step == 1 { telemetry.lastSys1 = metrics } else { telemetry.lastSys2 = metrics }
                     telemetry.cacheStatus = await brain.cacheStatusDescription()
 
-                    // Persist agent-updated plan, working memory, think mode, and clear_region flags
+                    // Persist model's own plan, memory, think level, and clear_region flags
                     session.applyAgentStateUpdates(from: decision)
                     if let p = decision.plan, !p.isEmpty {
                         DiagnosticsLog.log("HARNESS_PLAN step=\(step) plan=\"\(p)\"")
@@ -811,7 +590,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         )
                     }
 
-                    // Handle multi-card visual explanation handoff
+                    // 1. Visual explanation handoff (`explain`)
                     if decision.action == .explain {
                         harness.completeActiveSession()
                         let expPrompt = decision.explainPrompt?.isEmpty == false ? decision.explainPrompt! : command
@@ -837,20 +616,38 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         telemetry.statusMessage = "Planning visual overlay..."
                         overlay.updateTelemetry(telemetry)
                         let richAX = axInspector.captureSnapshot(display: curDisplay, timeBudgetMs: 25.0, maxElements: 40)
+                        let (_, freshVis, _) = await screenWatcher.freshSnapshotAndVisionIfNeeded(includeVisionOCR: true)
                         launchSystem2(
                             prompt: expPrompt,
                             axSnap: richAX,
-                            visionAnalysis: curVision,
+                            visionAnalysis: freshVis,
                             sourceBundleID: curBundleID,
                             fallbackFrame: curFrame
                         )
                         return
                     }
 
-                    // Harness Action A: 1:1 Native Sub-Region Zoom (`inspect_region` / `clear_region`)
+                    // 2. Model-controlled viewport tools (`full_screen`, `inspect_region`, `clear_region`)
+                    if decision.action == .fullScreen {
+                        staleRestartsForCurrentState = 0
+                        recordVisualStep(decision, nil, nil, nil)
+                        session.useFullScreenNextStep = true
+                        let label = decision.speak ?? "Capturing full desktop"
+                        telemetry.statusMessage = "\(stepPrefix)\(label)"
+                        overlay.updateTelemetry(telemetry)
+                        session.appendTurn(
+                            stepNumber: step,
+                            observationHeader: stepObsHeader,
+                            frameBase64: curFrame.jpegBase64,
+                            assistantJSON: stepRawJSON,
+                            resultSummary: "Switched next observation to full desktop capture.",
+                            hadVisualChange: nil
+                        )
+                        continue
+                    }
+
                     if decision.action == .inspectRegion || decision.action == .clearRegion {
                         staleRestartsForCurrentState = 0
-                        session.recordExecutedActionSignature(for: decision)
                         let isFullFrameBox: Bool = {
                             guard let box = decision.box, box.count == 4 else { return true }
                             let maxW = Double(usedDisplay.imagePixelSize?.width ?? 1000.0)
@@ -865,8 +662,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             DiagnosticsLog.log("HARNESS_ZOOM cleared (viewing active window)")
                             telemetry.statusMessage = "\(stepPrefix)\(label)"
                             overlay.updateTelemetry(telemetry)
-                            session.recordStep("\(label) [view_window]")
-                            session.recordActionEffect(action: .inspectRegion, pixelDiff: nil, note: "viewing_active_window")
+                            session.appendTurn(
+                                stepNumber: step,
+                                observationHeader: stepObsHeader,
+                                frameBase64: curFrame.jpegBase64,
+                                assistantJSON: stepRawJSON,
+                                resultSummary: "Zoom cleared; next frame shows full active window.",
+                                hadVisualChange: nil
+                            )
                         } else if let box = decision.box, let rect = usedDisplay.quartzRect(fromModelBox: box) {
                             recordVisualStep(decision, nil, nil, rect)
                             let sticky = decision.stickyRegion ?? true
@@ -877,17 +680,30 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             overlay.showHighlight(quartzRect: rect, duration: 1.6)
                             telemetry.statusMessage = "\(stepPrefix)\(label)"
                             overlay.updateTelemetry(telemetry)
-                            session.recordStep("\(label) [inspect_region in \(curAX.appName)]")
-                            session.recordActionEffect(action: .inspectRegion, pixelDiff: nil, note: "zoomed_in_1to1")
+                            session.appendTurn(
+                                stepNumber: step,
+                                observationHeader: stepObsHeader,
+                                frameBase64: curFrame.jpegBase64,
+                                assistantJSON: stepRawJSON,
+                                resultSummary: "Zoomed viewport to requested region (sticky=\(sticky)).",
+                                hadVisualChange: nil
+                            )
                         } else {
                             recordVisualStep(decision, nil, nil, nil)
                             session.clearInspectRegion()
-                            session.recordActionEffect(action: .inspectRegion, pixelDiff: nil, note: "cleared_region")
+                            session.appendTurn(
+                                stepNumber: step,
+                                observationHeader: stepObsHeader,
+                                frameBase64: curFrame.jpegBase64,
+                                assistantJSON: stepRawJSON,
+                                resultSummary: "Cleared zoom region.",
+                                hadVisualChange: nil
+                            )
                         }
                         continue
                     }
 
-                    // Harness Action B: Zero-GPU Pixel-Change Watcher (`wait_for_change` — e.g. opponent's chess move!)
+                    // 3. Passive 0%-GPU visual wait (`wait_for_change`)
                     if decision.action == .waitForChange {
                         staleRestartsForCurrentState = 0
                         let watchRect: CGRect? = {
@@ -911,18 +727,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             shouldCancel: { [cursorDriver] in cursorDriver.isAbortRequested }
                         )
                         if Task.isCancelled || cursorDriver.isAbortRequested { return }
-                        session.recentClicksByApp[curAX.appName] = []
                         let effectNote = waitRes.changed
-                            ? String(format: "waited_for_change: CHANGED (diff=%.3f) after %dms", waitRes.diff, waitRes.waitedMs)
-                            : String(format: "waited_for_change: TIMEOUT after %dms (no pixel change)", waitRes.waitedMs)
+                            ? String(format: "wait_for_change detected pixel change (diff=%.3f) after %dms.", waitRes.diff, waitRes.waitedMs)
+                            : String(format: "wait_for_change timed out after %dms with no pixel change.", waitRes.waitedMs)
                         DiagnosticsLog.log("HARNESS_WAIT_CHANGE \(effectNote)")
                         RunRecorder.shared.recordEffect(step: step, action: "wait_for_change", diff: waitRes.diff, settleMs: waitRes.waitedMs, titleChanged: false)
-                        session.recordStep("\(label) [wait_for_change \(waitRes.waitedMs)ms]")
-                        session.recordActionEffect(action: .waitForChange, pixelDiff: waitRes.diff, note: effectNote)
+                        session.appendTurn(
+                            stepNumber: step,
+                            observationHeader: stepObsHeader,
+                            frameBase64: curFrame.jpegBase64,
+                            assistantJSON: stepRawJSON,
+                            resultSummary: effectNote,
+                            hadVisualChange: waitRes.changed
+                        )
                         continue
                     }
 
-                    // Optional 1:1 Foveated Zoom Refinement before clicking tiny targets (e.g. tab close X or Blender icon)!
+                    // 4. Optional model-requested 1:1 foveated crop refinement (`refine: true`)
                     if decision.refine == true,
                        [.click, .doubleClick, .rightClick, .middleClick].contains(decision.action),
                        let mx = decision.x, let my = decision.y {
@@ -959,54 +780,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                     }
 
-                    // Skip redundant focus_app ONLY if the resolved target app is literally the already-active app!
-                    if decision.action == .focusApp,
-                       let rawTarget = decision.app?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !rawTarget.isEmpty,
-                       (decision.thenKeys?.isEmpty ?? true) {
-                        let resolved = appRegistry.resolveApp(matching: rawTarget)
-                        let isAlreadyActive: Bool = {
-                            if let resolved {
-                                if !curAX.bundleID.isEmpty && resolved.bundleID == curAX.bundleID {
-                                    return true
-                                }
-                                return resolved.name.lowercased() == curAX.appName.lowercased()
-                            }
-                            return rawTarget.lowercased() == curAX.appName.lowercased()
-                        }()
-                        if isAlreadyActive {
-                            DiagnosticsLog.log("SKIP_REDUNDANT_FOCUS already in \(curAX.appName) (requested=\"\(rawTarget)\")")
-                            session.recordStep("already_in:\(curAX.appName)")
-                            continue
-                        }
-                    }
-
-                    // Anti-double-toggle guard for short commands (prevents Play -> Pause undo bugs while allowing multi-move games!)
-                    let lowerGoal = command.lowercased()
-                    let allowsRepeatClick = session.isLongRunning || lowerGoal.contains("twice") || lowerGoal.contains("again")
-                        || lowerGoal.contains("times") || lowerGoal.contains("next")
-                        || lowerGoal.contains("previous") || lowerGoal.contains("more")
-                        || lowerGoal.contains("back")
-                    if !allowsRepeatClick, decision.action == .click, (decision.thenKeys?.isEmpty ?? true),
-                       let nx = decision.x, let ny = decision.y,
-                       let prevClicks = session.recentClicksByApp[curAX.appName],
-                       prevClicks.contains(where: { hypot($0.x - nx, $0.y - ny) < 22.0 }) {
-                        DiagnosticsLog.log("SKIP_DUPLICATE_CLICK already clicked near (\(Int(nx)),\(Int(ny))) in \(curAX.appName)")
-                        let elapsed = CFAbsoluteTimeGetCurrent() - cmdStart
-                        harness.completeActiveSession()
-                        telemetry.mode = .idle
-                        telemetry.statusMessage = String(format: "✓ Done (%.1fs)", elapsed)
-                        overlay.updateTelemetry(telemetry)
-                        scheduleCursorAutoHide()
-                        return
-                    }
-
+                    // 5. Execute the model's chosen action faithfully (ZERO harness overrides!)
                     telemetry.mode = .acting
                     let actionSummary = decision.speak?.isEmpty == false ? decision.speak! : decision.action.rawValue
                     telemetry.statusMessage = "\(stepPrefix)\(actionSummary)"
                     overlay.updateTelemetry(telemetry)
 
-                    // Record visual Flight Recorder frame with exact crosshair / drag arrow / box overlay!
                     let recPt: CGPoint? = {
                         if let mx = decision.x, let my = decision.y, (mx > 0 || my > 0) {
                             return usedDisplay.quartzPoint(fromModelX: mx, y: my)
@@ -1022,8 +801,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let recBox: CGRect? = decision.box.flatMap { usedDisplay.quartzRect(fromModelBox: $0) }
                     recordVisualStep(decision, recPt, recEndPt, recBox)
 
-                    // Capture fast (<0.5 ms) pre-action RGB signatures (active window + 190x190pt patch right around click!)
-                    // so Layer 1 settling detects BOTH full-page paints AND single-square chess highlights!
                     let isAppSwitch = (decision.action == .focusApp)
                     let effectRegion: CGRect? = isAppSwitch ? nil : (session.activeInspectRegionQuartz ?? curAX.windowFrame)
                     let localClickRegion: CGRect? = {
@@ -1034,7 +811,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let preLocalSig = localClickRegion.flatMap { screenWatcher.captureRegionLumaSignature(regionQuartz: $0, cols: 16, rows: 16) }
                     let preWindowIdentity = "\(curAX.appName)|\(curAX.windowTitle)"
 
-                    let _ = await cursorDriver.execute(
+                    let execReport = await cursorDriver.execute(
                         decision: decision,
                         display: usedDisplay,
                         axInspector: axInspector,
@@ -1044,22 +821,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         dryRun: telemetry.dryRunMode
                     )
                     staleRestartsForCurrentState = 0
-                    if [.type, .key, .scroll, .drag].contains(decision.action) {
-                        session.recentClicksByApp[curAX.appName] = []
-                    }
-
-                    let normTag: String = {
-                        if let nx = decision.x, let ny = decision.y {
-                            if let ex = decision.endX, let ey = decision.endY, decision.action == .drag {
-                                return " (\(Int(nx)),\(Int(ny)))->(\(Int(ex)),\(Int(ey)))"
-                            }
-                            return " (\(Int(nx)),\(Int(ny)))"
-                        }
-                        return ""
-                    }()
-                    session.recordExecutedActionSignature(for: decision)
-                    session.recordStep("\(actionSummary) [\(decision.action.rawValue)\(normTag) in \(curAX.appName)]")
-                    // Record clean human summary ONLY (never raw 6K Quartz pixels, which previously leaked 1642,332 into 0..1000 coords!)
                     await brain.recordOutcome(command: session.originalGoal, outcome: "\(actionSummary) in \(curAX.appName)")
 
                     if clearRegionAfterThisStep {
@@ -1073,17 +834,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     if cursorDriver.isAbortRequested { return }
 
-                    // Stop loop ONLY when the model explicitly sets done=true (or emits a terminal action).
+                    // Strictly respect the model's completion decision (`done: true` or terminal actions)
                     let isDoneFlag = decision.done ?? (decision.action == .point || decision.action == .hover)
-                    let likelyNeedsFollowup: Bool = {
-                        guard decision.action == .focusApp && (decision.thenKeys?.isEmpty ?? true) else { return false }
-                        let lc = command.lowercased()
-                        let pureSwitch = (lc.hasPrefix("open ") || lc.hasPrefix("focus ") || lc.hasPrefix("switch to "))
-                            && lc.split(separator: " ").count <= 3
-                        return !pureSwitch
-                    }()
-
-                    if decision.action == .done || decision.action == .annotate || decision.action == .dismissOverlays || (isDoneFlag && !likelyNeedsFollowup) {
+                    if decision.action == .done || decision.action == .annotate || decision.action == .dismissOverlays || isDoneFlag {
                         let elapsed = CFAbsoluteTimeGetCurrent() - cmdStart
                         harness.completeActiveSession()
                         telemetry.mode = .idle
@@ -1093,10 +846,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         return
                     }
 
-                    // Layer 1 — Human-Style Reactive Visual Settling (NO dumb fixed sleeps!):
-                    // - Fast local UI clicks settle & return in ~220-260ms.
-                    // - Web navigations (title changed OR pixels actively painting) wait until the new page renders & stops moving!
-                    // - Static / missed clicks exit fast at `initialWaitMs` without stalling!
+                    // Layer 1 — Reactive Visual Settling (pure perception hygiene: wait for real paint/animations to settle)
                     let settle = HarnessSession.settleWindowMs(for: decision)
                     let settleRes = await screenWatcher.waitForWindowToSettle(
                         regionQuartz: effectRegion,
@@ -1112,41 +862,51 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                     if Task.isCancelled || cursorDriver.isAbortRequested { return }
 
-                    // Feed free post-action visual diff into Harness for next turn!
+                    let diff = settleRes.diffFromPre
+                    let localDiff = settleRes.localDiffFromPre
                     let newIdTag = settleRes.titleChanged ? " newWin=\"\(settleRes.newIdentity.prefix(48))\"" : ""
                     RunRecorder.shared.recordEffect(
                         step: step,
                         action: decision.action.rawValue,
-                        diff: settleRes.diffFromPre,
+                        diff: diff,
                         settleMs: settleRes.waitedMs,
                         titleChanged: settleRes.titleChanged,
                         newIdentity: settleRes.newIdentity
                     )
-                    if decision.action == .focusApp {
-                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=focus_app diff=%.4f settle=%dms titleChanged=%@%@", step, settleRes.diffFromPre, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false", newIdTag))
-                        session.recordActionEffect(action: .focusApp, pixelDiff: nil, note: "focused:\(decision.app ?? curAX.appName)")
-                    } else if decision.action == .wait {
-                        session.recordActionEffect(action: .wait, pixelDiff: nil, note: "waited")
-                    } else {
-                        let diff = settleRes.diffFromPre
-                        let localDiff = settleRes.localDiffFromPre
-                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=%@ diff=%.4f local=%.4f settle=%dms titleChanged=%@%@", step, decision.action.rawValue, diff, localDiff, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false", newIdTag))
-                        if settleRes.titleChanged && diff < 0.0025 && localDiff < 0.015 {
-                            session.recordActionEffect(action: decision.action, pixelDiff: nil, note: "page_navigated")
+                    DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=%@ diff=%.4f local=%.4f settle=%dms titleChanged=%@%@", step, decision.action.rawValue, diff, localDiff, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false", newIdTag))
+
+                    // Record objective execution + visual delta into real multi-turn history (with BEFORE frame!)
+                    let visualChanged: Bool? = {
+                        if decision.action == .focusApp || decision.action == .wait { return nil }
+                        return diff >= 0.0025 || localDiff >= 0.015 || settleRes.titleChanged
+                    }()
+                    let resultSummary: String = {
+                        if decision.action == .focusApp {
+                            return "Executed \(execReport) (settled in \(settleRes.waitedMs)ms)."
+                        }
+                        if decision.action == .wait {
+                            return "Waited \(settleRes.waitedMs)ms."
+                        }
+                        let changeDesc: String
+                        if diff < 0.0025 && localDiff < 0.015 && !settleRes.titleChanged {
+                            changeDesc = String(format: "no visual change detected (global=%.4f, local=%.4f)", diff, localDiff)
+                        } else if localDiff >= 0.015 && diff < 0.006 {
+                            changeDesc = String(format: "local visual change near target (local=%.3f, global=%.4f)", localDiff, diff)
                         } else {
-                            session.recordActionEffect(action: decision.action, pixelDiff: diff, localDiff: localDiff)
+                            changeDesc = String(format: "visual change detected (global=%.3f, local=%.3f)", diff, localDiff)
                         }
-                        // Only record into anti-double-toggle guard if the click ACTUALLY changed pixels (never block retrying a missed NO_CHANGE click!)
-                        if decision.action == .click, (diff >= 0.0025 || localDiff >= 0.015 || settleRes.titleChanged), let nx = decision.x, let ny = decision.y {
-                            session.recentClicksByApp[curAX.appName, default: []].append((nx, ny))
-                        }
-                        // If we were zoomed into a tiny UI button crop (e.g. Start button) and clicking it caused
-                        // a major page transition (diff >= 0.22 or window title changed), auto-zoom back out so the agent sees the new screen/board immediately!
-                        if let z = session.activeInspectRegionQuartz, (z.width < 550 || z.height < 280), (diff >= 0.22 || settleRes.titleChanged) {
-                            session.clearInspectRegion()
-                            DiagnosticsLog.log(String(format: "HARNESS_ZOOM auto-cleared tiny crop after major screen change (diff=%.3f titleChanged=%@)", diff, settleRes.titleChanged ? "true" : "false"))
-                        }
-                    }
+                        let titleNote = settleRes.titleChanged ? ", window title changed" : ""
+                        return "Executed \(decision.action.rawValue) (\(actionSummary)): \(changeDesc)\(titleNote), settled in \(settleRes.waitedMs)ms."
+                    }()
+
+                    session.appendTurn(
+                        stepNumber: step,
+                        observationHeader: stepObsHeader,
+                        frameBase64: curFrame.jpegBase64,
+                        assistantJSON: stepRawJSON,
+                        resultSummary: resultSummary,
+                        hadVisualChange: visualChanged
+                    )
                 } catch is CancellationError {
                     return
                 } catch {

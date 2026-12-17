@@ -277,6 +277,7 @@ public enum AgentActionKind: String, Codable, Sendable {
     case waitForChange = "wait_for_change"
     case inspectRegion = "inspect_region"
     case clearRegion = "clear_region"
+    case fullScreen = "full_screen"
     case dismissOverlays = "dismiss_overlays"
     case annotate
     case explain
@@ -297,6 +298,8 @@ public enum AgentActionKind: String, Codable, Sendable {
         switch raw {
         case "zoom_out", "unzoom", "reset_region", "reset_zoom", "view_window":
             self = .clearRegion
+        case "fullscreen", "desktop", "full_desktop":
+            self = .fullScreen
         case "left_click", "tap", "press_button":
             self = .click
         case "drag_and_drop", "drag_drop", "move_piece":

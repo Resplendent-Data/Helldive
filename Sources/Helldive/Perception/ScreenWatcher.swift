@@ -172,8 +172,9 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Synchronously capture a guaranteed fresh frame AND fresh ANE Vision analysis (used right before a command if screen changed!).
-    public func freshSnapshotAndVisionIfNeeded() async -> (snapshot: ScreenFrameSnapshot?, vision: VisionAnalysis?, wasFresh: Bool) {
+    /// Synchronously capture a guaranteed fresh frame (~15ms). Only runs blocking ANE Vision OCR when `includeVisionOCR == true`
+    /// (avoids 20+ second cold macOS Vision daemon stalls on pure-vision command starts!).
+    public func freshSnapshotAndVisionIfNeeded(includeVisionOCR: Bool = false) async -> (snapshot: ScreenFrameSnapshot?, vision: VisionAnalysis?, wasFresh: Bool) {
         let result: (snap: ScreenFrameSnapshot?, ocrData: Data?, display: DisplayGeometry?, fresh: Bool) = captureQueue.sync {
             let needsFresh = !self.backgroundPrewarmEnabled || self.hasUnemittedChange || self.latestSnapshot == nil
             if !needsFresh, let snap = self.latestSnapshot {
@@ -187,13 +188,13 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 self.lastEncodedLuma = self.computeTinyLumaGrid(pixelBuffer: pb)
                 self.hasUnemittedChange = false
                 self.lastEmitDate = Date()
-                DiagnosticsLog.log("ScreenWatcher ON-DEMAND fresh frame #\(encoded.snapshot.id) LLM=\(encoded.snapshot.width)x\(encoded.snapshot.height) encode=\(Int(encoded.snapshot.encodeLatencyMs))ms")
-                return (encoded.snapshot, encoded.ocrJpegData, disp, true)
+                DiagnosticsLog.log("ScreenWatcher ON-DEMAND fresh frame #\(encoded.snapshot.id) LLM=\(encoded.snapshot.width)x\(encoded.snapshot.height) encode=\(Int(encoded.snapshot.encodeLatencyMs))ms ocr=\(includeVisionOCR)")
+                return (encoded.snapshot, includeVisionOCR ? encoded.ocrJpegData : nil, disp, true)
             }
             return (self.latestSnapshot, nil, self.latestDisplay, false)
         }
 
-        if result.fresh, let snap = result.snap, let ocrData = result.ocrData, let disp = result.display {
+        if includeVisionOCR, result.fresh, let snap = result.snap, let ocrData = result.ocrData, let disp = result.display {
             let analysis = await withCheckedContinuation { cont in
                 visionQueue.async { [weak self] in
                     guard let self else {
