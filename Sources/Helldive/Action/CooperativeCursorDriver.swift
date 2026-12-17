@@ -531,7 +531,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             overlay.hideCursor()
             return decision.speak?.isEmpty == false ? decision.speak! : "Goal complete"
 
-        case .explain, .wait, .waitForChange, .inspectRegion, .clearRegion, .fullScreen:
+        case .explain, .wait, .waitForChange, .inspectRegion, .clearRegion, .fullScreen, .writeNotes:
             if let pt = targetPoint {
                 overlay.moveCursor(toQuartz: pt, badge: "Inspecting...")
             }

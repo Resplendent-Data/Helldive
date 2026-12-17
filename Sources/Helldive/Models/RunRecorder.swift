@@ -211,6 +211,14 @@ public final class RunRecorder: @unchecked Sendable {
         }
     }
 
+    public func saveWorkspaceFile(name: String, content: String) {
+        queue.async { [weak self] in
+            guard let self, let runDir = self.currentRunDir else { return }
+            let url = runDir.appendingPathComponent(name)
+            try? Data(content.utf8).write(to: url, options: .atomic)
+        }
+    }
+
     // MARK: - Private Helpers
 
     private func appendJSONLineLocked(_ obj: [String: Any], to runDir: URL) {

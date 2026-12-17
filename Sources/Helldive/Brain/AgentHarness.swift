@@ -1,67 +1,72 @@
 import CoreGraphics
 import Foundation
 
-/// A single completed turn in the agent's real multi-turn conversation history.
-/// The harness stores objective observations, the model's exact prior JSON, and the factual execution result.
+/// A single completed turn in the agent's full multi-turn conversation history.
+/// Preserves the model's reasoning tokens (`assistantThinking`), exact JSON action, and objective execution result!
 public struct HarnessTurnRecord: Sendable {
     public let stepNumber: Int
     public let observationHeader: String
     public var frameBase64: String?
+    public let assistantThinking: String
     public let assistantJSON: String
     public let resultSummary: String
 }
 
 /// Immutable pure-context snapshot handed to the VLM on each turn.
-/// Contains ZERO prescriptive instructions — strictly objective state, history, and the model's own plan/memory.
+/// Deep-Agent architecture: preserves full multi-turn history + reasoning tokens, external scratchpad notes,
+/// and LLM-compacted older context when token count grows large — ZERO harness decision overrides!
 public struct HarnessTurnContext: Sendable {
     public let goal: String
     public let stepNumber: Int
     public let stepBudget: Int
     public let plan: String?
     public let memory: String?
-    public let earlierHistory: [String]
+    public let workspaceNotes: String?
+    public let compactedContext: String?
     public let recentTurns: [HarnessTurnRecord]
     public let activeViewportNote: String?
     public let factualNote: String?
     public let reasoningEffort: String
 }
 
-/// Pure-context session manager for autonomous GUI tasks.
+/// Deep-Agent context manager for long-running autonomous GUI sessions.
 /// Responsibilities:
-/// 1. Maintain real multi-turn conversation + before/after visual history.
-/// 2. Persist the model's own `plan`, `memory`, `think` preference, and viewport state (`inspect_region` / `full_screen`).
-/// 3. Report objective visual/execution observations without overriding or making decisions for the model.
+/// 1. Preserve FULL multi-turn conversation history + reasoning tokens (never chopping at 4 turns!).
+/// 2. Provide an external persistent scratchpad (`workspace_notes.md`) and un-truncated `plan`/`memory` outside the rolling thread.
+/// 3. Trigger real LLM context compaction ONLY when `lastPromptTokens` approaches the model's budget.
+/// 4. Report objective observations without overriding or making decisions for the model.
 public final class HarnessSession {
     public let id: UUID = UUID()
     public let createdAt: Date = Date()
     public let originalGoal: String
     public var steeringNotes: [String] = []
     public var stepCount: Int = 0
-    public var stepBudget: Int = 100
+    public var stepBudget: Int = 120
+    public var defaultReasoningEffort: String
 
-    // Model-maintained cognitive state
+    // External persistent scratchpad & model-maintained cognitive state (survives compaction 100% lossless!)
     public var plan: String?
     public var memory: String?
+    public var workspaceNotes: String = ""
     public var lastRequestedThink: String?
 
-    // Real multi-turn history (last `maxRecentTurns` in full; most recent 1 prior turn retains its screenshot for visual diff!)
-    public var earlierHistory: [String] = []
+    // Full multi-turn conversation history + LLM-compacted summary of older compacted turns
+    public var compactedContext: String?
     public var turnHistory: [HarnessTurnRecord] = []
+    public var lastPromptTokens: Int = 0
 
     // Model-controlled viewport state
     public var activeInspectRegionQuartz: CGRect?
     public var activeInspectRegionApp: String?
     public var useFullScreenNextStep: Bool = false
 
-    // Objective continuity counters (factual observations only — never override the model's actions)
+    // Objective continuity counters (factual observations only)
     public var consecutiveNoChange: Int = 0
     public var isPaused: Bool = false
 
-    private let maxRecentTurns = 4
-    private let maxEarlierMilestones = 12
-
-    public init(goal: String) {
+    public init(goal: String, defaultReasoningEffort: String = "minimal") {
         self.originalGoal = goal
+        self.defaultReasoningEffort = defaultReasoningEffort
     }
 
     public var effectiveGoal: String {
@@ -73,10 +78,12 @@ public final class HarnessSession {
     /// Persist model-emitted state fields (`plan`, `memory`, `think`, `clear_region`).
     public func applyAgentStateUpdates(from decision: AgentDecision) {
         if let p = decision.plan?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
-            self.plan = String(p.prefix(260))
+            self.plan = String(p.prefix(4000))
+            persistScratchpadToDisk()
         }
         if let m = decision.memory?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
-            self.memory = String(m.prefix(320))
+            self.memory = String(m.prefix(4000))
+            persistScratchpadToDisk()
         }
         if let t = decision.think?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !t.isEmpty {
             self.lastRequestedThink = t
@@ -86,6 +93,28 @@ public final class HarnessSession {
         if decision.clearRegion == true || decision.action == .clearRegion {
             clearInspectRegion()
         }
+    }
+
+    public func updateWorkspaceNotes(_ text: String, append: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if append && !workspaceNotes.isEmpty {
+            workspaceNotes += "\n\n" + trimmed
+        } else {
+            workspaceNotes = trimmed
+        }
+        if workspaceNotes.count > 12_000 {
+            workspaceNotes = String(workspaceNotes.suffix(12_000))
+        }
+        persistScratchpadToDisk()
+    }
+
+    private func persistScratchpadToDisk() {
+        var sections: [String] = ["# Helldive Session Scratchpad", "Goal: \(effectiveGoal)"]
+        if let p = plan, !p.isEmpty { sections.append("## Plan\n\(p)") }
+        if let m = memory, !m.isEmpty { sections.append("## Memory\n\(m)") }
+        if !workspaceNotes.isEmpty { sections.append("## Notes\n\(workspaceNotes)") }
+        RunRecorder.shared.saveWorkspaceFile(name: "workspace_notes.md", content: sections.joined(separator: "\n\n"))
     }
 
     public func setInspectRegion(_ quartzRect: CGRect, appName: String) {
@@ -107,13 +136,14 @@ public final class HarnessSession {
         }
     }
 
-    /// Records a completed turn into real multi-turn conversation history.
-    /// Keeps the screenshot on the most recent prior turn so the model can visually compare BEFORE vs AFTER,
-    /// and compacts turns older than `maxRecentTurns` into brief factual milestones.
+    /// Appends a completed turn to the FULL un-truncated session history (preserving reasoning tokens!).
+    /// Keeps raw image pixels only on the most recent prior turn (BEFORE + AFTER visual pair) while keeping
+    /// ALL earlier text observations, reasoning traces, JSON actions, and results intact until real compaction triggers.
     public func appendTurn(
         stepNumber: Int,
         observationHeader: String,
         frameBase64: String?,
+        assistantThinking: String,
         assistantJSON: String,
         resultSummary: String,
         hadVisualChange: Bool?
@@ -124,7 +154,6 @@ public final class HarnessSession {
             consecutiveNoChange = 0
         }
 
-        // Strip image payloads from older history turns so at most ONE prior screenshot + ONE live screenshot are sent
         for i in turnHistory.indices {
             turnHistory[i].frameBase64 = nil
         }
@@ -133,33 +162,54 @@ public final class HarnessSession {
             stepNumber: stepNumber,
             observationHeader: observationHeader,
             frameBase64: frameBase64,
+            assistantThinking: assistantThinking.trimmingCharacters(in: .whitespacesAndNewlines),
             assistantJSON: assistantJSON,
             resultSummary: resultSummary
         ))
-
-        while turnHistory.count > maxRecentTurns {
-            let oldest = turnHistory.removeFirst()
-            let compact = "Step \(oldest.stepNumber): \(oldest.resultSummary)"
-            earlierHistory.append(String(compact.prefix(110)))
-            if earlierHistory.count > maxEarlierMilestones {
-                earlierHistory.removeFirst(earlierHistory.count - maxEarlierMilestones)
-            }
-        }
     }
 
-    /// Reasoning effort controlled solely by the model's own `"think"` level (no artificial token truncation).
+    /// True ONLY when prompt tokens genuinely approach the context threshold AND enough turns exist to compact.
+    public func needsCompaction(thresholdTokens: Int) -> Bool {
+        lastPromptTokens >= thresholdTokens && turnHistory.count > 8
+    }
+
+    /// Returns the oldest turns eligible for LLM compaction while keeping the newest `keepRecent` turns verbatim.
+    public func oldestTurnsForCompaction(keepRecent: Int = 6) -> [HarnessTurnRecord] {
+        guard turnHistory.count > keepRecent else { return [] }
+        return Array(turnHistory.prefix(turnHistory.count - keepRecent))
+    }
+
+    /// Replaces the oldest `compactedCount` turns with the LLM-generated lossless summary.
+    public func applyCompaction(summary: String, compactedCount: Int) {
+        let count = min(compactedCount, max(0, turnHistory.count - 4))
+        guard count > 0 else { return }
+        turnHistory.removeFirst(count)
+        compactedContext = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let c = compactedContext {
+            RunRecorder.shared.saveWorkspaceFile(name: "compacted_context.md", content: c)
+        }
+        lastPromptTokens = 0
+        DiagnosticsLog.log("HARNESS_COMPACT compacted \(count) oldest turns -> summary=\(summary.count)ch remainingTurns=\(turnHistory.count)")
+    }
+
+    /// Reasoning effort controlled solely by the configured default think level (e.g. `"max"` for cloud)
+    /// or the model's own explicit `"think"` override — ZERO artificial token truncation!
     public func recommendedReasoningEffort() -> String {
         switch lastRequestedThink {
         case "none", "off", "fast":
             return "none"
+        case "minimal":
+            return "minimal"
         case "low":
             return "low"
-        case "medium", "deep":
+        case "medium":
             return "medium"
         case "high":
             return "high"
+        case "max", "deep":
+            return "max"
         default:
-            return "minimal"
+            return defaultReasoningEffort
         }
     }
 
@@ -187,7 +237,8 @@ public final class HarnessSession {
             stepBudget: stepBudget,
             plan: plan,
             memory: memory,
-            earlierHistory: earlierHistory,
+            workspaceNotes: workspaceNotes.isEmpty ? nil : workspaceNotes,
+            compactedContext: compactedContext,
             recentTurns: turnHistory,
             activeViewportNote: viewportNote,
             factualNote: factualNote,
@@ -228,7 +279,7 @@ public final class AgentHarness {
         case fresh(HarnessSession)
     }
 
-    public func resolveSession(for command: String) -> SessionResolution {
+    public func resolveSession(for command: String, defaultReasoningEffort: String = "minimal") -> SessionResolution {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         let lc = trimmed.lowercased()
 
@@ -238,19 +289,21 @@ public final class AgentHarness {
             ]
             if pureResumes.contains(lc) {
                 paused.isPaused = false
+                paused.defaultReasoningEffort = defaultReasoningEffort
                 if paused.stepCount >= paused.stepBudget - 10 {
                     paused.stepBudget += 60
                 }
                 paused.consecutiveNoChange = 0
                 activeSession = paused
                 pausedSession = nil
-                DiagnosticsLog.log("HARNESS resumed session id=\(paused.id.uuidString.prefix(6)) goal=\"\(paused.originalGoal)\" step=\(paused.stepCount)/\(paused.stepBudget)")
+                DiagnosticsLog.log("HARNESS resumed session id=\(paused.id.uuidString.prefix(6)) goal=\"\(paused.originalGoal)\" step=\(paused.stepCount)/\(paused.stepBudget) effort=\(defaultReasoningEffort)")
                 return .resumed(paused, steered: false)
             }
 
             let steerPrefixes = ["steer ", "steer:", "instead ", "actually ", "next ", "now try ", "try "]
             if steerPrefixes.contains(where: { lc.hasPrefix($0) }) {
                 paused.isPaused = false
+                paused.defaultReasoningEffort = defaultReasoningEffort
                 paused.steeringNotes.append(trimmed)
                 if paused.stepCount >= paused.stepBudget - 10 {
                     paused.stepBudget += 60
@@ -264,9 +317,9 @@ public final class AgentHarness {
         }
 
         pausedSession = nil
-        let fresh = HarnessSession(goal: trimmed)
+        let fresh = HarnessSession(goal: trimmed, defaultReasoningEffort: defaultReasoningEffort)
         activeSession = fresh
-        DiagnosticsLog.log("HARNESS new session id=\(fresh.id.uuidString.prefix(6)) budget=\(fresh.stepBudget) goal=\"\(trimmed)\"")
+        DiagnosticsLog.log("HARNESS new session id=\(fresh.id.uuidString.prefix(6)) budget=\(fresh.stepBudget) effort=\(defaultReasoningEffort) goal=\"\(trimmed)\"")
         return .fresh(fresh)
     }
 

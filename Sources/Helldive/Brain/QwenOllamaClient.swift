@@ -85,11 +85,12 @@ public actor QwenOllamaClient {
     - inspect_region: {box: [x1,y1,x2,y2], sticky?} (zoom into a sub-region)
     - clear_region: {} (zoom back out to active window)
     - full_screen: {} (capture the full desktop on the next turn)
+    - write_notes: {text, append?} (persist structured notes to external session scratchpad)
     - wait_for_change: {timeout_s?, box?} (wait passively until visual pixels change)
     - explain: {explain_prompt?} | annotate: {x, y, text} | dismiss_overlays: {dismiss_overlays?}
     - wait | done: {}
 
-    Optional persistent state fields: plan (string), memory (string), think ("fast"|"minimal"|"low"|"medium"|"high").
+    Optional persistent state fields: plan (string), memory (string), think ("none"|"minimal"|"low"|"medium"|"high"|"max").
     """
 
     private static let deepOverlayPrompt = """
@@ -286,22 +287,32 @@ public actor QwenOllamaClient {
         }()
         let observationHeader = "Step \(harnessContext.stepNumber)/\(harnessContext.stepBudget) | Active app: \(axSnapshot.appName)\(winTag)\(imgTag)\(cursorTag)"
 
-        // Assemble true multi-turn conversation:
-        // [system] -> [recent user/assistant turns with BEFORE image on the latest prior turn] -> [current live user turn with AFTER image]
+        // Assemble FULL deep-agent multi-turn conversation (preserving ALL reasoning tokens + BEFORE/AFTER screenshots):
+        // [system] -> [optional compacted summary + full turn history with preserved reasoning] -> [live screenshot turn]
         var messages: [[String: Any]] = [
             ["role": "system", "content": Self.systemPrompt],
         ]
 
-        if !harnessContext.recentTurns.isEmpty {
+        let totalPriorTurns = harnessContext.recentTurns.count
+        if totalPriorTurns > 0 {
             for (idx, turn) in harnessContext.recentTurns.enumerated() {
                 var userLines: [String] = []
                 if idx == 0 {
                     userLines.append("Goal: \(harnessContext.goal)")
-                    if !harnessContext.earlierHistory.isEmpty {
-                        userLines.append("Earlier steps: " + harnessContext.earlierHistory.joined(separator: " | "))
+                    if let compacted = harnessContext.compactedContext, !compacted.isEmpty {
+                        userLines.append("Compacted earlier session history:\n\(compacted)")
                     }
                 } else {
-                    userLines.append("Result of previous action: \(harnessContext.recentTurns[idx - 1].resultSummary)")
+                    let prev = harnessContext.recentTurns[idx - 1]
+                    if !prev.assistantThinking.isEmpty {
+                        let isRecent = (totalPriorTurns - idx) <= 4
+                        let cap = isRecent ? 3200 : 1200
+                        let th = prev.assistantThinking.count > cap
+                            ? String(prev.assistantThinking.prefix(cap)) + "…"
+                            : prev.assistantThinking
+                        userLines.append("Your reasoning on Step \(prev.stepNumber): \(th)")
+                    }
+                    userLines.append("Result of Step \(prev.stepNumber): \(prev.resultSummary)")
                 }
                 userLines.append(turn.observationHeader)
                 let turnText = userLines.joined(separator: "\n")
@@ -317,7 +328,11 @@ public actor QwenOllamaClient {
                 } else {
                     messages.append(["role": "user", "content": turnText])
                 }
-                messages.append(["role": "assistant", "content": turn.assistantJSON])
+                var asstMsg: [String: Any] = ["role": "assistant", "content": turn.assistantJSON]
+                if !turn.assistantThinking.isEmpty {
+                    asstMsg["reasoning_content"] = turn.assistantThinking
+                }
+                messages.append(asstMsg)
             }
         }
 
@@ -325,11 +340,20 @@ public actor QwenOllamaClient {
         var curLines: [String] = []
         if harnessContext.recentTurns.isEmpty {
             curLines.append("Goal: \(harnessContext.goal)")
+            if let compacted = harnessContext.compactedContext, !compacted.isEmpty {
+                curLines.append("Compacted earlier session history:\n\(compacted)")
+            }
             if !recentTurns.isEmpty {
                 curLines.append("Recent commands: " + recentTurns.suffix(2).map { "\"\($0.command)\" -> \($0.outcome)" }.joined(separator: " | "))
             }
         } else if let lastTurn = harnessContext.recentTurns.last {
-            curLines.append("Result of previous action: \(lastTurn.resultSummary)")
+            if !lastTurn.assistantThinking.isEmpty {
+                let th = lastTurn.assistantThinking.count > 3200
+                    ? String(lastTurn.assistantThinking.prefix(3200)) + "…"
+                    : lastTurn.assistantThinking
+                curLines.append("Your reasoning on Step \(lastTurn.stepNumber): \(th)")
+            }
+            curLines.append("Result of Step \(lastTurn.stepNumber): \(lastTurn.resultSummary)")
         }
         curLines.append(observationHeader)
         curLines.append("Apps: \(appProfileSummary)")
@@ -338,6 +362,9 @@ public actor QwenOllamaClient {
         }
         if let memory = harnessContext.memory, !memory.isEmpty {
             curLines.append("Memory: \(memory)")
+        }
+        if let notes = harnessContext.workspaceNotes, !notes.isEmpty {
+            curLines.append("Persistent workspace notes:\n\(notes)")
         }
         if let vp = harnessContext.activeViewportNote {
             curLines.append(vp)
@@ -366,9 +393,9 @@ public actor QwenOllamaClient {
             messages.append(["role": "user", "content": currentTurnText])
         }
 
-        // Let the model think freely — the SOLE controller on reasoning depth is `reasoning_effort` (no artificial thinking_budget cap!).
+        // Let the model think freely — the SOLE controller on reasoning depth is `reasoning_effort` (generous 8192 max_tokens ceiling!).
         let effort = harnessContext.reasoningEffort
-        let maxTokens = 2048
+        let maxTokens = 8192
         var result: StreamResult
         do {
             result = try await streamChat(
@@ -438,6 +465,60 @@ public actor QwenOllamaClient {
             DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] RETRY raw=\(retryRaw)")
             let decision = try parseJSON(AgentDecision.self, from: retry.content)
             return (decision, retry.metrics, display, retry.thinking, retryRaw, observationHeader)
+        }
+    }
+
+    /// Real Deep-Agent LLM context compaction: summarizes older turns cleanly ONLY when prompt tokens grow large,
+    /// preserving all factual coordinates, actions completed, discovered state, and dead-ends!
+    public func compactHistory(
+        goal: String,
+        existingSummary: String?,
+        turnsToCompact: [HarnessTurnRecord],
+        workspaceNotes: String?
+    ) async -> String? {
+        guard !turnsToCompact.isEmpty else { return nil }
+        isBusyWithCommand = true
+        defer { isBusyWithCommand = false }
+
+        var transcript: [String] = ["Goal: \(goal)"]
+        if let existing = existingSummary, !existing.isEmpty {
+            transcript.append("Previous compacted summary:\n\(existing)")
+        }
+        if let notes = workspaceNotes, !notes.isEmpty {
+            transcript.append("Persistent workspace notes:\n\(notes)")
+        }
+        transcript.append("Turns to compact:")
+        for t in turnsToCompact {
+            var block = "Step \(t.stepNumber) [\(t.observationHeader)]"
+            if !t.assistantThinking.isEmpty {
+                block += "\n  Reasoning: \(t.assistantThinking.prefix(800))"
+            }
+            block += "\n  Action: \(t.assistantJSON)"
+            block += "\n  Result: \(t.resultSummary)"
+            transcript.append(block)
+        }
+
+        let messages: [[String: Any]] = [
+            [
+                "role": "system",
+                "content": "You compact a computer-use agent's older history into a dense, lossless factual summary. Preserve exact UI coordinates/mappings learned, all completed actions and game/app state transitions, failures/dead-ends already tried, and key context needed to continue. Plain concise bullet points only.",
+            ],
+            ["role": "user", "content": transcript.joined(separator: "\n\n")],
+        ]
+
+        do {
+            let res = try await streamChat(
+                messages: messages,
+                reasoningEffort: "low",
+                thinkingBudget: nil,
+                maxTokens: 1200,
+                formatJSON: false
+            )
+            let out = res.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            return out.isEmpty ? nil : out
+        } catch {
+            DiagnosticsLog.log("HARNESS_COMPACT failed: \(error.localizedDescription)")
+            return nil
         }
     }
 

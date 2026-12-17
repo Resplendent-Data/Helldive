@@ -278,6 +278,7 @@ public enum AgentActionKind: String, Codable, Sendable {
     case inspectRegion = "inspect_region"
     case clearRegion = "clear_region"
     case fullScreen = "full_screen"
+    case writeNotes = "write_notes"
     case dismissOverlays = "dismiss_overlays"
     case annotate
     case explain
@@ -300,6 +301,8 @@ public enum AgentActionKind: String, Codable, Sendable {
             self = .clearRegion
         case "fullscreen", "desktop", "full_desktop":
             self = .fullScreen
+        case "save_notes", "update_notes", "append_notes", "scratchpad", "note":
+            self = .writeNotes
         case "left_click", "tap", "press_button":
             self = .click
         case "drag_and_drop", "drag_drop", "move_piece":
@@ -353,7 +356,8 @@ public struct AgentDecision: Codable, Sendable {
     public let clearRegion: Bool?
     public let plan: String?
     public let memory: String?
-    public let think: String?          // "fast" | "normal" | "deep"
+    public let think: String?          // "fast" | "minimal" | "low" | "medium" | "high" | "max"
+    public let append: Bool?           // for write_notes (append vs replace workspace scratchpad)
 
     public init(
         action: AgentActionKind,
@@ -384,7 +388,8 @@ public struct AgentDecision: Codable, Sendable {
         clearRegion: Bool? = nil,
         plan: String? = nil,
         memory: String? = nil,
-        think: String? = nil
+        think: String? = nil,
+        append: Bool? = nil
     ) {
         self.action = action
         self.done = done
@@ -415,6 +420,7 @@ public struct AgentDecision: Codable, Sendable {
         self.plan = plan
         self.memory = memory
         self.think = think
+        self.append = append
     }
 
     enum CodingKeys: String, CodingKey {
@@ -436,7 +442,7 @@ public struct AgentDecision: Codable, Sendable {
         case timeoutSeconds = "timeout_s"
         case stickyRegion = "sticky"
         case clearRegion = "clear_region"
-        case plan, memory, think
+        case plan, memory, think, append
     }
 }
 

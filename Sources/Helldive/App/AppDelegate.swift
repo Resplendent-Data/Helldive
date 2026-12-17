@@ -439,7 +439,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             try? await Task.sleep(nanoseconds: 35_000_000)
             cursorDriver.beginCommandSession()
 
-            let resolution = harness.resolveSession(for: command)
+            let defaultEffort = brainConfig.defaultReasoningEffort ?? (brainConfig.isCloud ? "max" : "minimal")
+            let resolution = harness.resolveSession(for: command, defaultReasoningEffort: defaultEffort)
             let session: HarnessSession
             let isResumedSession: Bool
             switch resolution {
@@ -507,7 +508,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 let curAppProfile = appRegistry.compactPromptSummary()
 
-                // Capture <0.3ms baseline RGB signature matching the exact frame we're handing to Inkling
+                // Deep-Agent Context Compaction: compact ONLY when prompt tokens approach threshold (28k cloud / 10k local)
+                let compactThreshold = brainConfig.isCloud ? 28_000 : 10_000
+                if session.needsCompaction(thresholdTokens: compactThreshold) {
+                    let oldTurns = session.oldestTurnsForCompaction(keepRecent: 6)
+                    if !oldTurns.isEmpty {
+                        telemetry.statusMessage = "\(stepPrefix)Compacting session context…"
+                        overlay.updateTelemetry(telemetry)
+                        if let summary = await brain.compactHistory(
+                            goal: session.effectiveGoal,
+                            existingSummary: session.compactedContext,
+                            turnsToCompact: oldTurns,
+                            workspaceNotes: session.workspaceNotes
+                        ) {
+                            session.applyCompaction(summary: summary, compactedCount: oldTurns.count)
+                        }
+                    }
+                }
+
+                // Capture <0.3ms baseline RGB signature matching the exact frame we're handing to the VLM
                 // so Layer 2 perception hygiene can re-observe if a slow page paints mid-thought.
                 let thinkRegion: CGRect? = captureFullScreen ? nil : (session.activeInspectRegionQuartz ?? curAX.windowFrame)
                 let thinkBaseSig = screenWatcher.captureRegionLumaSignature(regionQuartz: thinkRegion)
@@ -610,6 +629,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     try Task.checkCancellation()
 
                     if step == 1 { telemetry.lastSys1 = metrics } else { telemetry.lastSys2 = metrics }
+                    session.lastPromptTokens = metrics.promptTokens
                     telemetry.cacheStatus = await brain.cacheStatusDescription()
 
                     // Persist model's own plan, memory, think level, and clear_region flags
@@ -677,7 +697,29 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         return
                     }
 
-                    // 2. Model-controlled viewport tools (`full_screen`, `inspect_region`, `clear_region`)
+                    // 2. External scratchpad (`write_notes`) & viewport tools (`full_screen`, `inspect_region`, `clear_region`)
+                    if decision.action == .writeNotes {
+                        staleRestartsForCurrentState = 0
+                        recordVisualStep(decision, nil, nil, nil)
+                        let noteText = decision.text ?? decision.memory ?? ""
+                        let doAppend = decision.append ?? true
+                        session.updateWorkspaceNotes(noteText, append: doAppend)
+                        let label = decision.speak ?? "Updated workspace notes"
+                        DiagnosticsLog.log("HARNESS_NOTES step=\(step) append=\(doAppend) chars=\(session.workspaceNotes.count)")
+                        telemetry.statusMessage = "\(stepPrefix)\(label)"
+                        overlay.updateTelemetry(telemetry)
+                        session.appendTurn(
+                            stepNumber: step,
+                            observationHeader: stepObsHeader,
+                            frameBase64: curFrame.jpegBase64,
+                            assistantThinking: stepThinking,
+                            assistantJSON: stepRawJSON,
+                            resultSummary: "Saved notes to persistent workspace scratchpad (\(session.workspaceNotes.count) chars total).",
+                            hadVisualChange: nil
+                        )
+                        continue
+                    }
+
                     if decision.action == .fullScreen {
                         staleRestartsForCurrentState = 0
                         recordVisualStep(decision, nil, nil, nil)
@@ -689,6 +731,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             stepNumber: step,
                             observationHeader: stepObsHeader,
                             frameBase64: curFrame.jpegBase64,
+                            assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
                             resultSummary: "Switched next observation to full desktop capture.",
                             hadVisualChange: nil
@@ -716,6 +759,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 stepNumber: step,
                                 observationHeader: stepObsHeader,
                                 frameBase64: curFrame.jpegBase64,
+                                assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
                                 resultSummary: "Zoom cleared; next frame shows full active window.",
                                 hadVisualChange: nil
@@ -734,6 +778,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 stepNumber: step,
                                 observationHeader: stepObsHeader,
                                 frameBase64: curFrame.jpegBase64,
+                                assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
                                 resultSummary: "Zoomed viewport to requested region (sticky=\(sticky)).",
                                 hadVisualChange: nil
@@ -745,6 +790,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 stepNumber: step,
                                 observationHeader: stepObsHeader,
                                 frameBase64: curFrame.jpegBase64,
+                                assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
                                 resultSummary: "Cleared zoom region.",
                                 hadVisualChange: nil
@@ -788,6 +834,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             stepNumber: step,
                             observationHeader: stepObsHeader,
                             frameBase64: curFrame.jpegBase64,
+                            assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
                             resultSummary: effectNote,
                             hadVisualChange: waitRes.changed
@@ -955,6 +1002,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         stepNumber: step,
                         observationHeader: stepObsHeader,
                         frameBase64: curFrame.jpegBase64,
+                        assistantThinking: stepThinking,
                         assistantJSON: stepRawJSON,
                         resultSummary: resultSummary,
                         hadVisualChange: visualChanged

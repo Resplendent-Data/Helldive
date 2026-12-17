@@ -239,7 +239,9 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
 
     private static func stripTransientBrowserSuffixes(_ title: String) -> String {
         var t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffixes = [
+        // Chrome inserts status badges like `" - Audio playing"` BEFORE `" - Google Chrome - Profile"` (middle of title!),
+        // so strip occurrences anywhere in the title rather than only at the tail.
+        let transientTokens = [
             " - Audio playing",
             " - Audio muted",
             " - High memory usage",
@@ -247,15 +249,10 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             " - Sharing this tab",
             " - Recording",
         ]
-        var changed = true
-        while changed {
-            changed = false
-            for s in suffixes where t.hasSuffix(s) {
-                t = String(t.dropLast(s.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                changed = true
-            }
+        for token in transientTokens {
+            t = t.replacingOccurrences(of: token, with: "")
         }
-        return t
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static func isAppSwitch(from pre: String, to cur: String) -> Bool {
