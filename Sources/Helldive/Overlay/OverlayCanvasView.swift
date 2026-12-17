@@ -791,7 +791,7 @@ public final class OverlayCanvasView: NSView {
         } else if !telemetry.statusMessage.isEmpty {
             primaryText = telemetry.voiceActive ? "🎙 " + telemetry.statusMessage : telemetry.statusMessage
         } else {
-            primaryText = telemetry.voiceActive ? "🎙 Voice live · Just talk" : "Helldive · ⌥Space type · ⌥⇧Space voice"
+            primaryText = telemetry.voiceActive ? "🎙 Voice live · Just talk" : "Helldive · ⌥Space type · ⌥⇧V voice"
         }
         if telemetry.dryRunMode {
             primaryText = "[DRY-RUN] " + primaryText

@@ -56,7 +56,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if cfg.isCloud, let urlStr = cfg.baseURL, let url = URL(string: urlStr), let key = cfg.apiKey, let model = cfg.model {
             await brain.configure(baseURL: url, apiKey: key, model: model, isCloud: true)
             telemetry.cacheStatus = "CLOUD · \(model)"
-            telemetry.statusMessage = "Ready (\(model)) · ⌥Space type · ⌥⇧Space voice"
+            telemetry.statusMessage = "Ready (\(model)) · ⌥Space type · ⌥⇧V voice"
             brainModeMenuItem?.title = "Brain: Cloud (\(model)) — Switch to Local oMLX"
             overlay.updateTelemetry(telemetry)
             return
@@ -79,7 +79,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if await omlxServer.isReady() {
             await brain.seedSystemPrefix()
             telemetry.cacheStatus = "oMLX ready"
-            telemetry.statusMessage = "Ready (Local Inkling-2-Mini) · ⌥Space type · ⌥⇧Space voice"
+            telemetry.statusMessage = "Ready (Local Inkling-2-Mini) · ⌥Space type · ⌥⇧V voice"
             overlay.updateTelemetry(telemetry)
         }
     }
@@ -143,7 +143,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         cmdItem.target = self
         menu.addItem(cmdItem)
 
-        let voiceItem = NSMenuItem(title: "Continuous Voice Mode (⌥⇧Space)", action: #selector(toggleVoiceModeMenu), keyEquivalent: "")
+        let voiceItem = NSMenuItem(title: "Continuous Voice Mode (⌥⇧V)", action: #selector(toggleVoiceModeMenu), keyEquivalent: "")
         voiceItem.target = self
         voiceItem.state = .off
         voiceModeMenuItem = voiceItem
@@ -258,7 +258,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.telemetry.voiceListening = false
                 self.telemetry.voiceTranscript = ""
                 if self.telemetry.mode == .idle {
-                    self.telemetry.statusMessage = "Voice off · ⌥Space type · ⌥⇧Space voice"
+                    self.telemetry.statusMessage = "Voice off · ⌥Space type · ⌥⇧V voice"
                 }
             case .loadingModels:
                 self.telemetry.voiceActive = true
@@ -523,7 +523,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             telemetry.voiceListening = false
             telemetry.voiceTranscript = ""
             if telemetry.mode == .idle {
-                telemetry.statusMessage = "Voice off · ⌥Space type · ⌥⇧Space voice"
+                telemetry.statusMessage = "Voice off · ⌥Space type · ⌥⇧V voice"
             }
             overlay.updateTelemetry(telemetry)
         } else {

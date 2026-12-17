@@ -125,7 +125,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
 
     /// Register Carbon global hotkeys:
     /// - Option+Space (`id=1`): toggle text Command Bar
-    /// - Option+Shift+Space (`id=2`): toggle Continuous Full-Duplex Voice Mode
+    /// - Option+Shift+V (`id=2`): toggle Continuous Full-Duplex Voice Mode
     public func registerGlobalHotkey() {
         if hotKeyRef != nil { return }
         var eventSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -168,7 +168,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         )
         let voiceHotKeyID = EventHotKeyID(signature: OSType(0x48445645), id: 2) // 'HDVE' #2
         RegisterEventHotKey(
-            UInt32(kVK_Space),
+            UInt32(kVK_ANSI_V),
             UInt32(optionKey | shiftKey),
             voiceHotKeyID,
             GetApplicationEventTarget(),

@@ -528,7 +528,7 @@ public struct TelemetryState: Sendable {
     public var clefStatus: String = ""
     public var lastSys1: LatencyMetrics?
     public var lastSys2: LatencyMetrics?
-    public var statusMessage: String = "Ready · ⌥Space type · ⌥⇧Space voice"
+    public var statusMessage: String = "Ready · ⌥Space type · ⌥⇧V voice"
     public var dryRunMode: Bool = false
     public var screenRecordingGranted: Bool = false
     public var accessibilityGranted: Bool = false
