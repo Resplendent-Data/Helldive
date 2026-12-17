@@ -515,7 +515,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Continuous Full-Duplex Voice Mode & Mid-Flight Steering
 
     private func toggleVoiceMode() {
-        if voiceEngine.isRunning || isVoiceModeEnabled {
+        if voiceEngine.isActiveOrStarting || isVoiceModeEnabled {
             voiceEngine.stop()
             isVoiceModeEnabled = false
             voiceModeMenuItem?.state = .off
