@@ -54,10 +54,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyBrainBackendConfig(_ cfg: BrainBackendConfig) async {
         brainConfig = cfg
         if cfg.isCloud, let urlStr = cfg.baseURL, let url = URL(string: urlStr), let key = cfg.apiKey, let model = cfg.model {
+            await omlxServer.stop()
             await brain.configure(baseURL: url, apiKey: key, model: model, isCloud: true)
-            telemetry.cacheStatus = "CLOUD · \(model)"
-            telemetry.statusMessage = "Ready (\(model)) · ⌥Space type · ⌥⇧V voice"
-            brainModeMenuItem?.title = "Brain: Cloud (\(model)) — Switch to Local oMLX"
+            let effortTag = cfg.defaultReasoningEffort ?? "max"
+            telemetry.cacheStatus = "CLOUD · \(model) (\(effortTag))"
+            telemetry.statusMessage = "Ready (\(model) · \(effortTag)) · ⌥Space type · ⌥⇧V voice"
+            brainModeMenuItem?.title = "Brain: Cloud (\(model) · \(effortTag)) — Switch to Local oMLX"
             overlay.updateTelemetry(telemetry)
             return
         }
