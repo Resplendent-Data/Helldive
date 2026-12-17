@@ -1,0 +1,21 @@
+# SwiftPM & Xcode build artifacts
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+
+# Bundled macOS app output
+dist/
+
+# macOS & editor clutter
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local logs & runtime caches
+*.log
+.env
+.env.*
