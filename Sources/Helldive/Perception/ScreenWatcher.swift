@@ -233,6 +233,24 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         }
     }
 
+    /// True ONLY when the active app genuinely switched OR both old & new window titles are non-empty and different
+    /// (prevents transient empty `kAXTitleAttribute` reads in Chrome from triggering false `titleChanged=true` waits!).
+    public static func isMeaningfulWindowIdentityChange(from pre: String, to cur: String) -> Bool {
+        guard !pre.isEmpty, !cur.isEmpty else { return false }
+        let preParts = pre.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        let curParts = cur.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        let preApp = preParts.first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let curApp = curParts.first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        guard !curApp.isEmpty else { return false }
+        if !preApp.isEmpty && curApp != preApp {
+            return true
+        }
+        let preTitle = preParts.count > 1 ? String(preParts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let curTitle = curParts.count > 1 ? String(curParts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        guard !preTitle.isEmpty, !curTitle.isEmpty else { return false }
+        return curTitle != preTitle
+    }
+
     /// Human-style reactive visual settle (NO dumb fixed sleeps!):
     /// Watches the active window's 24x24 luma signature (~0.2ms/sample, 0% GPU) + window identity (`app|title`):
     /// 1) If window identity changes (e.g. web navigation started or app switched) before pixels finish painting, waits for the new page to actually paint!
@@ -247,7 +265,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         maxSettleMs: Int = 2600,
         quietPeriodMs: Int = 190,
         shouldCancel: @Sendable () -> Bool
-    ) async -> (diffFromPre: Double, waitedMs: Int, titleChanged: Bool) {
+    ) async -> (diffFromPre: Double, waitedMs: Int, titleChanged: Bool, newIdentity: String) {
         let start = CFAbsoluteTimeGetCurrent()
         let initialSec = Double(initialWaitMs) / 1000.0
         let maxSec = Double(maxSettleMs) / 1000.0
@@ -257,6 +275,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         var lastMotionAt: CFAbsoluteTime?
         var hasVisualChange = false
         var sawTitleChange = false
+        var changedIdentity = ""
         var latestDiffFromPre = 0.0
 
         // Tiny initial yield (55ms) so OS delivers our synthetic click/keystroke to the app before first check
@@ -265,7 +284,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         while true {
             if Task.isCancelled || shouldCancel() {
                 let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
-                return (latestDiffFromPre, ms, sawTitleChange)
+                return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
             }
 
             let now = CFAbsoluteTimeGetCurrent()
@@ -280,8 +299,9 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
 
             if !sawTitleChange && !preWindowIdentity.isEmpty {
                 let curId = await currentWindowIdentity()
-                if !curId.isEmpty && curId != preWindowIdentity {
+                if Self.isMeaningfulWindowIdentityChange(from: preWindowIdentity, to: curId) {
                     sawTitleChange = true
+                    changedIdentity = curId
                     lastMotionAt = now
                 }
             }
@@ -301,7 +321,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             // Hard safety ceiling (never block forever on a live video / animated spinner)
             if elapsed >= maxSec {
                 let ms = Int(elapsed * 1000.0)
-                return (latestDiffFromPre, ms, sawTitleChange)
+                return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
             }
 
             let quietSec = sawTitleChange ? max(baseQuietSec, 0.25) : baseQuietSec
@@ -312,19 +332,19 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 let paintLanded = !sawTitleChange || latestDiffFromPre >= 0.015 || elapsed >= 1.6
                 if quietEnough && paintLanded {
                     let ms = Int(elapsed * 1000.0)
-                    return (latestDiffFromPre, ms, sawTitleChange)
+                    return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
                 }
             } else if sawTitleChange {
                 // Window title/app ALREADY changed (e.g. Chrome started navigating to Login page!),
                 // so keep waiting up to 1.8s for the new page's pixels to actually paint!
                 if elapsed >= 1.8 {
                     let ms = Int(elapsed * 1000.0)
-                    return (latestDiffFromPre, ms, sawTitleChange)
+                    return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
                 }
             } else if elapsed >= initialSec {
                 // Neither pixels nor window identity reacted within `initialWaitMs` — exit promptly!
                 let ms = Int(elapsed * 1000.0)
-                return (latestDiffFromPre, ms, sawTitleChange)
+                return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
             }
 
             try? await Task.sleep(nanoseconds: 45_000_000)

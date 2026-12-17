@@ -253,7 +253,7 @@ public final class HarnessSession {
     public func buildTurnContext(useActiveCrop: Bool, clefDeepProb: Double) -> HarnessTurnContext {
         let regionNote: String? = {
             guard activeInspectRegionQuartz != nil else { return nil }
-            return "ZOOMED 1:1 REGION ACTIVE: coords (0..1000) map directly inside THIS cropped view! Emit \"clear_region\":true to zoom back out."
+            return "ZOOMED 1:1 REGION ACTIVE: coords map in IMAGE PIXELS (0..IMG_W, 0..IMG_H) directly inside THIS cropped view! Emit \"clear_region\":true to zoom back out."
         }()
 
         let stuckHint: String? = {

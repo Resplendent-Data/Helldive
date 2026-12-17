@@ -24,10 +24,11 @@ public actor QwenOllamaClient {
     private var activePrewarmTask: Task<Void, Never>?
 
     /// Lean, pure-vision Agent Harness v1 system prompt (100% cached via `seedSystemPrefix()`).
-    /// Zero AX/OCR text dumps — Inkling looks directly at the crisp 40px-aligned screenshot of the active app window!
+    /// Zero AX/OCR text dumps — Inkling looks directly at the crisp 40px-aligned screenshot of the active app window
+    /// and outputs coordinates in its native image-pixel space (`x: 0..IMG_W, y: 0..IMG_H`, ~1.5px mean error!).
     private static let systemPrompt = """
     You are Helldive, a pure-vision macOS computer-use agent. Look directly at the screenshot of the active app window.
-    Coords: ALWAYS normalized 0..1000 integers (NEVER pixels!), where (0,0) is TOP-LEFT, (500,500) is CENTER, and (1000,1000) is BOTTOM-RIGHT of the shown image. Boxes: [x1,y1,x2,y2].
+    Coords: exact IMAGE PIXEL integers (x in 0..IMG_W, y in 0..IMG_H) matching the IMAGE_SIZE given on each turn, where (0,0) is TOP-LEFT. Boxes: [x1,y1,x2,y2] in image pixels.
     Output ONE valid JSON object ONLY (no markdown fences). Omit null fields. ALWAYS include "action", "done" (bool), and "speak" (3-6 words).
     Actions: click|double_click|right_click|middle_click|drag|hover|point|type|key|scroll|window_action|focus_app|wait_for_change|inspect_region|dismiss_overlays|annotate|explain|wait|done
     Fields: action, done, speak, app, x, y, end_x, end_y, button (left|right|middle), modifiers (["shift","cmd","opt","ctrl"]), refine (true for tiny icons), keys (["cmd+t","type:url","return"]), then_keys (hotkeys right after click/type/focus_app), text, scroll_dir (down|up|left|right|page_down|page_up|top|bottom), window_preset (maximize|left_half|right_half|top_half|bottom_half|center|wider|narrower|taller|shorter|custom), box ([x1,y1,x2,y2]), timeout_s (for wait_for_change), sticky (bool for inspect_region), clear_region (true to zoom out), plan (short checklist), memory (persistent notes), think ("fast"|"normal"|"deep"), dismiss_overlays, explain_prompt.
@@ -186,7 +187,7 @@ public actor QwenOllamaClient {
         frameWasFreshlyCaptured: Bool,
         includeImage: Bool,
         onThinkingUpdate: (@Sendable (String) -> Void)? = nil
-    ) async throws -> (decision: AgentDecision, metrics: LatencyMetrics, usedDisplay: DisplayGeometry) {
+    ) async throws -> (decision: AgentDecision, metrics: LatencyMetrics, usedDisplay: DisplayGeometry, thinking: String, rawJSON: String) {
         cancelActiveRequests()
         isBusyWithCommand = true
         defer { isBusyWithCommand = false }
@@ -228,9 +229,13 @@ public actor QwenOllamaClient {
         let goal = harnessContext.goal
         let modeTag = harnessContext.isLongRunning ? " | MODE: LONG_RUNNING" : ""
         let winTag = axSnapshot.windowTitle.isEmpty ? "" : " | WIN: \"\(axSnapshot.windowTitle.prefix(52))\""
+        let imgTag: String = {
+            guard includeImage, let f = frame, f.width > 0, f.height > 0 else { return "" }
+            return " | IMAGE_SIZE: \(f.width)x\(f.height) px (x:0..\(f.width), y:0..\(f.height))"
+        }()
         var lines: [String] = [
             "GOAL: \(goal)",
-            "STEP: \(harnessContext.stepNumber)/\(harnessContext.stepBudget) | ACTIVE_APP: \(axSnapshot.appName)\(winTag)\(modeTag)",
+            "STEP: \(harnessContext.stepNumber)/\(harnessContext.stepBudget) | ACTIVE_APP: \(axSnapshot.appName)\(winTag)\(imgTag)\(modeTag)",
             "APPS: \(appProfileSummary)",
         ]
         if let plan = harnessContext.plan, !plan.isEmpty {
@@ -310,17 +315,25 @@ public actor QwenOllamaClient {
             DiagnosticsLog.log("oMLX prefix cache evicted (cached=0) -> will auto-reseed system prefix on next turn")
         }
 
+        let cleanThink = result.thinking
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRaw = result.content.replacingOccurrences(of: "\n", with: " ")
         DiagnosticsLog.log(String(
-            format: "STEP[%d/%d] budget=%d img=%@ frame=#%llu prompt=%d cached=%d ttft=%.0fms total=%.0fms tok/s=%.1f rc=%d raw=%@",
+            format: "STEP[%d/%d] budget=%d img=%@ frame=#%llu (%dx%d) prompt=%d cached=%d ttft=%.0fms total=%.0fms tok/s=%.1f rc=%d raw=%@",
             harnessContext.stepNumber, harnessContext.stepBudget, budget, includeImage ? "true" : "false", frame?.id ?? 0,
+            frame?.width ?? 0, frame?.height ?? 0,
             result.metrics.promptTokens, result.cachedTokens, result.metrics.ttftMs, result.metrics.totalMs,
-            result.metrics.decodeTokPerSec, result.metrics.thinkingChars,
-            result.content.replacingOccurrences(of: "\n", with: " ")
+            result.metrics.decodeTokPerSec, result.metrics.thinkingChars, cleanRaw
         ))
+        if !cleanThink.isEmpty {
+            DiagnosticsLog.log("THINK[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] \(cleanThink.prefix(320))")
+        }
 
         do {
             let decision = try parseJSON(AgentDecision.self, from: result.content)
-            return (decision, result.metrics, display)
+            return (decision, result.metrics, display, result.thinking, cleanRaw)
         } catch {
             DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] JSON parse fallback -> retrying once with budget=12")
             var retry = try await streamChat(
@@ -333,28 +346,31 @@ public actor QwenOllamaClient {
                 onThinkingUpdate: nil
             )
             retry.metrics.usedVisionCache = usedCache || retry.cachedTokens > 400
-            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] RETRY raw=\(retry.content.replacingOccurrences(of: "\n", with: " "))")
+            let retryRaw = retry.content.replacingOccurrences(of: "\n", with: " ")
+            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] RETRY raw=\(retryRaw)")
             let decision = try parseJSON(AgentDecision.self, from: retry.content)
-            return (decision, retry.metrics, display)
+            return (decision, retry.metrics, display, retry.thinking, retryRaw)
         }
     }
 
-    /// 1:1 Foveated Zoom Refinement: locates pinpoint coordinates inside a magnified 480x480 native crop!
+    /// 1:1 Foveated Zoom Refinement: locates pinpoint coordinates inside a magnified 480x480 native pixel crop!
     public func refinePointInCrop(
         targetDescription: String,
         cropBase64: String,
-        cropQuartzBounds: CGRect
+        cropQuartzBounds: CGRect,
+        cropPixelSize: Int = 480
     ) async -> CGPoint? {
         isBusyWithCommand = true
         defer { isBusyWithCommand = false }
 
+        let sz = Double(cropPixelSize)
         let messages: [[String: Any]] = [
-            ["role": "system", "content": "Output ONLY valid JSON: {\"x\":500,\"y\":500} (0..1000 integer coords inside this zoomed crop)."],
+            ["role": "system", "content": "Output ONLY valid JSON: {\"x\":240,\"y\":240} (exact pixel integer coords x in 0..\(cropPixelSize), y in 0..\(cropPixelSize) inside this \(cropPixelSize)x\(cropPixelSize) zoomed crop)."],
             [
                 "role": "user",
                 "content": [
                     ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(cropBase64)"]],
-                    ["type": "text", "text": "Return the exact center x,y (0..1000) of: \(targetDescription)"],
+                    ["type": "text", "text": "IMAGE_SIZE: \(cropPixelSize)x\(cropPixelSize) px. Return exact pixel center x,y of: \(targetDescription)"],
                 ],
             ],
         ]
@@ -363,11 +379,11 @@ public actor QwenOllamaClient {
         do {
             let result = try await streamChat(messages: messages, reasoningEffort: "minimal", thinkingBudget: 12, maxTokens: 120, formatJSON: true)
             let pt = try parseJSON(PointJSON.self, from: result.content)
-            var nx = pt.x, ny = pt.y
-            if nx <= 1.0 && ny <= 1.0 && (nx > 0 || ny > 0) { nx *= 1000; ny *= 1000 }
-            let qx = cropQuartzBounds.origin.x + CGFloat(min(max(nx, 0), 1000) / 1000.0) * cropQuartzBounds.width
-            let qy = cropQuartzBounds.origin.y + CGFloat(min(max(ny, 0), 1000) / 1000.0) * cropQuartzBounds.height
-            DiagnosticsLog.log(String(format: "FOVEATED_REFINE %.0fms cropNorm=(%.0f,%.0f) -> quartz=(%.0f,%.0f)", result.metrics.totalMs, nx, ny, qx, qy))
+            var px = pt.x, py = pt.y
+            if px <= 1.0 && py <= 1.0 && (px > 0 || py > 0) { px *= sz; py *= sz }
+            let qx = cropQuartzBounds.origin.x + CGFloat(min(max(px / sz, 0), 1.0)) * cropQuartzBounds.width
+            let qy = cropQuartzBounds.origin.y + CGFloat(min(max(py / sz, 0), 1.0)) * cropQuartzBounds.height
+            DiagnosticsLog.log(String(format: "FOVEATED_REFINE %.0fms cropPx=(%.0f,%.0f)/%d -> quartz=(%.0f,%.0f)", result.metrics.totalMs, px, py, cropPixelSize, qx, qy))
             return CGPoint(x: qx, y: qy)
         } catch {
             return nil

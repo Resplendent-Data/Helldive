@@ -420,6 +420,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 isResumedSession = false
                 telemetry.mode = .thinkingFast
                 telemetry.statusMessage = "Working on “\(command.prefix(46))”…"
+                RunRecorder.shared.startRun(sessionID: s.id.uuidString, goal: command)
             }
             overlay.updateTelemetry(telemetry)
             if let mouseLoc = CGEvent(source: nil)?.location {
@@ -719,7 +720,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 let curSig = self.screenWatcher.captureRegionLumaSignature(regionQuartz: thinkRegion)
                                 let diff = ScreenWatcher.lumaSignatureDiff(thinkBaseSig, curSig)
                                 let curId = self.axInspector.currentWindowIdentity()
-                                let idChanged = !curId.isEmpty && !thinkBaseIdentity.isEmpty && curId != thinkBaseIdentity
+                                let idChanged = ScreenWatcher.isMeaningfulWindowIdentityChange(from: thinkBaseIdentity, to: curId)
                                 if diff >= 0.055 || idChanged {
                                     staleFlag.triggered = true
                                     staleFlag.idChanged = idChanged
@@ -736,8 +737,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     var decision: AgentDecision
                     var metrics: LatencyMetrics
                     var usedDisplay: DisplayGeometry
+                    var stepThinking: String
+                    var stepRawJSON: String
                     do {
-                        (decision, metrics, usedDisplay) = try await withTaskCancellationHandler(
+                        (decision, metrics, usedDisplay, stepThinking, stepRawJSON) = try await withTaskCancellationHandler(
                             operation: { try await decideTask.value },
                             onCancel: {
                                 decideTask.cancel()
@@ -751,6 +754,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             staleRestartsForCurrentState += 1
                             session.stepCount -= 1
                             DiagnosticsLog.log("STALE_FRAME_ABORT step=\(step) retry=\(staleRestartsForCurrentState)/2 (\(staleFlag.reason)) -> settling & re-observing fresh screen!")
+                            RunRecorder.shared.recordEvent(type: "stale_frame_abort", step: step, detail: staleFlag.reason)
                             telemetry.statusMessage = "\(stepPrefix)Page updated — looking again…"
                             overlay.updateTelemetry(telemetry)
                             let settleRegion = staleFlag.idChanged ? curAX.windowFrame : thinkRegion
@@ -787,16 +791,36 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         DiagnosticsLog.log("HARNESS_MEM step=\(step) mem=\"\(m)\"")
                     }
 
+                    // Helper to record annotated Flight Recorder frame for this step (0 ms hot-path overhead!)
+                    let recordVisualStep: (AgentDecision, CGPoint?, CGPoint?, CGRect?) -> Void = { dec, qPt, qEnd, qBox in
+                        RunRecorder.shared.recordStep(
+                            step: step,
+                            appName: curAX.appName,
+                            windowTitle: curAX.windowTitle,
+                            zoomed: session.activeInspectRegionQuartz != nil,
+                            frame: curFrame,
+                            display: usedDisplay,
+                            decision: dec,
+                            thinking: stepThinking,
+                            rawJSON: stepRawJSON,
+                            metrics: metrics,
+                            targetQuartzPoint: qPt,
+                            endQuartzPoint: qEnd,
+                            targetQuartzRect: qBox
+                        )
+                    }
+
                     // Handle multi-card visual explanation handoff
                     if decision.action == .explain {
                         harness.completeActiveSession()
                         let expPrompt = decision.explainPrompt?.isEmpty == false ? decision.explainPrompt! : command
                         let anchorPt: CGPoint = {
-                            if let nx = decision.x, let ny = decision.y, (nx > 0 || ny > 0) {
-                                return usedDisplay.quartzPoint(fromNormalizedX: nx, y: ny)
+                            if let mx = decision.x, let my = decision.y, (mx > 0 || my > 0) {
+                                return usedDisplay.quartzPoint(fromModelX: mx, y: my)
                             }
                             return CGPoint(x: usedDisplay.quartzBounds.midX, y: usedDisplay.quartzBounds.midY)
                         }()
+                        recordVisualStep(decision, anchorPt, nil, nil)
                         overlay.setAnnotations([
                             OverlayAnnotation(
                                 tag: "thinking",
@@ -828,10 +852,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         session.recordExecutedActionSignature(for: decision)
                         let isFullFrameBox: Bool = {
                             guard let box = decision.box, box.count == 4 else { return true }
-                            return box[0] <= 30 && box[1] <= 30 && box[2] >= 970 && box[3] >= 970
+                            let maxW = Double(usedDisplay.imagePixelSize?.width ?? 1000.0)
+                            let maxH = Double(usedDisplay.imagePixelSize?.height ?? 1000.0)
+                            return box[0] <= maxW * 0.03 && box[1] <= maxH * 0.03 && box[2] >= maxW * 0.97 && box[3] >= maxH * 0.97
                         }()
                         let isZoomOutRequest = (decision.clearRegion == true) || isFullFrameBox
                         if isZoomOutRequest {
+                            recordVisualStep(decision, nil, nil, nil)
                             session.clearInspectRegion()
                             let label = decision.speak ?? "Viewing full active window"
                             DiagnosticsLog.log("HARNESS_ZOOM cleared (viewing active window)")
@@ -839,7 +866,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             overlay.updateTelemetry(telemetry)
                             session.recordStep("\(label) [view_window]")
                             session.recordActionEffect(action: .inspectRegion, pixelDiff: nil, note: "viewing_active_window")
-                        } else if let box = decision.box, let rect = usedDisplay.quartzRect(fromNormalizedBox: box) {
+                        } else if let box = decision.box, let rect = usedDisplay.quartzRect(fromModelBox: box) {
+                            recordVisualStep(decision, nil, nil, rect)
                             let sticky = decision.stickyRegion ?? true
                             session.setInspectRegion(rect, appName: curAX.appName)
                             clearRegionAfterThisStep = !sticky
@@ -851,6 +879,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             session.recordStep("\(label) [inspect_region in \(curAX.appName)]")
                             session.recordActionEffect(action: .inspectRegion, pixelDiff: nil, note: "zoomed_in_1to1")
                         } else {
+                            recordVisualStep(decision, nil, nil, nil)
                             session.clearInspectRegion()
                             session.recordActionEffect(action: .inspectRegion, pixelDiff: nil, note: "cleared_region")
                         }
@@ -861,11 +890,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     if decision.action == .waitForChange {
                         staleRestartsForCurrentState = 0
                         let watchRect: CGRect? = {
-                            if let box = decision.box, let r = usedDisplay.quartzRect(fromNormalizedBox: box) {
+                            if let box = decision.box, let r = usedDisplay.quartzRect(fromModelBox: box) {
                                 return r
                             }
                             return session.activeInspectRegionQuartz ?? curAX.windowFrame
                         }()
+                        recordVisualStep(decision, nil, nil, watchRect)
                         let timeout = decision.timeoutSeconds ?? 12.0
                         let label = decision.speak ?? "Waiting for change…"
                         telemetry.mode = .multiStep
@@ -885,6 +915,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             ? String(format: "waited_for_change: CHANGED (diff=%.3f) after %dms", waitRes.diff, waitRes.waitedMs)
                             : String(format: "waited_for_change: TIMEOUT after %dms (no pixel change)", waitRes.waitedMs)
                         DiagnosticsLog.log("HARNESS_WAIT_CHANGE \(effectNote)")
+                        RunRecorder.shared.recordEffect(step: step, action: "wait_for_change", diff: waitRes.diff, settleMs: waitRes.waitedMs, titleChanged: false)
                         session.recordStep("\(label) [wait_for_change \(waitRes.waitedMs)ms]")
                         session.recordActionEffect(action: .waitForChange, pixelDiff: waitRes.diff, note: effectNote)
                         continue
@@ -893,8 +924,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     // Optional 1:1 Foveated Zoom Refinement before clicking tiny targets (e.g. tab close X or Blender icon)!
                     if decision.refine == true,
                        [.click, .doubleClick, .rightClick, .middleClick].contains(decision.action),
-                       let nx = decision.x, let ny = decision.y {
-                        let roughPt = usedDisplay.quartzPoint(fromNormalizedX: nx, y: ny)
+                       let mx = decision.x, let my = decision.y {
+                        let roughPt = usedDisplay.quartzPoint(fromModelX: mx, y: my)
                         if let crop = screenWatcher.captureFoveatedCrop(aroundQuartz: roughPt, cropSizePx: 480) {
                             telemetry.statusMessage = "\(stepPrefix)Zooming 1:1 on target..."
                             overlay.updateTelemetry(telemetry)
@@ -902,14 +933,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             if let refinedPt = await brain.refinePointInCrop(
                                 targetDescription: desc,
                                 cropBase64: crop.jpegBase64,
-                                cropQuartzBounds: crop.cropQuartzBounds
+                                cropQuartzBounds: crop.cropQuartzBounds,
+                                cropPixelSize: 480
                             ) {
-                                let normRefined = usedDisplay.normalizedPoint(fromQuartz: refinedPt)
+                                let pxRefined = usedDisplay.modelPoint(fromQuartz: refinedPt)
                                 decision = AgentDecision(
                                     action: decision.action, done: decision.done, refine: false,
                                     targetId: nil, app: decision.app, button: decision.button,
                                     modifiers: decision.modifiers,
-                                    x: Double(normRefined.x), y: Double(normRefined.y),
+                                    x: Double(pxRefined.x), y: Double(pxRefined.y),
                                     endX: decision.endX, endY: decision.endY,
                                     box: decision.box, text: decision.text, key: decision.key,
                                     keys: decision.keys, thenKeys: decision.thenKeys,
@@ -972,6 +1004,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let actionSummary = decision.speak?.isEmpty == false ? decision.speak! : decision.action.rawValue
                     telemetry.statusMessage = "\(stepPrefix)\(actionSummary)"
                     overlay.updateTelemetry(telemetry)
+
+                    // Record visual Flight Recorder frame with exact crosshair / drag arrow / box overlay!
+                    let recPt: CGPoint? = {
+                        if let mx = decision.x, let my = decision.y, (mx > 0 || my > 0) {
+                            return usedDisplay.quartzPoint(fromModelX: mx, y: my)
+                        }
+                        return nil
+                    }()
+                    let recEndPt: CGPoint? = {
+                        if decision.action == .drag, let ex = decision.endX, let ey = decision.endY {
+                            return usedDisplay.quartzPoint(fromModelX: ex, y: ey)
+                        }
+                        return nil
+                    }()
+                    let recBox: CGRect? = decision.box.flatMap { usedDisplay.quartzRect(fromModelBox: $0) }
+                    recordVisualStep(decision, recPt, recEndPt, recBox)
 
                     // Capture fast (<0.5 ms) pre-action luma signature + window identity so Layer 1 settling knows
                     // the exact moment pixels AND page transitions finish painting!
@@ -1057,14 +1105,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     if Task.isCancelled || cursorDriver.isAbortRequested { return }
 
                     // Feed free post-action visual diff into Harness for next turn!
+                    let newIdTag = settleRes.titleChanged ? " newWin=\"\(settleRes.newIdentity.prefix(48))\"" : ""
+                    RunRecorder.shared.recordEffect(
+                        step: step,
+                        action: decision.action.rawValue,
+                        diff: settleRes.diffFromPre,
+                        settleMs: settleRes.waitedMs,
+                        titleChanged: settleRes.titleChanged,
+                        newIdentity: settleRes.newIdentity
+                    )
                     if decision.action == .focusApp {
-                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=focus_app diff=%.4f settle=%dms titleChanged=%@", step, settleRes.diffFromPre, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false"))
+                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=focus_app diff=%.4f settle=%dms titleChanged=%@%@", step, settleRes.diffFromPre, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false", newIdTag))
                         session.recordActionEffect(action: .focusApp, pixelDiff: nil, note: "focused:\(decision.app ?? curAX.appName)")
                     } else if decision.action == .wait {
                         session.recordActionEffect(action: .wait, pixelDiff: nil, note: "waited")
                     } else {
                         let diff = settleRes.diffFromPre
-                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=%@ diff=%.4f settle=%dms titleChanged=%@", step, decision.action.rawValue, diff, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false"))
+                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=%@ diff=%.4f settle=%dms titleChanged=%@%@", step, decision.action.rawValue, diff, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false", newIdTag))
                         if settleRes.titleChanged && diff < 0.0025 {
                             session.recordActionEffect(action: decision.action, pixelDiff: nil, note: "page_navigated")
                         } else {

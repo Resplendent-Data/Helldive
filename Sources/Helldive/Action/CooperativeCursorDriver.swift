@@ -280,17 +280,17 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         var targetPoint: CGPoint?
         var targetRect: CGRect?
 
-        let anchorNorm: (x: Double, y: Double)? = {
-            if let nx = decision.x, let ny = decision.y, (nx > 0 || ny > 0) {
-                return (nx, ny)
+        let anchorModel: (x: Double, y: Double)? = {
+            if let mx = decision.x, let my = decision.y, (mx > 0 || my > 0) {
+                return (mx, my)
             }
             return nil
         }()
-        if let box = decision.box, let r = display.quartzRect(fromNormalizedBox: box, anchorNorm: anchorNorm) {
+        if let box = decision.box, let r = display.quartzRect(fromModelBox: box, anchor: anchorModel) {
             targetRect = r
         }
-        if let an = anchorNorm {
-            targetPoint = display.quartzPoint(fromNormalizedX: an.x, y: an.y)
+        if let am = anchorModel {
+            targetPoint = display.quartzPoint(fromModelX: am.x, y: am.y)
         }
         if targetPoint == nil, let r = targetRect {
             targetPoint = CGPoint(x: r.midX, y: r.midY)
@@ -302,7 +302,8 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             targetPoint = CGPoint(x: frame.midX, y: frame.midY)
         }
 
-        DiagnosticsLog.log("EXEC action=\(decision.action.rawValue) targetId=\(decision.targetId ?? "nil") norm=(\(decision.x ?? -1),\(decision.y ?? -1)) box=\(String(describing: decision.box)) -> quartzPt=\(String(describing: targetPoint)) displayBounds=\(display.quartzBounds)")
+        let imgTag = display.imagePixelSize.map { "\(Int($0.width))x\(Int($0.height))" } ?? "norm1000"
+        DiagnosticsLog.log("EXEC action=\(decision.action.rawValue) targetId=\(decision.targetId ?? "nil") img=\(imgTag) raw=(\(decision.x ?? -1),\(decision.y ?? -1)) box=\(String(describing: decision.box)) -> quartzPt=\(String(describing: targetPoint)) displayBounds=\(display.quartzBounds)")
 
         if let rect = targetRect {
             overlay.showHighlight(quartzRect: rect, duration: 3.0)
@@ -354,7 +355,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                   let ex = decision.endX, let ey = decision.endY else {
                 return "Missing start/end coordinates for drag"
             }
-            let endPt = display.quartzPoint(fromNormalizedX: ex, y: ey)
+            let endPt = display.quartzPoint(fromModelX: ex, y: ey)
             let btn = (decision.button ?? "left").lowercased()
             let modFlags = parseModifiers(decision.modifiers)
             overlay.moveCursor(toQuartz: startPt, badge: "\(badgePrefix)Drag (\(btn))")

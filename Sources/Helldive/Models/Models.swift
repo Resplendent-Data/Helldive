@@ -17,8 +17,70 @@ public struct DisplayGeometry: Sendable, Equatable {
         self.imagePixelSize = imagePixelSize
     }
 
-    /// Convert VLM normalized coordinates (0...1000, 0...1000) to global Quartz point.
-    /// Automatically handles 0.0...1.0 floats AND direct image-pixel slips (e.g. x=1068 on a 1280x760 image!).
+    /// Convert Inkling-2-Mini native image-pixel coordinates (`x in 0..IMG_W, y in 0..IMG_H`) to global Quartz point.
+    /// Automatically supports `0.0..1.0` fractions, and falls back to `0..1000` ONLY when `imagePixelSize == nil` (e.g. Clef AX fast path).
+    public func quartzPoint(fromModelX mx: Double, y my: Double) -> CGPoint {
+        if mx >= 0, mx <= 1.0, my >= 0, my <= 1.0, (mx > 0 || my > 0) {
+            return CGPoint(
+                x: quartzBounds.origin.x + CGFloat(mx) * quartzBounds.size.width,
+                y: quartzBounds.origin.y + CGFloat(my) * quartzBounds.size.height
+            )
+        }
+        if let imgSz = imagePixelSize, imgSz.width > 1, imgSz.height > 1 {
+            let fx = min(max(mx / Double(imgSz.width), 0.0), 1.0)
+            let fy = min(max(my / Double(imgSz.height), 0.0), 1.0)
+            return CGPoint(
+                x: quartzBounds.origin.x + CGFloat(fx) * quartzBounds.size.width,
+                y: quartzBounds.origin.y + CGFloat(fy) * quartzBounds.size.height
+            )
+        }
+        return quartzPoint(fromNormalizedX: mx, y: my)
+    }
+
+    /// Convert Inkling-2-Mini native image-pixel box `[x1, y1, x2, y2]` (`0..IMG_W, 0..IMG_H`) to global Quartz CGRect.
+    /// Automatically supports `0.0..1.0` fractions and falls back to `0..1000` when `imagePixelSize == nil`.
+    public func quartzRect(fromModelBox box: [Double], anchor: (x: Double, y: Double)? = nil) -> CGRect? {
+        guard box.count == 4 else { return nil }
+        var v0 = box[0], v1 = box[1], v2 = box[2], v3 = box[3]
+        if v0 <= 1.0, v1 <= 1.0, v2 <= 1.0, v3 <= 1.0, (v2 > 0 || v3 > 0) {
+            let maxW = Double(imagePixelSize?.width ?? 1000.0)
+            let maxH = Double(imagePixelSize?.height ?? 1000.0)
+            v0 *= maxW; v1 *= maxH; v2 *= maxW; v3 *= maxH
+        }
+        guard let imgSz = imagePixelSize, imgSz.width > 1, imgSz.height > 1 else {
+            return quartzRect(fromNormalizedBox: box, anchorNorm: anchor)
+        }
+        let maxW = Double(imgSz.width)
+        let maxH = Double(imgSz.height)
+        guard v0 >= 0, v1 >= 0, (v2 > 0 || v3 > 0) else { return nil }
+
+        let x1 = min(max(v0, 0), maxW)
+        let y1 = min(max(v1, 0), maxH)
+        var w = (v2 > x1 + 1.0) ? (v2 - x1) : v2
+        var h = (v3 > y1 + 1.0) ? (v3 - y1) : v3
+        w = min(w, maxW - x1)
+        h = min(h, maxH - y1)
+        guard w >= 4.0, h >= 4.0 else { return nil }
+
+        return CGRect(
+            x: quartzBounds.origin.x + CGFloat(x1 / maxW) * quartzBounds.width,
+            y: quartzBounds.origin.y + CGFloat(y1 / maxH) * quartzBounds.height,
+            width: CGFloat(w / maxW) * quartzBounds.width,
+            height: CGFloat(h / maxH) * quartzBounds.height
+        )
+    }
+
+    /// Convert a global Quartz point back to model image-pixel coordinates (or `0..1000` if `imagePixelSize == nil`).
+    public func modelPoint(fromQuartz point: CGPoint) -> (x: Int, y: Int) {
+        guard quartzBounds.width > 0, quartzBounds.height > 0 else { return (0, 0) }
+        let maxW = Double(imagePixelSize?.width ?? 1000.0)
+        let maxH = Double(imagePixelSize?.height ?? 1000.0)
+        let px = Int(((point.x - quartzBounds.origin.x) / quartzBounds.width * CGFloat(maxW)).rounded())
+        let py = Int(((point.y - quartzBounds.origin.y) / quartzBounds.height * CGFloat(maxH)).rounded())
+        return (min(max(px, 0), Int(maxW)), min(max(py, 0), Int(maxH)))
+    }
+
+    /// Convert normalized coordinates (0...1000, 0...1000) to global Quartz point (used by Clef AX fast path & System 2 OCR/AX overlays).
     public func quartzPoint(fromNormalizedX nx: Double, y ny: Double) -> CGPoint {
         var ax = nx
         var ay = ny
