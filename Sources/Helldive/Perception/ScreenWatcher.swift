@@ -233,6 +233,104 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Human-style reactive visual settle (NO dumb fixed sleeps!):
+    /// Watches the active window's 24x24 luma signature (~0.2ms/sample, 0% GPU) + window identity (`app|title`):
+    /// 1) If window identity changes (e.g. web navigation started or app switched) before pixels finish painting, waits for the new page to actually paint!
+    /// 2) Once pixels start changing, waits until frame-to-frame motion stops for `quietPeriodMs` (~190ms local / ~250ms navigation) so animations/renders finish cleanly!
+    /// 3) If nothing changed at all (missed click / static screen), returns promptly after `initialWaitMs`!
+    public func waitForWindowToSettle(
+        regionQuartz: CGRect?,
+        preActionSignature: [UInt8]?,
+        preWindowIdentity: String,
+        currentWindowIdentity: @MainActor @Sendable () -> String,
+        initialWaitMs: Int = 320,
+        maxSettleMs: Int = 2600,
+        quietPeriodMs: Int = 190,
+        shouldCancel: @Sendable () -> Bool
+    ) async -> (diffFromPre: Double, waitedMs: Int, titleChanged: Bool) {
+        let start = CFAbsoluteTimeGetCurrent()
+        let initialSec = Double(initialWaitMs) / 1000.0
+        let maxSec = Double(maxSettleMs) / 1000.0
+        let baseQuietSec = Double(quietPeriodMs) / 1000.0
+
+        var prevSig = preActionSignature ?? captureRegionLumaSignature(regionQuartz: regionQuartz)
+        var lastMotionAt: CFAbsoluteTime?
+        var hasVisualChange = false
+        var sawTitleChange = false
+        var latestDiffFromPre = 0.0
+
+        // Tiny initial yield (55ms) so OS delivers our synthetic click/keystroke to the app before first check
+        try? await Task.sleep(nanoseconds: 55_000_000)
+
+        while true {
+            if Task.isCancelled || shouldCancel() {
+                let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+                return (latestDiffFromPre, ms, sawTitleChange)
+            }
+
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = now - start
+            let curSig = captureRegionLumaSignature(regionQuartz: regionQuartz)
+
+            if let base = preActionSignature, let cur = curSig {
+                latestDiffFromPre = Self.lumaSignatureDiff(base, cur)
+            }
+            let frameDelta = Self.lumaSignatureDiff(prevSig, curSig)
+            prevSig = curSig
+
+            if !sawTitleChange && !preWindowIdentity.isEmpty {
+                let curId = await currentWindowIdentity()
+                if !curId.isEmpty && curId != preWindowIdentity {
+                    sawTitleChange = true
+                    lastMotionAt = now
+                }
+            }
+
+            if latestDiffFromPre >= 0.006 {
+                if !hasVisualChange {
+                    hasVisualChange = true
+                    lastMotionAt = now
+                } else if frameDelta >= 0.004 {
+                    // Page / animation is still actively painting — push back settle timestamp!
+                    lastMotionAt = now
+                }
+            } else if frameDelta >= 0.005 {
+                lastMotionAt = now
+            }
+
+            // Hard safety ceiling (never block forever on a live video / animated spinner)
+            if elapsed >= maxSec {
+                let ms = Int(elapsed * 1000.0)
+                return (latestDiffFromPre, ms, sawTitleChange)
+            }
+
+            let quietSec = sawTitleChange ? max(baseQuietSec, 0.25) : baseQuietSec
+
+            if hasVisualChange {
+                // Screen actually changed: return the instant pixels stay quiet for `quietSec` (AND if title changed, ensure real paint landed!)
+                let quietEnough = (lastMotionAt.map { (now - $0) >= quietSec } ?? true)
+                let paintLanded = !sawTitleChange || latestDiffFromPre >= 0.015 || elapsed >= 1.6
+                if quietEnough && paintLanded {
+                    let ms = Int(elapsed * 1000.0)
+                    return (latestDiffFromPre, ms, sawTitleChange)
+                }
+            } else if sawTitleChange {
+                // Window title/app ALREADY changed (e.g. Chrome started navigating to Login page!),
+                // so keep waiting up to 1.8s for the new page's pixels to actually paint!
+                if elapsed >= 1.8 {
+                    let ms = Int(elapsed * 1000.0)
+                    return (latestDiffFromPre, ms, sawTitleChange)
+                }
+            } else if elapsed >= initialSec {
+                // Neither pixels nor window identity reacted within `initialWaitMs` — exit promptly!
+                let ms = Int(elapsed * 1000.0)
+                return (latestDiffFromPre, ms, sawTitleChange)
+            }
+
+            try? await Task.sleep(nanoseconds: 45_000_000)
+        }
+    }
+
     /// Pure-Vision Active-App Capture (~15 ms, ZERO blocking OCR wait!):
     /// Crops the EXACT active window bounds (`windowFrame.intersection(bounds)` — ZERO outside bleed so clicking near
     /// the top edge can NEVER hit another app behind it!), snaps output to exact multiples of 40px (`<=1280px` wide)
@@ -256,7 +354,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             var isZoomedRegion = false
             if let region = overrideRegionQuartz {
                 let clamped = region.intersection(bounds)
-                if clamped.width >= 80, clamped.height >= 80 {
+                if clamped.width >= 40, clamped.height >= 40 {
                     useCropQuartz = clamped
                     cropLabel = "regionCrop"
                     isZoomedRegion = true
@@ -332,6 +430,13 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                     return self.latestSnapshot
                 }
 
+                let exactCropDisplay = DisplayGeometry(
+                    displayID: cropDisplay.displayID,
+                    quartzBounds: cropDisplay.quartzBounds,
+                    scaleFactor: cropDisplay.scaleFactor,
+                    imagePixelSize: CGSize(width: llmW, height: llmH)
+                )
+
                 // Write rolling latest VLM screenshot for instant visual inspection/debugging
                 let debugURL = FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent("Library/Logs/Helldive-last-frame.jpg")
@@ -346,7 +451,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 let snap = ScreenFrameSnapshot(
                     id: frameCounter,
                     timestamp: Date(),
-                    display: cropDisplay,
+                    display: exactCropDisplay,
                     jpegBase64: llmJpeg.base64EncodedString(),
                     cgImage: clefCG,
                     width: llmW,
@@ -406,7 +511,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             var isZoomedRegion = false
             if let region = overrideRegionQuartz {
                 let clamped = region.intersection(bounds)
-                if clamped.width >= 80, clamped.height >= 80 {
+                if clamped.width >= 40, clamped.height >= 40 {
                     useCropQuartz = clamped
                     cropLabel = "regionCrop"
                     isZoomedRegion = true
@@ -916,10 +1021,16 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         frameCounter += 1
+        let sizedDisplay = DisplayGeometry(
+            displayID: display.displayID,
+            quartzBounds: display.quartzBounds,
+            scaleFactor: display.scaleFactor,
+            imagePixelSize: CGSize(width: llmW, height: llmH)
+        )
         let snap = ScreenFrameSnapshot(
             id: frameCounter,
             timestamp: Date(),
-            display: display,
+            display: sizedDisplay,
             jpegBase64: llmJpeg.base64EncodedString(),
             cgImage: clefCGImage,
             width: llmW,

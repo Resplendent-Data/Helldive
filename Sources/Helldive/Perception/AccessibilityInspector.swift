@@ -52,6 +52,22 @@ public final class AccessibilityInspector: @unchecked Sendable {
         return lastTargetApp
     }
 
+    /// Ultra-fast (<0.5 ms) frontmost app + active window title identity check (zero AX tree crawl).
+    /// Used by human-style visual settling and mid-thinking stale-frame invalidation to detect
+    /// browser tab/page navigation or app switches the instant the OS knows about them.
+    public func currentWindowIdentity() -> String {
+        guard Self.isTrusted(prompt: false),
+              let app = currentTargetApplication() else {
+            return ""
+        }
+        let appName = app.localizedName ?? ""
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let focusedWindow = copyElement(appElement, attribute: kAXFocusedWindowAttribute)
+            ?? copyElement(appElement, attribute: kAXMainWindowAttribute)
+        let title = focusedWindow.flatMap { copyString($0, attribute: kAXTitleAttribute) } ?? ""
+        return "\(appName)|\(title)"
+    }
+
     /// Capture an AX snapshot within a strict time budget (default 25 ms) so giant Electron DOMs never stall the reflex loop.
     public func captureSnapshot(display: DisplayGeometry, timeBudgetMs: Double = 25.0, maxElements: Int = 120) -> AXSnapshot {
         let t0 = CFAbsoluteTimeGetCurrent()

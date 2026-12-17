@@ -27,7 +27,7 @@ public actor QwenOllamaClient {
     /// Zero AX/OCR text dumps — Inkling looks directly at the crisp 40px-aligned screenshot of the active app window!
     private static let systemPrompt = """
     You are Helldive, a pure-vision macOS computer-use agent. Look directly at the screenshot of the active app window.
-    Coords: ints 0..1000 where (0,0) is TOP-LEFT and (1000,1000) is BOTTOM-RIGHT of the screenshot shown. Boxes: [x1,y1,x2,y2].
+    Coords: ALWAYS normalized 0..1000 integers (NEVER pixels!), where (0,0) is TOP-LEFT, (500,500) is CENTER, and (1000,1000) is BOTTOM-RIGHT of the shown image. Boxes: [x1,y1,x2,y2].
     Output ONE valid JSON object ONLY (no markdown fences). Omit null fields. ALWAYS include "action", "done" (bool), and "speak" (3-6 words).
     Actions: click|double_click|right_click|middle_click|drag|hover|point|type|key|scroll|window_action|focus_app|wait_for_change|inspect_region|dismiss_overlays|annotate|explain|wait|done
     Fields: action, done, speak, app, x, y, end_x, end_y, button (left|right|middle), modifiers (["shift","cmd","opt","ctrl"]), refine (true for tiny icons), keys (["cmd+t","type:url","return"]), then_keys (hotkeys right after click/type/focus_app), text, scroll_dir (down|up|left|right|page_down|page_up|top|bottom), window_preset (maximize|left_half|right_half|top_half|bottom_half|center|wider|narrower|taller|shorter|custom), box ([x1,y1,x2,y2]), timeout_s (for wait_for_change), sticky (bool for inspect_region), clear_region (true to zoom out), plan (short checklist), memory (persistent notes), think ("fast"|"normal"|"deep"), dismiss_overlays, explain_prompt.
@@ -37,10 +37,10 @@ public actor QwenOllamaClient {
     - Never `hover` before clicking. To search/replace text in a visible field in ONE step: `click` on the field + `"then_keys":["cmd+a","backspace","type:<query>","return"]`.
     - Set `"done":true` ON the action that completes the ENTIRE goal (clicking Play/Pause, pressing a final hotkey, clicking the requested tab/button, or using `explain` to answer a screen question) — NEVER emit `wait` just to re-check a click!
     - Set `"done":false` whenever more actions remain.
-    - Your screenshot is already crisp 1280px — only use `inspect_region` when a small sub-area genuinely needs 1:1 zoom, and NEVER call `inspect_region` twice in a row.
+    - Your screenshot is already full-resolution — only use `inspect_region` when a tiny sub-area genuinely needs extra zoom, and NEVER call `inspect_region` twice in a row.
     - For long-running tasks & board games (chess, 3D builds):
       1) Keep `plan` and `memory` updated (e.g. your piece color, turn count, next move).
-      2) Move pieces visually using `drag` from piece `(x,y)` to destination `(end_x,end_y)` OR click piece then click destination. After `LAST_EFFECT: changed`, use `wait_for_change` (`timeout_s:12`) to wait at 0% GPU for the opponent/page response.
+      2) Move pieces visually using `drag` from piece `(x,y)` to destination `(end_x,end_y)` OR click piece then click destination. Use `wait_for_change` (`timeout_s:12`) ONLY when waiting for an opponent's move or a slow render/download (normal web page loads settle automatically).
       3) Check `LAST_EFFECT`: if `NO_CHANGE`, adjust coordinates or try `drag` vs `click`. Set `"think":"deep"` before hard tactical moves.
     - Keep thinking concise (1-2 sentences unless `"think":"deep"`).
     """
@@ -487,7 +487,13 @@ public actor QwenOllamaClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let t0 = CFAbsoluteTimeGetCurrent()
-        let (bytes, response) = try await session.bytes(for: req)
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: req)
+        } catch let err as URLError where err.code == .cancelled {
+            throw CancellationError()
+        }
 
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw NSError(
@@ -505,55 +511,60 @@ public actor QwenOllamaClient {
         var cachedTokens = 0
         var completionTokens = 0
 
-        for try await rawLine in bytes.lines {
-            try Task.checkCancellation()
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("data:") else { continue }
-            let jsonStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            if jsonStr == "[DONE]" { break }
-            guard let data = jsonStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                continue
-            }
-
-            if let usage = obj["usage"] as? [String: Any] {
-                promptTokens = (usage["prompt_tokens"] as? Int) ?? promptTokens
-                completionTokens = (usage["completion_tokens"] as? Int) ?? completionTokens
-                if let details = usage["prompt_tokens_details"] as? [String: Any],
-                   let cached = details["cached_tokens"] as? Int {
-                    cachedTokens = cached
+        do {
+            for try await rawLine in bytes.lines {
+                try Task.checkCancellation()
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("data:") else { continue }
+                let jsonStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                if jsonStr == "[DONE]" { break }
+                guard let data = jsonStr.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    continue
                 }
-            }
 
-            if let choices = obj["choices"] as? [[String: Any]],
-               let first = choices.first,
-               let delta = first["delta"] as? [String: Any] {
-                let th = (delta["reasoning_content"] as? String)
-                    ?? (delta["reasoning"] as? String)
-                    ?? ""
-                let ct = (delta["content"] as? String) ?? ""
-                if ttftMs == nil, (!th.isEmpty || !ct.isEmpty) {
-                    ttftMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-                }
-                if !th.isEmpty {
-                    thinking.append(th)
-                    if maxThinkingChars > 0 && content.isEmpty && thinking.count > maxThinkingChars {
-                        throw ThinkingSpiralError.exceededThinkingBudget
+                if let usage = obj["usage"] as? [String: Any] {
+                    promptTokens = (usage["prompt_tokens"] as? Int) ?? promptTokens
+                    completionTokens = (usage["completion_tokens"] as? Int) ?? completionTokens
+                    if let details = usage["prompt_tokens_details"] as? [String: Any],
+                       let cached = details["cached_tokens"] as? Int {
+                        cachedTokens = cached
                     }
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if let cb = onThinkingUpdate, now - lastSnippetEmit >= 0.22 {
-                        lastSnippetEmit = now
-                        let snippet = Self.extractLiveThinkingSnippet(from: thinking)
-                        if !snippet.isEmpty {
-                            cb(snippet)
+                }
+
+                if let choices = obj["choices"] as? [[String: Any]],
+                   let first = choices.first,
+                   let delta = first["delta"] as? [String: Any] {
+                    let th = (delta["reasoning_content"] as? String)
+                        ?? (delta["reasoning"] as? String)
+                        ?? ""
+                    let ct = (delta["content"] as? String) ?? ""
+                    if ttftMs == nil, (!th.isEmpty || !ct.isEmpty) {
+                        ttftMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    }
+                    if !th.isEmpty {
+                        thinking.append(th)
+                        if maxThinkingChars > 0 && content.isEmpty && thinking.count > maxThinkingChars {
+                            throw ThinkingSpiralError.exceededThinkingBudget
+                        }
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if let cb = onThinkingUpdate, now - lastSnippetEmit >= 0.22 {
+                            lastSnippetEmit = now
+                            let snippet = Self.extractLiveThinkingSnippet(from: thinking)
+                            if !snippet.isEmpty {
+                                cb(snippet)
+                            }
                         }
                     }
-                }
-                if !ct.isEmpty {
-                    content.append(ct)
+                    if !ct.isEmpty {
+                        content.append(ct)
+                    }
                 }
             }
+        } catch let err as URLError where err.code == .cancelled {
+            throw CancellationError()
         }
+        try Task.checkCancellation()
 
         let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         let firstMs = ttftMs ?? totalMs

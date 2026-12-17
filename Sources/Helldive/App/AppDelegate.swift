@@ -436,7 +436,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
             // 0. Zero-LLM (<1 ms) Explicit App-Switch Fast Path (skipped when resuming an in-progress session)
             if !isResumedSession, let fastSwitch = appRegistry.detectExplicitAppSwitch(command: command, activeAppName: axSnap0.appName) {
-                let changeMarker = screenWatcher.currentChangeMarker()
+                let preFastSig = screenWatcher.captureRegionLumaSignature(regionQuartz: nil)
+                let preFastIdentity = "\(axSnap0.appName)|\(axSnap0.windowTitle)"
                 telemetry.statusMessage = "Opening \(fastSwitch.appName)…"
                 overlay.updateTelemetry(telemetry)
 
@@ -469,8 +470,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 session.recordStep("Opening \(fastSwitch.appName) [focus_app]")
                 session.recordActionEffect(action: .focusApp, pixelDiff: nil, note: "switched_to:\(fastSwitch.appName)")
                 didFastSwitch = true
-                // Wait reactively for the newly focused app's window to paint (~100-180ms instead of 550ms!)
-                await screenWatcher.waitForScreenUpdate(after: changeMarker, minWaitMs: 90, maxWaitMs: 360)
+                // Wait reactively for the newly focused/launched app window to actually appear & paint!
+                _ = await screenWatcher.waitForWindowToSettle(
+                    regionQuartz: nil,
+                    preActionSignature: preFastSig,
+                    preWindowIdentity: preFastIdentity,
+                    currentWindowIdentity: { [axInspector] in axInspector.currentWindowIdentity() },
+                    initialWaitMs: 450,
+                    maxSettleMs: 1800,
+                    quietPeriodMs: 180,
+                    shouldCancel: { [cursorDriver] in cursorDriver.isAbortRequested }
+                )
             }
 
             let freshFrame0: ScreenFrameSnapshot?
@@ -598,8 +608,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             // 2. Agent Harness v1 Continuous Loop (supports 1-step clicks AND 150-step games/3D workflows with memory,
-            //    coordinate ruler grid, 1:1 inspect_region zoom, zero-GPU wait_for_change, and pixel-diff verification!)
+            //    40px-aligned pure-vision captures, 1:1 inspect_region zoom, two-layer human settling, and stale-frame invalidation!)
+            @MainActor final class StaleObservationFlag {
+                var triggered = false
+                var idChanged = false
+                var reason = ""
+            }
             var clearRegionAfterThisStep = false
+            var staleRestartsForCurrentState = 0
 
             while session.stepCount < session.stepBudget {
                 if Task.isCancelled || cursorDriver.isAbortRequested { return }
@@ -617,7 +633,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 let useActiveCrop = (!wantsPureSwitchStep1)
                 let curAX = isFirstStep
                     ? axSnap0
-                    : axInspector.captureSnapshot(display: curDisplay, timeBudgetMs: 4.0, maxElements: 1)
+                    : axInspector.captureSnapshot(display: curDisplay, timeBudgetMs: 3.0, maxElements: 0)
                 let curBundleID = curAX.bundleID.isEmpty ? nil : curAX.bundleID
                 session.syncActiveApp(curAX.appName)
 
@@ -647,6 +663,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 let stepThink: String = useActiveCrop ? "low" : "off"
                 let includeImage: Bool = !wantsPureSwitchStep1
 
+                // Capture <0.3ms baseline signature matching the exact frame we're handing to Inkling
+                // so our Layer 2 Human Eye Watchdog can abort & re-observe if a slow page paints mid-thought!
+                let thinkRegion = session.activeInspectRegionQuartz ?? curAX.windowFrame
+                let thinkBaseSig = includeImage ? screenWatcher.captureRegionLumaSignature(regionQuartz: thinkRegion) : nil
+                let thinkBaseIdentity = "\(curAX.appName)|\(curAX.windowTitle)"
+
                 let stepPrefix = session.isLongRunning ? "Step \(step) · " : ""
                 telemetry.mode = useActiveCrop ? .multiStep : .thinkingFast
                 telemetry.statusMessage = useActiveCrop
@@ -661,26 +683,96 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
 
                 do {
-                    var (decision, metrics, usedDisplay) = try await brain.decideNextStep(
-                        harnessContext: turnCtx,
-                        thinkLevel: stepThink,
-                        axSnapshot: curAX,
-                        visionAnalysis: curVision,
-                        appProfileSummary: curAppProfile,
-                        activeOverlays: overlay.activeAnnotations(),
-                        clefHint: (!useActiveCrop) ? clefDecision : nil,
-                        freshFrame: curFrame,
-                        frameWasFreshlyCaptured: curWasFresh,
-                        includeImage: includeImage,
-                        onThinkingUpdate: { snippet in
-                            Task { @MainActor in
-                                if self.telemetry.mode == .multiStep || self.telemetry.mode == .thinkingFast {
-                                    self.telemetry.statusMessage = "\(stepPrefix)\(curAX.appName): \(snippet)"
-                                    self.overlay.updateTelemetry(self.telemetry)
+                    let staleFlag = StaleObservationFlag()
+                    let activeOverlaysNow = overlay.activeAnnotations()
+                    let decideTask = Task {
+                        try await self.brain.decideNextStep(
+                            harnessContext: turnCtx,
+                            thinkLevel: stepThink,
+                            axSnapshot: curAX,
+                            visionAnalysis: curVision,
+                            appProfileSummary: curAppProfile,
+                            activeOverlays: activeOverlaysNow,
+                            clefHint: (!useActiveCrop) ? clefDecision : nil,
+                            freshFrame: curFrame,
+                            frameWasFreshlyCaptured: curWasFresh,
+                            includeImage: includeImage,
+                            onThinkingUpdate: { snippet in
+                                Task { @MainActor in
+                                    if self.telemetry.mode == .multiStep || self.telemetry.mode == .thinkingFast {
+                                        self.telemetry.statusMessage = "\(stepPrefix)\(curAX.appName): \(snippet)"
+                                        self.overlay.updateTelemetry(self.telemetry)
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    // Layer 2 — Human Eye Watchdog (Mid-Thinking Stale-Frame Invalidation, 0% GPU @ ~6 Hz):
+                    // If a slow web page or modal finishes painting while Inkling is mid-thought, cancel the
+                    // stale inference right away, let the new screen finish painting, and think once on fresh pixels!
+                    let staleWatchdog: Task<Void, Never>? = (includeImage && staleRestartsForCurrentState < 2 && thinkBaseSig != nil)
+                        ? Task { @MainActor in
+                            while !Task.isCancelled {
+                                try? await Task.sleep(nanoseconds: 160_000_000)
+                                if Task.isCancelled || self.cursorDriver.isAbortRequested { return }
+                                let curSig = self.screenWatcher.captureRegionLumaSignature(regionQuartz: thinkRegion)
+                                let diff = ScreenWatcher.lumaSignatureDiff(thinkBaseSig, curSig)
+                                let curId = self.axInspector.currentWindowIdentity()
+                                let idChanged = !curId.isEmpty && !thinkBaseIdentity.isEmpty && curId != thinkBaseIdentity
+                                if diff >= 0.055 || idChanged {
+                                    staleFlag.triggered = true
+                                    staleFlag.idChanged = idChanged
+                                    staleFlag.reason = idChanged
+                                        ? "windowChanged=\"\(curId.prefix(48))\" diff=\(String(format: "%.3f", diff))"
+                                        : "pixelsChanged diff=\(String(format: "%.3f", diff))"
+                                    decideTask.cancel()
+                                    return
                                 }
                             }
                         }
-                    )
+                        : nil
+
+                    var decision: AgentDecision
+                    var metrics: LatencyMetrics
+                    var usedDisplay: DisplayGeometry
+                    do {
+                        (decision, metrics, usedDisplay) = try await withTaskCancellationHandler(
+                            operation: { try await decideTask.value },
+                            onCancel: {
+                                decideTask.cancel()
+                                staleWatchdog?.cancel()
+                            }
+                        )
+                        staleWatchdog?.cancel()
+                    } catch {
+                        staleWatchdog?.cancel()
+                        if staleFlag.triggered && !Task.isCancelled && !cursorDriver.isAbortRequested {
+                            staleRestartsForCurrentState += 1
+                            session.stepCount -= 1
+                            DiagnosticsLog.log("STALE_FRAME_ABORT step=\(step) retry=\(staleRestartsForCurrentState)/2 (\(staleFlag.reason)) -> settling & re-observing fresh screen!")
+                            telemetry.statusMessage = "\(stepPrefix)Page updated — looking again…"
+                            overlay.updateTelemetry(telemetry)
+                            let settleRegion = staleFlag.idChanged ? curAX.windowFrame : thinkRegion
+                            let settleBaseSig = (settleRegion == thinkRegion) ? thinkBaseSig : nil
+                            if staleFlag.idChanged, let z = session.activeInspectRegionQuartz, (z.width < 550 || z.height < 280) {
+                                session.clearInspectRegion()
+                            }
+                            let settleRes = await screenWatcher.waitForWindowToSettle(
+                                regionQuartz: settleRegion,
+                                preActionSignature: settleBaseSig,
+                                preWindowIdentity: thinkBaseIdentity,
+                                currentWindowIdentity: { [axInspector] in axInspector.currentWindowIdentity() },
+                                initialWaitMs: 180,
+                                maxSettleMs: 1800,
+                                quietPeriodMs: 220,
+                                shouldCancel: { [cursorDriver] in cursorDriver.isAbortRequested }
+                            )
+                            DiagnosticsLog.log(String(format: "STALE_FRAME_SETTLED waited=%dms diff=%.3f titleChanged=%@", settleRes.waitedMs, settleRes.diffFromPre, settleRes.titleChanged ? "true" : "false"))
+                            continue
+                        }
+                        throw error
+                    }
                     try Task.checkCancellation()
 
                     if step == 1 { telemetry.lastSys1 = metrics } else { telemetry.lastSys2 = metrics }
@@ -719,9 +811,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         telemetry.mode = .thinkingDeep
                         telemetry.statusMessage = "Planning visual overlay..."
                         overlay.updateTelemetry(telemetry)
+                        let richAX = axInspector.captureSnapshot(display: curDisplay, timeBudgetMs: 25.0, maxElements: 40)
                         launchSystem2(
                             prompt: expPrompt,
-                            axSnap: curAX,
+                            axSnap: richAX,
                             visionAnalysis: curVision,
                             sourceBundleID: curBundleID,
                             fallbackFrame: curFrame
@@ -731,6 +824,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     // Harness Action A: 1:1 Native Sub-Region Zoom (`inspect_region` — e.g. chessboard or Blender viewport!)
                     if decision.action == .inspectRegion {
+                        staleRestartsForCurrentState = 0
                         session.recordExecutedActionSignature(for: decision)
                         let isFullFrameBox: Bool = {
                             guard let box = decision.box, box.count == 4 else { return true }
@@ -765,6 +859,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     // Harness Action B: Zero-GPU Pixel-Change Watcher (`wait_for_change` — e.g. opponent's chess move!)
                     if decision.action == .waitForChange {
+                        staleRestartsForCurrentState = 0
                         let watchRect: CGRect? = {
                             if let box = decision.box, let r = usedDisplay.quartzRect(fromNormalizedBox: box) {
                                 return r
@@ -878,10 +973,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     telemetry.statusMessage = "\(stepPrefix)\(actionSummary)"
                     overlay.updateTelemetry(telemetry)
 
-                    // Capture fast (<0.5 ms) pre-action luma signature so we can verify real visual effect (`EFFECT: changed / NO_CHANGE`)!
-                    let effectRegion = session.activeInspectRegionQuartz ?? curAX.windowFrame
+                    // Capture fast (<0.5 ms) pre-action luma signature + window identity so Layer 1 settling knows
+                    // the exact moment pixels AND page transitions finish painting!
+                    let isAppSwitch = (decision.action == .focusApp)
+                    let effectRegion: CGRect? = isAppSwitch ? nil : (session.activeInspectRegionQuartz ?? curAX.windowFrame)
                     let preActionSig = screenWatcher.captureRegionLumaSignature(regionQuartz: effectRegion)
-                    let changeMarker = screenWatcher.currentChangeMarker()
+                    let preWindowIdentity = "\(curAX.appName)|\(curAX.windowTitle)"
 
                     let _ = await cursorDriver.execute(
                         decision: decision,
@@ -892,6 +989,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         sourceBundleID: curBundleID,
                         dryRun: telemetry.dryRunMode
                     )
+                    staleRestartsForCurrentState = 0
                     if [.type, .key, .scroll, .drag].contains(decision.action) {
                         session.recentClicksByApp[curAX.appName] = []
                     }
@@ -941,29 +1039,46 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         return
                     }
 
-                    // Adaptive reactive settle (waits up to 850ms after `return` search submit so results load before next capture!)
+                    // Layer 1 — Human-Style Reactive Visual Settling (NO dumb fixed sleeps!):
+                    // - Fast local UI clicks settle & return in ~220-260ms.
+                    // - Web navigations (title changed OR pixels actively painting) wait until the new page renders & stops moving!
+                    // - Static / missed clicks exit fast at `initialWaitMs` without stalling!
                     let settle = HarnessSession.settleWindowMs(for: decision)
-                    await screenWatcher.waitForScreenUpdate(after: changeMarker, minWaitMs: settle.minMs, maxWaitMs: settle.maxMs)
+                    let settleRes = await screenWatcher.waitForWindowToSettle(
+                        regionQuartz: effectRegion,
+                        preActionSignature: preActionSig,
+                        preWindowIdentity: preWindowIdentity,
+                        currentWindowIdentity: { [axInspector] in axInspector.currentWindowIdentity() },
+                        initialWaitMs: settle.maxMs,
+                        maxSettleMs: 2600,
+                        quietPeriodMs: 190,
+                        shouldCancel: { [cursorDriver] in cursorDriver.isAbortRequested }
+                    )
+                    if Task.isCancelled || cursorDriver.isAbortRequested { return }
 
-                    // Compute free (<0.5 ms) post-action visual diff and feed into Harness for next turn!
+                    // Feed free post-action visual diff into Harness for next turn!
                     if decision.action == .focusApp {
+                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=focus_app diff=%.4f settle=%dms titleChanged=%@", step, settleRes.diffFromPre, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false"))
                         session.recordActionEffect(action: .focusApp, pixelDiff: nil, note: "focused:\(decision.app ?? curAX.appName)")
                     } else if decision.action == .wait {
                         session.recordActionEffect(action: .wait, pixelDiff: nil, note: "waited")
                     } else {
-                        let postActionSig = screenWatcher.captureRegionLumaSignature(regionQuartz: effectRegion)
-                        let diff = ScreenWatcher.lumaSignatureDiff(preActionSig, postActionSig)
-                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=%@ diff=%.4f", step, decision.action.rawValue, diff))
-                        session.recordActionEffect(action: decision.action, pixelDiff: diff)
+                        let diff = settleRes.diffFromPre
+                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=%@ diff=%.4f settle=%dms titleChanged=%@", step, decision.action.rawValue, diff, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false"))
+                        if settleRes.titleChanged && diff < 0.0025 {
+                            session.recordActionEffect(action: decision.action, pixelDiff: nil, note: "page_navigated")
+                        } else {
+                            session.recordActionEffect(action: decision.action, pixelDiff: diff)
+                        }
                         // Only record into anti-double-toggle guard if the click ACTUALLY changed pixels (never block retrying a missed NO_CHANGE click!)
-                        if decision.action == .click, diff >= 0.0025, let nx = decision.x, let ny = decision.y {
+                        if decision.action == .click, (diff >= 0.0025 || settleRes.titleChanged), let nx = decision.x, let ny = decision.y {
                             session.recentClicksByApp[curAX.appName, default: []].append((nx, ny))
                         }
                         // If we were zoomed into a tiny UI button crop (e.g. Start button) and clicking it caused
-                        // a major page transition (diff >= 0.22), auto-zoom back out so the agent sees the new screen/board immediately!
-                        if let z = session.activeInspectRegionQuartz, (z.width < 550 || z.height < 280), diff >= 0.22 {
+                        // a major page transition (diff >= 0.22 or window title changed), auto-zoom back out so the agent sees the new screen/board immediately!
+                        if let z = session.activeInspectRegionQuartz, (z.width < 550 || z.height < 280), (diff >= 0.22 || settleRes.titleChanged) {
                             session.clearInspectRegion()
-                            DiagnosticsLog.log(String(format: "HARNESS_ZOOM auto-cleared tiny crop after major screen change (diff=%.3f)", diff))
+                            DiagnosticsLog.log(String(format: "HARNESS_ZOOM auto-cleared tiny crop after major screen change (diff=%.3f titleChanged=%@)", diff, settleRes.titleChanged ? "true" : "false"))
                         }
                     }
                 } catch is CancellationError {

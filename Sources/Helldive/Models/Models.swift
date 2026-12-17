@@ -1,26 +1,34 @@
 import CoreGraphics
 import Foundation
 
-/// Describes the captured display in global Quartz coordinates (top-left of primary screen = 0,0).
+/// Describes the captured display (or cropped window/region) in global Quartz coordinates (top-left of primary screen = 0,0).
 public struct DisplayGeometry: Sendable, Equatable {
     public let displayID: CGDirectDisplayID
     public let quartzBounds: CGRect
     public let scaleFactor: CGFloat
+    /// Exact pixel dimensions of the image sent to the VLM (e.g. 1280x760), used as a safety net
+    /// if the model ever emits direct image pixel coordinates (e.g. x=1068 on a 1280px image) instead of 0..1000!
+    public let imagePixelSize: CGSize?
 
-    public init(displayID: CGDirectDisplayID, quartzBounds: CGRect, scaleFactor: CGFloat) {
+    public init(displayID: CGDirectDisplayID, quartzBounds: CGRect, scaleFactor: CGFloat, imagePixelSize: CGSize? = nil) {
         self.displayID = displayID
         self.quartzBounds = quartzBounds
         self.scaleFactor = scaleFactor
+        self.imagePixelSize = imagePixelSize
     }
 
-    /// Convert Qwen4 normalized coordinates (0...1000, 0...1000) to global Quartz point.
-    /// Automatically detects 0.0...1.0 float coordinates as a safety net.
+    /// Convert VLM normalized coordinates (0...1000, 0...1000) to global Quartz point.
+    /// Automatically handles 0.0...1.0 floats AND direct image-pixel slips (e.g. x=1068 on a 1280x760 image!).
     public func quartzPoint(fromNormalizedX nx: Double, y ny: Double) -> CGPoint {
         var ax = nx
         var ay = ny
         if ax >= 0, ax <= 1.0, ay >= 0, ay <= 1.0, (ax > 0 || ay > 0) {
             ax *= 1000.0
             ay *= 1000.0
+        } else if let imgSz = imagePixelSize, imgSz.width > 1000, (ax > 1000.0 || ay > 1000.0) {
+            // Model slipped into direct image pixel coordinates (e.g. 1068,60 on 1280x760) — rescale accurately instead of clamping!
+            ax = (ax / Double(imgSz.width)) * 1000.0
+            ay = (ay / Double(imgSz.height)) * 1000.0
         }
         let clampedX = min(max(ax, 0.0), 1000.0) / 1000.0
         let clampedY = min(max(ay, 0.0), 1000.0) / 1000.0
@@ -37,6 +45,12 @@ public struct DisplayGeometry: Sendable, Equatable {
         var v0 = box[0], v1 = box[1], v2 = box[2], v3 = box[3]
         if v0 <= 1.0, v1 <= 1.0, v2 <= 1.0, v3 <= 1.0, (v2 > 0 || v3 > 0) {
             v0 *= 1000.0; v1 *= 1000.0; v2 *= 1000.0; v3 *= 1000.0
+        } else if let imgSz = imagePixelSize, imgSz.width > 1000,
+                  (v0 > 1000.0 || v1 > 1000.0 || v2 > 1000.0 || v3 > 1000.0) {
+            v0 = (v0 / Double(imgSz.width)) * 1000.0
+            v1 = (v1 / Double(imgSz.height)) * 1000.0
+            v2 = (v2 / Double(imgSz.width)) * 1000.0
+            v3 = (v3 / Double(imgSz.height)) * 1000.0
         }
         guard v0 >= 0, v1 >= 0, (v2 > 0 || v3 > 0) else { return nil }
 
