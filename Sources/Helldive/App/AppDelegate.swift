@@ -669,7 +669,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             cursorDriver.beginCommandSession()
 
-            let defaultEffort = brainConfig.defaultReasoningEffort ?? (brainConfig.isCloud ? "max" : "minimal")
+            let defaultEffort = brainConfig.isCloud
+                ? (brainConfig.defaultReasoningEffort ?? "max")
+                : (brainConfig.localReasoningEffort ?? "minimal")
             let resolution = harness.resolveSession(for: command, defaultReasoningEffort: defaultEffort, preferContinuity: true)
             let session: HarnessSession
             let isResumedSession: Bool

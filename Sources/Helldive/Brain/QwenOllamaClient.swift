@@ -9,6 +9,7 @@ public struct BrainBackendConfig: Codable, Sendable {
     public var apiKey: String?
     public var model: String?
     public var defaultReasoningEffort: String?
+    public var localReasoningEffort: String?
 
     public var isCloud: Bool {
         backend.lowercased() == "cloud"
@@ -400,9 +401,9 @@ public actor QwenOllamaClient {
             messages.append(["role": "user", "content": currentTurnText])
         }
 
-        // Let the model think freely — the SOLE controller on reasoning depth is `reasoning_effort` (generous 8192 max_tokens ceiling!).
-        let effort = harnessContext.reasoningEffort
-        let maxTokens = 8192
+        // Let the model think freely — the SOLE controller on reasoning depth is `reasoning_effort`!
+        let effort = (!isCloudBackend && harnessContext.reasoningEffort == "max") ? "high" : harnessContext.reasoningEffort
+        let maxTokens = isCloudBackend ? 8192 : 2048
         var result: StreamResult
         do {
             result = try await streamChat(
