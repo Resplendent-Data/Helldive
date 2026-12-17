@@ -134,13 +134,13 @@ public final class HarnessSession {
         }
     }
 
-    public func recordActionEffect(action: AgentActionKind, pixelDiff: Double?, note: String? = nil) {
+    public func recordActionEffect(action: AgentActionKind, pixelDiff: Double?, localDiff: Double? = nil, note: String? = nil) {
         switch action {
         case .focusApp:
             consecutiveNoChange = 0
             consecutiveWaits = 0
             lastActionEffect = note ?? "switched_app"
-        case .inspectRegion:
+        case .inspectRegion, .clearRegion:
             consecutiveNoChange = 0
             consecutiveWaits = 0
             consecutiveInspectRegions += 1
@@ -162,9 +162,13 @@ public final class HarnessSession {
             consecutiveWaits = 0
             consecutiveInspectRegions = 0
             if let diff = pixelDiff {
-                if diff < 0.0025 {
+                let loc = localDiff ?? 0.0
+                if diff < 0.0025 && loc < 0.015 {
                     consecutiveNoChange += 1
-                    lastActionEffect = String(format: "NO_CHANGE (diff=%.4f) — screen pixels did not change after last %@", diff, action.rawValue)
+                    lastActionEffect = String(format: "NO_CHANGE (diff=%.4f, local=%.4f) — screen pixels did not change after last %@", diff, loc, action.rawValue)
+                } else if loc >= 0.015 && diff < 0.006 {
+                    consecutiveNoChange = 0
+                    lastActionEffect = String(format: "changed locally at click target (local_diff=%.3f) — check the live screenshot (e.g. piece selected / button toggled)", loc)
                 } else {
                     consecutiveNoChange = 0
                     lastActionEffect = String(format: "changed (diff=%.3f)", diff)
@@ -193,6 +197,8 @@ public final class HarnessSession {
                 if let b = decision.box, b.count == 4 {
                     return "inspect:\(Int(b[0])),\(Int(b[1])),\(Int(b[2])),\(Int(b[3]))"
                 }
+                return "inspect:clear"
+            case .clearRegion:
                 return "inspect:clear"
             default:
                 return decision.action.rawValue
@@ -227,27 +233,27 @@ public final class HarnessSession {
         }
     }
 
-    /// Computes dynamic `thinking_budget` (fast reflexes vs deep tactical/recovery reasoning).
+    /// Computes dynamic `thinking_budget` (gives enough reasoning room for modal scans & chess tactics without slowing reflexes!).
     public func recommendedThinkingBudget(useActiveCrop: Bool, clefDeepProb: Double) -> Int {
         // Automatic stuck-recovery escalation!
         if consecutiveNoChange >= 2 || consecutiveWaits >= 2 || consecutiveSameAction >= 2 || detectedCycleLoop || consecutiveInspectRegions >= 2 {
-            return 220
+            return 240
         }
         if let req = lastRequestedThink {
             switch req {
-            case "deep", "high": return 220
-            case "fast", "low": return 45
+            case "deep", "high": return 240
+            case "fast", "low": return 65
             default: break
             }
         }
-        // In long-running visual games/tasks while zoomed onto the active board/canvas, give extra reasoning headroom
-        if isLongRunning && activeInspectRegionQuartz != nil && stepCount >= 2 {
+        // Long-running visual tasks/games (chess, 3D builds) benefit from clean visual + tactical scanning (~1.8s at 85 tok/s)
+        if isLongRunning && useActiveCrop {
             return 165
         }
         if !useActiveCrop {
-            return clefDeepProb >= 0.78 ? 95 : 40
+            return clefDeepProb >= 0.78 ? 110 : 45
         }
-        return 95
+        return 140
     }
 
     public func buildTurnContext(useActiveCrop: Bool, clefDeepProb: Double) -> HarnessTurnContext {

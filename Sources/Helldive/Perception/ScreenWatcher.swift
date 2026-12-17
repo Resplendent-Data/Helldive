@@ -12,6 +12,9 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
     public var onSettledFrame: (@Sendable (ScreenFrameSnapshot) -> Void)?
     public var onVisionAnalysis: (@Sendable (VisionAnalysis) -> Void)?
     public var onError: (@Sendable (String) -> Void)?
+    /// In Pure-Vision Active-Window mode, disable wasteful background full-screen JPEG/OCR/oMLX prewarm emissions
+    /// so Helldive stays <2% idle CPU and never pollutes oMLX's KV cache or competes with active inference!
+    public var backgroundPrewarmEnabled: Bool = false
 
     private let captureQueue = DispatchQueue(label: "com.helldive.screenwatcher", qos: .userInitiated)
     private let visionQueue = DispatchQueue(label: "com.helldive.visionane", qos: .userInitiated)
@@ -172,7 +175,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
     /// Synchronously capture a guaranteed fresh frame AND fresh ANE Vision analysis (used right before a command if screen changed!).
     public func freshSnapshotAndVisionIfNeeded() async -> (snapshot: ScreenFrameSnapshot?, vision: VisionAnalysis?, wasFresh: Bool) {
         let result: (snap: ScreenFrameSnapshot?, ocrData: Data?, display: DisplayGeometry?, fresh: Bool) = captureQueue.sync {
-            let needsFresh = self.hasUnemittedChange || self.latestSnapshot == nil
+            let needsFresh = !self.backgroundPrewarmEnabled || self.hasUnemittedChange || self.latestSnapshot == nil
             if !needsFresh, let snap = self.latestSnapshot {
                 return (snap, nil, snap.display, false)
             }
@@ -233,8 +236,36 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         }
     }
 
-    /// True ONLY when the active app genuinely switched OR both old & new window titles are non-empty and different
-    /// (prevents transient empty `kAXTitleAttribute` reads in Chrome from triggering false `titleChanged=true` waits!).
+    private static func stripTransientBrowserSuffixes(_ title: String) -> String {
+        var t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixes = [
+            " - Audio playing",
+            " - Audio muted",
+            " - High memory usage",
+            " - Picture in picture",
+            " - Sharing this tab",
+            " - Recording",
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            for s in suffixes where t.hasSuffix(s) {
+                t = String(t.dropLast(s.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+            }
+        }
+        return t
+    }
+
+    public static func isAppSwitch(from pre: String, to cur: String) -> Bool {
+        guard !pre.isEmpty, !cur.isEmpty else { return false }
+        let preApp = pre.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let curApp = cur.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        return !preApp.isEmpty && !curApp.isEmpty && preApp != curApp
+    }
+
+    /// True ONLY when the active app genuinely switched OR both old & new window titles are non-empty and meaningfully different
+    /// (strips transient Chrome status suffixes like `" - Audio playing"` caused by chess piece sound effects!).
     public static func isMeaningfulWindowIdentityChange(from pre: String, to cur: String) -> Bool {
         guard !pre.isEmpty, !cur.isEmpty else { return false }
         let preParts = pre.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
@@ -245,38 +276,43 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         if !preApp.isEmpty && curApp != preApp {
             return true
         }
-        let preTitle = preParts.count > 1 ? String(preParts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        let curTitle = curParts.count > 1 ? String(curParts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let preTitle = preParts.count > 1 ? stripTransientBrowserSuffixes(String(preParts[1])) : ""
+        let curTitle = curParts.count > 1 ? stripTransientBrowserSuffixes(String(curParts[1])) : ""
         guard !preTitle.isEmpty, !curTitle.isEmpty else { return false }
         return curTitle != preTitle
     }
 
     /// Human-style reactive visual settle (NO dumb fixed sleeps!):
-    /// Watches the active window's 24x24 luma signature (~0.2ms/sample, 0% GPU) + window identity (`app|title`):
-    /// 1) If window identity changes (e.g. web navigation started or app switched) before pixels finish painting, waits for the new page to actually paint!
-    /// 2) Once pixels start changing, waits until frame-to-frame motion stops for `quietPeriodMs` (~190ms local / ~250ms navigation) so animations/renders finish cleanly!
+    /// Watches BOTH the active window's 24x24 RGB signature AND an optional 16x16 local RGB patch centered on the click point
+    /// (~0.3ms/sample, 0% GPU — detects even 1 colored chess square highlight!) + sanitized window identity (`app|title`):
+    /// 1) If window identity changes (real navigation/app switch) before pixels finish painting, waits for the new page to paint!
+    /// 2) Once global OR local click-patch pixels change, waits until motion stops for `quietPeriodMs` (~190ms local / ~250ms nav)!
     /// 3) If nothing changed at all (missed click / static screen), returns promptly after `initialWaitMs`!
     public func waitForWindowToSettle(
         regionQuartz: CGRect?,
         preActionSignature: [UInt8]?,
+        localRegionQuartz: CGRect? = nil,
+        preLocalSignature: [UInt8]? = nil,
         preWindowIdentity: String,
         currentWindowIdentity: @MainActor @Sendable () -> String,
         initialWaitMs: Int = 320,
         maxSettleMs: Int = 2600,
         quietPeriodMs: Int = 190,
         shouldCancel: @Sendable () -> Bool
-    ) async -> (diffFromPre: Double, waitedMs: Int, titleChanged: Bool, newIdentity: String) {
+    ) async -> (diffFromPre: Double, localDiffFromPre: Double, waitedMs: Int, titleChanged: Bool, newIdentity: String) {
         let start = CFAbsoluteTimeGetCurrent()
         let initialSec = Double(initialWaitMs) / 1000.0
         let maxSec = Double(maxSettleMs) / 1000.0
         let baseQuietSec = Double(quietPeriodMs) / 1000.0
 
         var prevSig = preActionSignature ?? captureRegionLumaSignature(regionQuartz: regionQuartz)
+        var prevLocalSig = preLocalSignature ?? (localRegionQuartz.flatMap { captureRegionLumaSignature(regionQuartz: $0, cols: 16, rows: 16) })
         var lastMotionAt: CFAbsoluteTime?
         var hasVisualChange = false
         var sawTitleChange = false
         var changedIdentity = ""
         var latestDiffFromPre = 0.0
+        var latestLocalDiffFromPre = 0.0
 
         // Tiny initial yield (55ms) so OS delivers our synthetic click/keystroke to the app before first check
         try? await Task.sleep(nanoseconds: 55_000_000)
@@ -284,18 +320,24 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         while true {
             if Task.isCancelled || shouldCancel() {
                 let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
-                return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
+                return (latestDiffFromPre, latestLocalDiffFromPre, ms, sawTitleChange, changedIdentity)
             }
 
             let now = CFAbsoluteTimeGetCurrent()
             let elapsed = now - start
             let curSig = captureRegionLumaSignature(regionQuartz: regionQuartz)
+            let curLocalSig = localRegionQuartz.flatMap { captureRegionLumaSignature(regionQuartz: $0, cols: 16, rows: 16) }
 
             if let base = preActionSignature, let cur = curSig {
                 latestDiffFromPre = Self.lumaSignatureDiff(base, cur)
             }
+            if let baseL = preLocalSignature, let curL = curLocalSig {
+                latestLocalDiffFromPre = Self.lumaSignatureDiff(baseL, curL)
+            }
             let frameDelta = Self.lumaSignatureDiff(prevSig, curSig)
+            let localDelta = (prevLocalSig != nil && curLocalSig != nil) ? Self.lumaSignatureDiff(prevLocalSig, curLocalSig) : 0.0
             prevSig = curSig
+            prevLocalSig = curLocalSig
 
             if !sawTitleChange && !preWindowIdentity.isEmpty {
                 let curId = await currentWindowIdentity()
@@ -306,11 +348,11 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 }
             }
 
-            if latestDiffFromPre >= 0.006 {
+            if latestDiffFromPre >= 0.006 || latestLocalDiffFromPre >= 0.018 {
                 if !hasVisualChange {
                     hasVisualChange = true
                     lastMotionAt = now
-                } else if frameDelta >= 0.004 {
+                } else if frameDelta >= 0.004 || localDelta >= 0.012 {
                     // Page / animation is still actively painting — push back settle timestamp!
                     lastMotionAt = now
                 }
@@ -321,7 +363,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             // Hard safety ceiling (never block forever on a live video / animated spinner)
             if elapsed >= maxSec {
                 let ms = Int(elapsed * 1000.0)
-                return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
+                return (latestDiffFromPre, latestLocalDiffFromPre, ms, sawTitleChange, changedIdentity)
             }
 
             let quietSec = sawTitleChange ? max(baseQuietSec, 0.25) : baseQuietSec
@@ -329,22 +371,22 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             if hasVisualChange {
                 // Screen actually changed: return the instant pixels stay quiet for `quietSec` (AND if title changed, ensure real paint landed!)
                 let quietEnough = (lastMotionAt.map { (now - $0) >= quietSec } ?? true)
-                let paintLanded = !sawTitleChange || latestDiffFromPre >= 0.015 || elapsed >= 1.6
+                let paintLanded = !sawTitleChange || latestDiffFromPre >= 0.015 || latestLocalDiffFromPre >= 0.035 || elapsed >= 1.6
                 if quietEnough && paintLanded {
                     let ms = Int(elapsed * 1000.0)
-                    return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
+                    return (latestDiffFromPre, latestLocalDiffFromPre, ms, sawTitleChange, changedIdentity)
                 }
             } else if sawTitleChange {
                 // Window title/app ALREADY changed (e.g. Chrome started navigating to Login page!),
                 // so keep waiting up to 1.8s for the new page's pixels to actually paint!
                 if elapsed >= 1.8 {
                     let ms = Int(elapsed * 1000.0)
-                    return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
+                    return (latestDiffFromPre, latestLocalDiffFromPre, ms, sawTitleChange, changedIdentity)
                 }
             } else if elapsed >= initialSec {
                 // Neither pixels nor window identity reacted within `initialWaitMs` — exit promptly!
                 let ms = Int(elapsed * 1000.0)
-                return (latestDiffFromPre, ms, sawTitleChange, changedIdentity)
+                return (latestDiffFromPre, latestLocalDiffFromPre, ms, sawTitleChange, changedIdentity)
             }
 
             try? await Task.sleep(nanoseconds: 45_000_000)
@@ -373,7 +415,17 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             var cropLabel = "winCrop"
             var isZoomedRegion = false
             if let region = overrideRegionQuartz {
-                let clamped = region.intersection(bounds)
+                // Ensure zoomed crops never collapse into blind single-square 100x100 tunnels (floor to >=220x220 around center)
+                var expanded = region
+                if expanded.width < 220 {
+                    let pad = (220 - expanded.width) * 0.5
+                    expanded = expanded.insetBy(dx: -pad, dy: 0)
+                }
+                if expanded.height < 220 {
+                    let pad = (220 - expanded.height) * 0.5
+                    expanded = expanded.insetBy(dx: 0, dy: -pad)
+                }
+                let clamped = expanded.intersection(bounds)
                 if clamped.width >= 40, clamped.height >= 40 {
                     useCropQuartz = clamped
                     cropLabel = "regionCrop"
@@ -530,7 +582,17 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             var cropLabel = "winCrop"
             var isZoomedRegion = false
             if let region = overrideRegionQuartz {
-                let clamped = region.intersection(bounds)
+                // Ensure zoomed crops never collapse into blind single-square 100x100 tunnels (floor to >=220x220 around center)
+                var expanded = region
+                if expanded.width < 220 {
+                    let pad = (220 - expanded.width) * 0.5
+                    expanded = expanded.insetBy(dx: -pad, dy: 0)
+                }
+                if expanded.height < 220 {
+                    let pad = (220 - expanded.height) * 0.5
+                    expanded = expanded.insetBy(dx: 0, dy: -pad)
+                }
+                let clamped = expanded.intersection(bounds)
                 if clamped.width >= 40, clamped.height >= 40 {
                     useCropQuartz = clamped
                     cropLabel = "regionCrop"
@@ -666,26 +728,33 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         return (snap, analysis)
     }
 
-    /// Captures a fast (<0.5 ms) 24×24 luma signature of a Quartz region (or the whole screen if `nil`)
-    /// so AgentHarness can verify whether an action actually changed pixels on screen (`EFFECT: changed / NO_CHANGE`).
-    public func captureRegionLumaSignature(regionQuartz: CGRect?) -> [UInt8]? {
+    /// Captures a fast (<0.4 ms, 0% GPU) RGB-chrominance grid signature of a Quartz region (or the whole screen if `nil`)
+    /// so AgentHarness accurately detects both full-page paints AND colored UI highlights (like yellow chess square selections!).
+    public func captureRegionLumaSignature(regionQuartz: CGRect?, cols: Int = 24, rows: Int = 24) -> [UInt8]? {
         captureQueue.sync {
             guard let pb = self.latestPixelBuffer, let disp = self.latestDisplay else { return nil }
-            return self.computeRegionLumaGrid(pixelBuffer: pb, display: disp, regionQuartz: regionQuartz, cols: 24, rows: 24)
+            return self.computeRegionRGBGrid(pixelBuffer: pb, display: disp, regionQuartz: regionQuartz, cols: cols, rows: rows)
         }
     }
 
-    /// Computes normalized mean luma delta (`0.0...1.0`) between two signatures captured with `captureRegionLumaSignature`.
+    /// Computes normalized mean max-channel RGB delta (`0.0...1.0`) between two signatures captured with `captureRegionLumaSignature`.
+    /// Using max(|dR|,|dG|,|dB|) catches yellow/green/blue selection highlights that grayscale luma completely missed!
     public static func lumaSignatureDiff(_ a: [UInt8]?, _ b: [UInt8]?) -> Double {
-        guard let a, let b, a.count == b.count, !a.isEmpty else { return 1.0 }
+        guard let a, let b, a.count == b.count, a.count >= 3, a.count % 3 == 0 else { return 1.0 }
+        let pixels = a.count / 3
         var diffSum = 0
-        for i in 0..<a.count {
-            let d = abs(Int(a[i]) - Int(b[i]))
-            if d > 6 {
+        var idx = 0
+        while idx < a.count {
+            let dr = abs(Int(a[idx]) - Int(b[idx]))
+            let dg = abs(Int(a[idx + 1]) - Int(b[idx + 1]))
+            let db = abs(Int(a[idx + 2]) - Int(b[idx + 2]))
+            let d = max(dr, max(dg, db))
+            if d > 10 {
                 diffSum += d
             }
+            idx += 3
         }
-        return Double(diffSum) / Double(a.count * 255)
+        return Double(diffSum) / Double(pixels * 255)
     }
 
     /// Zero-GPU pixel-change watcher for `wait_for_change` (e.g. waiting for a chess opponent's move, web page load, or Blender render).
@@ -854,7 +923,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         return Double(diffSum) / Double(a.count * 255)
     }
 
-    private func computeRegionLumaGrid(
+    private func computeRegionRGBGrid(
         pixelBuffer: CVPixelBuffer,
         display: DisplayGeometry,
         regionQuartz: CGRect?,
@@ -891,17 +960,19 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         }
 
         let ptr = base.assumingMemoryBound(to: UInt8.self)
-        var grid = [UInt8](repeating: 0, count: cols * rows)
+        var grid = [UInt8](repeating: 0, count: cols * rows * 3)
+        var out = 0
         for r in 0..<rows {
-            let y = min(height - 1, pxTop + (r * pxH) / rows)
+            let y = min(height - 1, pxTop + ((r * 2 + 1) * pxH) / (rows * 2))
             let rowPtr = ptr + y * bytesPerRow
             for c in 0..<cols {
-                let x = min(width - 1, pxLeft + (c * pxW) / cols)
+                let x = min(width - 1, pxLeft + ((c * 2 + 1) * pxW) / (cols * 2))
                 let px = rowPtr + x * 4
-                let b = Int(px[0])
-                let g = Int(px[1])
-                let red = Int(px[2])
-                grid[r * cols + c] = UInt8((red * 77 + g * 150 + b * 29) >> 8)
+                // BGRA -> R, G, B
+                grid[out] = px[2]
+                grid[out + 1] = px[1]
+                grid[out + 2] = px[0]
+                out += 3
             }
         }
         return grid
@@ -1144,8 +1215,18 @@ extension ScreenWatcher: SCStreamOutput, SCStreamDelegate {
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        // Always keep latest frame available on demand
+        // Always keep latest frame available on demand (zero-overhead pointer retain!)
         latestPixelBuffer = pixelBuffer
+
+        // In Pure-Vision mode (`backgroundPrewarmEnabled == false`), skip idle JPEG/OCR/oMLX spam completely!
+        guard backgroundPrewarmEnabled else {
+            if latestSnapshot == nil, let disp = latestDisplay,
+               let encoded = encodeSnapshotLocked(pixelBuffer: pixelBuffer, display: disp, changedFraction: 1.0) {
+                latestSnapshot = encoded.snapshot
+                lastEmitDate = Date()
+            }
+            return
+        }
 
         guard let grid = computeTinyLumaGrid(pixelBuffer: pixelBuffer) else { return }
 

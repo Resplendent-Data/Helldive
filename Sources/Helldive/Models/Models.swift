@@ -276,11 +276,48 @@ public enum AgentActionKind: String, Codable, Sendable {
     case focusApp = "focus_app"
     case waitForChange = "wait_for_change"
     case inspectRegion = "inspect_region"
+    case clearRegion = "clear_region"
     case dismissOverlays = "dismiss_overlays"
     case annotate
     case explain
     case wait
     case done
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        if let exact = AgentActionKind(rawValue: raw) {
+            self = exact
+            return
+        }
+        switch raw {
+        case "zoom_out", "unzoom", "reset_region", "reset_zoom", "view_window":
+            self = .clearRegion
+        case "left_click", "tap", "press_button":
+            self = .click
+        case "drag_and_drop", "drag_drop", "move_piece":
+            self = .drag
+        case "press_key", "hotkey", "shortcut", "key_press", "keys":
+            self = .key
+        case "type_text", "input", "enter_text":
+            self = .type
+        case "open_app", "switch_app", "launch_app", "activate_app":
+            self = .focusApp
+        case "move_mouse", "move":
+            self = .hover
+        case "finish", "complete", "stop":
+            self = .done
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown AgentActionKind: \(raw)"
+            )
+        }
+    }
 }
 
 public struct AgentDecision: Codable, Sendable {

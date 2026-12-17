@@ -710,22 +710,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
 
                     // Layer 2 — Human Eye Watchdog (Mid-Thinking Stale-Frame Invalidation, 0% GPU @ ~6 Hz):
-                    // If a slow web page or modal finishes painting while Inkling is mid-thought, cancel the
-                    // stale inference right away, let the new screen finish painting, and think once on fresh pixels!
+                    // If a slow web page or modal finishes painting (diff >= 0.055) OR the frontmost app switches
+                    // while Inkling is mid-thought, cancel the stale inference and re-observe fresh pixels!
+                    // (Never abort on diff=0.000 tab-title flickers like Chrome's " - Audio playing" sound badge!)
                     let staleWatchdog: Task<Void, Never>? = (includeImage && staleRestartsForCurrentState < 2 && thinkBaseSig != nil)
                         ? Task { @MainActor in
                             while !Task.isCancelled {
-                                try? await Task.sleep(nanoseconds: 160_000_000)
+                                try? await Task.sleep(nanoseconds: 180_000_000)
                                 if Task.isCancelled || self.cursorDriver.isAbortRequested { return }
                                 let curSig = self.screenWatcher.captureRegionLumaSignature(regionQuartz: thinkRegion)
                                 let diff = ScreenWatcher.lumaSignatureDiff(thinkBaseSig, curSig)
                                 let curId = self.axInspector.currentWindowIdentity()
-                                let idChanged = ScreenWatcher.isMeaningfulWindowIdentityChange(from: thinkBaseIdentity, to: curId)
-                                if diff >= 0.055 || idChanged {
+                                let appSwitched = ScreenWatcher.isAppSwitch(from: thinkBaseIdentity, to: curId)
+                                if diff >= 0.055 || appSwitched {
                                     staleFlag.triggered = true
-                                    staleFlag.idChanged = idChanged
-                                    staleFlag.reason = idChanged
-                                        ? "windowChanged=\"\(curId.prefix(48))\" diff=\(String(format: "%.3f", diff))"
+                                    staleFlag.idChanged = appSwitched
+                                    staleFlag.reason = appSwitched
+                                        ? "appSwitched=\"\(curId.prefix(48))\" diff=\(String(format: "%.3f", diff))"
                                         : "pixelsChanged diff=\(String(format: "%.3f", diff))"
                                     decideTask.cancel()
                                     return
@@ -846,8 +847,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         return
                     }
 
-                    // Harness Action A: 1:1 Native Sub-Region Zoom (`inspect_region` — e.g. chessboard or Blender viewport!)
-                    if decision.action == .inspectRegion {
+                    // Harness Action A: 1:1 Native Sub-Region Zoom (`inspect_region` / `clear_region`)
+                    if decision.action == .inspectRegion || decision.action == .clearRegion {
                         staleRestartsForCurrentState = 0
                         session.recordExecutedActionSignature(for: decision)
                         let isFullFrameBox: Bool = {
@@ -856,7 +857,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             let maxH = Double(usedDisplay.imagePixelSize?.height ?? 1000.0)
                             return box[0] <= maxW * 0.03 && box[1] <= maxH * 0.03 && box[2] >= maxW * 0.97 && box[3] >= maxH * 0.97
                         }()
-                        let isZoomOutRequest = (decision.clearRegion == true) || isFullFrameBox
+                        let isZoomOutRequest = (decision.action == .clearRegion) || (decision.clearRegion == true) || isFullFrameBox
                         if isZoomOutRequest {
                             recordVisualStep(decision, nil, nil, nil)
                             session.clearInspectRegion()
@@ -1021,11 +1022,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let recBox: CGRect? = decision.box.flatMap { usedDisplay.quartzRect(fromModelBox: $0) }
                     recordVisualStep(decision, recPt, recEndPt, recBox)
 
-                    // Capture fast (<0.5 ms) pre-action luma signature + window identity so Layer 1 settling knows
-                    // the exact moment pixels AND page transitions finish painting!
+                    // Capture fast (<0.5 ms) pre-action RGB signatures (active window + 190x190pt patch right around click!)
+                    // so Layer 1 settling detects BOTH full-page paints AND single-square chess highlights!
                     let isAppSwitch = (decision.action == .focusApp)
                     let effectRegion: CGRect? = isAppSwitch ? nil : (session.activeInspectRegionQuartz ?? curAX.windowFrame)
+                    let localClickRegion: CGRect? = {
+                        guard let pt = recPt, [.click, .doubleClick, .rightClick, .middleClick].contains(decision.action) else { return nil }
+                        return CGRect(x: pt.x - 95, y: pt.y - 95, width: 190, height: 190)
+                    }()
                     let preActionSig = screenWatcher.captureRegionLumaSignature(regionQuartz: effectRegion)
+                    let preLocalSig = localClickRegion.flatMap { screenWatcher.captureRegionLumaSignature(regionQuartz: $0, cols: 16, rows: 16) }
                     let preWindowIdentity = "\(curAX.appName)|\(curAX.windowTitle)"
 
                     let _ = await cursorDriver.execute(
@@ -1095,6 +1101,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let settleRes = await screenWatcher.waitForWindowToSettle(
                         regionQuartz: effectRegion,
                         preActionSignature: preActionSig,
+                        localRegionQuartz: localClickRegion,
+                        preLocalSignature: preLocalSig,
                         preWindowIdentity: preWindowIdentity,
                         currentWindowIdentity: { [axInspector] in axInspector.currentWindowIdentity() },
                         initialWaitMs: settle.maxMs,
@@ -1121,14 +1129,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         session.recordActionEffect(action: .wait, pixelDiff: nil, note: "waited")
                     } else {
                         let diff = settleRes.diffFromPre
-                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=%@ diff=%.4f settle=%dms titleChanged=%@%@", step, decision.action.rawValue, diff, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false", newIdTag))
-                        if settleRes.titleChanged && diff < 0.0025 {
+                        let localDiff = settleRes.localDiffFromPre
+                        DiagnosticsLog.log(String(format: "ACTION_EFFECT step=%d action=%@ diff=%.4f local=%.4f settle=%dms titleChanged=%@%@", step, decision.action.rawValue, diff, localDiff, settleRes.waitedMs, settleRes.titleChanged ? "true" : "false", newIdTag))
+                        if settleRes.titleChanged && diff < 0.0025 && localDiff < 0.015 {
                             session.recordActionEffect(action: decision.action, pixelDiff: nil, note: "page_navigated")
                         } else {
-                            session.recordActionEffect(action: decision.action, pixelDiff: diff)
+                            session.recordActionEffect(action: decision.action, pixelDiff: diff, localDiff: localDiff)
                         }
                         // Only record into anti-double-toggle guard if the click ACTUALLY changed pixels (never block retrying a missed NO_CHANGE click!)
-                        if decision.action == .click, (diff >= 0.0025 || settleRes.titleChanged), let nx = decision.x, let ny = decision.y {
+                        if decision.action == .click, (diff >= 0.0025 || localDiff >= 0.015 || settleRes.titleChanged), let nx = decision.x, let ny = decision.y {
                             session.recentClicksByApp[curAX.appName, default: []].append((nx, ny))
                         }
                         // If we were zoomed into a tiny UI button crop (e.g. Start button) and clicking it caused

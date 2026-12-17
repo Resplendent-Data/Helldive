@@ -34,9 +34,10 @@ public final class OverlayCanvasView: NSView {
     }
     private var ripples: [Ripple] = []
 
-    // Active highlight box
+    // Active highlight box (static — cleared by one-shot timer instead of spinning 120Hz full-6K redraws!)
     private var highlightRect: CGRect?
     private var highlightExpiry: CFAbsoluteTime = 0
+    private var highlightClearTimer: Timer?
 
     // Spring-animated non-occluding callout cards
     private struct AnimatedCard {
@@ -60,9 +61,15 @@ public final class OverlayCanvasView: NSView {
     // Telemetry pill state
     private var telemetry = TelemetryState()
 
-    // 120 Hz animation timer (runs only when animating)
+    // 60 Hz animation timer (runs ONLY during active spring glides / ripples)
     private var animTimer: Timer?
     private var lastTickTime: CFAbsoluteTime = 0
+    private var lastDynamicDirtyRect: CGRect = .zero
+
+    private var hudDirtyRect: CGRect {
+        let w = min(bounds.width, 1320)
+        return CGRect(x: (bounds.width - w) * 0.5, y: 12, width: w, height: 84)
+    }
 
     private static let cardWidth: CGFloat = 310
     private static let cardPad: CGFloat = 13
@@ -124,7 +131,8 @@ public final class OverlayCanvasView: NSView {
 
     public func updateTelemetry(_ state: TelemetryState) {
         telemetry = state
-        needsDisplay = true
+        guard showHUD else { return }
+        setNeedsDisplay(hudDirtyRect)
     }
 
     public func updateDebugGrid(_ grid: LayoutDebugGrid?) {
@@ -171,14 +179,30 @@ public final class OverlayCanvasView: NSView {
     }
 
     public func showHighlight(quartzRect: CGRect, duration: TimeInterval = 3.0) {
-        highlightRect = CGRect(
+        if let prev = highlightRect {
+            setNeedsDisplay(prev.insetBy(dx: -24, dy: -24))
+        }
+        let local = CGRect(
             x: quartzRect.origin.x - screenQuartzOrigin.x,
             y: quartzRect.origin.y - screenQuartzOrigin.y,
             width: quartzRect.width,
             height: quartzRect.height
         )
+        highlightRect = local
         highlightExpiry = CFAbsoluteTimeGetCurrent() + duration
-        ensureAnimating()
+        setNeedsDisplay(local.insetBy(dx: -24, dy: -24))
+
+        highlightClearTimer?.invalidate()
+        highlightClearTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let r = self.highlightRect {
+                    self.highlightRect = nil
+                    self.setNeedsDisplay(r.insetBy(dx: -24, dy: -24))
+                }
+                self.highlightClearTimer = nil
+            }
+        }
     }
 
     public func setAnnotations(_ items: [OverlayAnnotation]) {
@@ -309,7 +333,7 @@ public final class OverlayCanvasView: NSView {
     private func ensureAnimating() {
         if animTimer != nil { return }
         lastTickTime = CFAbsoluteTimeGetCurrent()
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.stepAnimation()
             }
@@ -385,19 +409,31 @@ public final class OverlayCanvasView: NSView {
             }
         }
 
-        // 3. Ripples & Highlight
+        // 3. Ripples (highlightRect is now cleared via one-shot timer so it never spins full-screen 60Hz redraws!)
         ripples.removeAll { now - $0.startTime > 0.55 }
         if !ripples.isEmpty { stillNeedsAnim = true }
 
-        if highlightRect != nil {
-            if now > highlightExpiry {
-                highlightRect = nil
-            } else {
-                stillNeedsAnim = true
-            }
+        if highlightRect != nil && now > highlightExpiry {
+            let expired = highlightRect!
+            highlightRect = nil
+            setNeedsDisplay(expired.insetBy(dx: -24, dy: -24))
         }
 
-        needsDisplay = true
+        if !cards.isEmpty || showDebugMask {
+            needsDisplay = true
+        } else {
+            // Dirty-rect invalidation ONLY around cursor + trail + ripples (saves ~98% of 6K pixel rasterization!)
+            var dirty = CGRect(x: cursorPos.x - 110, y: cursorPos.y - 60, width: 320, height: 140)
+            for tp in trailPoints {
+                dirty = dirty.union(CGRect(x: tp.point.x - 24, y: tp.point.y - 24, width: 48, height: 48))
+            }
+            for rp in ripples {
+                dirty = dirty.union(CGRect(x: rp.center.x - 75, y: rp.center.y - 75, width: 150, height: 150))
+            }
+            let combined = lastDynamicDirtyRect.isEmpty ? dirty : dirty.union(lastDynamicDirtyRect)
+            lastDynamicDirtyRect = dirty
+            setNeedsDisplay(combined.intersection(bounds))
+        }
 
         if !stillNeedsAnim {
             animTimer?.invalidate()
@@ -409,17 +445,25 @@ public final class OverlayCanvasView: NSView {
 
     public override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.clear(bounds)
+        ctx.clear(dirtyRect)
         let now = CFAbsoluteTimeGetCurrent()
 
         if showDebugMask, let dg = debugGrid {
             drawDebugMask(dg, in: ctx)
         }
-        drawHighlight(in: ctx, now: now)
-        drawCards(in: ctx, now: now)
-        drawRipples(in: ctx, now: now)
-        drawCursorAndTrail(in: ctx, now: now)
-        if showHUD {
+        if highlightRect != nil {
+            drawHighlight(in: ctx, now: now)
+        }
+        if !cards.isEmpty {
+            drawCards(in: ctx, now: now)
+        }
+        if !ripples.isEmpty {
+            drawRipples(in: ctx, now: now)
+        }
+        if cursorAlpha > 0.01 || !trailPoints.isEmpty {
+            drawCursorAndTrail(in: ctx, now: now)
+        }
+        if showHUD && dirtyRect.intersects(hudDirtyRect) {
             drawTelemetryPill(in: ctx)
         }
     }

@@ -27,23 +27,25 @@ public actor QwenOllamaClient {
     /// Zero AX/OCR text dumps — Inkling looks directly at the crisp 40px-aligned screenshot of the active app window
     /// and outputs coordinates in its native image-pixel space (`x: 0..IMG_W, y: 0..IMG_H`, ~1.5px mean error!).
     private static let systemPrompt = """
-    You are Helldive, a pure-vision macOS computer-use agent. Look directly at the screenshot of the active app window.
+    You are Helldive, a pure-vision macOS computer-use agent. Look directly at the fresh live screenshot of the active app window.
     Coords: exact IMAGE PIXEL integers (x in 0..IMG_W, y in 0..IMG_H) matching the IMAGE_SIZE given on each turn, where (0,0) is TOP-LEFT. Boxes: [x1,y1,x2,y2] in image pixels.
     Output ONE valid JSON object ONLY (no markdown fences). Omit null fields. ALWAYS include "action", "done" (bool), and "speak" (3-6 words).
-    Actions: click|double_click|right_click|middle_click|drag|hover|point|type|key|scroll|window_action|focus_app|wait_for_change|inspect_region|dismiss_overlays|annotate|explain|wait|done
+    Actions: click|double_click|right_click|middle_click|drag|hover|point|type|key|scroll|window_action|focus_app|wait_for_change|inspect_region|clear_region|dismiss_overlays|annotate|explain|wait|done
     Fields: action, done, speak, app, x, y, end_x, end_y, button (left|right|middle), modifiers (["shift","cmd","opt","ctrl"]), refine (true for tiny icons), keys (["cmd+t","type:url","return"]), then_keys (hotkeys right after click/type/focus_app), text, scroll_dir (down|up|left|right|page_down|page_up|top|bottom), window_preset (maximize|left_half|right_half|top_half|bottom_half|center|wider|narrower|taller|shorter|custom), box ([x1,y1,x2,y2]), timeout_s (for wait_for_change), sticky (bool for inspect_region), clear_region (true to zoom out), plan (short checklist), memory (persistent notes), think ("fast"|"normal"|"deep"), dismiss_overlays, explain_prompt.
     Rules:
+    - The screenshot is ALWAYS a brand-new live capture taken AFTER your previous action. First scan the ENTIRE screen (including the center!) for any blocking modal, popup, tutorial, or cookie dialog ("Got it!", "I Agree", "Continue", "Close", "X") — ALWAYS click to dismiss/confirm it BEFORE clicking dimmed elements behind it!
+    - Trust what the live screenshot shows right now: if a button you tried to click (like "Play") is still visible on screen, click it directly instead of calling `wait` or `wait_for_change`.
     - `focus_app` LAUNCHES or focuses ANY installed macOS app by name (e.g. "Activity Monitor", "Google Chrome", "YouTube", "YouTube Music", "Blender", "Terminal") even if NOT in `RUNNING:[...]`. NEVER use `cmd+space` / Spotlight to open apps, and NEVER call `focus_app` on `ACTIVE_APP`.
     - Prefer fast native hotkeys over hunting tiny chrome icons: e.g. `{"action":"key","keys":["cmd+t","type:chess.com","return"],"done":false}` to open a new browser tab & navigate in ONE step, `["cmd+w"]` to close the current tab, `["cmd+l","type:url","return"]` for address bar.
     - Never `hover` before clicking. To search/replace text in a visible field in ONE step: `click` on the field + `"then_keys":["cmd+a","backspace","type:<query>","return"]`.
-    - Set `"done":true` ON the action that completes the ENTIRE goal (clicking Play/Pause, pressing a final hotkey, clicking the requested tab/button, or using `explain` to answer a screen question) — NEVER emit `wait` just to re-check a click!
-    - Set `"done":false` whenever more actions remain.
-    - Your screenshot is already full-resolution — only use `inspect_region` when a tiny sub-area genuinely needs extra zoom, and NEVER call `inspect_region` twice in a row.
+    - Set `"done":true` ON the action that completes the ENTIRE goal — NEVER emit `wait` just to re-check a click! Set `"done":false` whenever more actions remain.
+    - Your screenshot is already full-resolution — do NOT call `inspect_region` when buttons or chess pieces are already clearly visible. Use `clear_region` to zoom back out if zoomed.
     - For long-running tasks & board games (chess, 3D builds):
-      1) Keep `plan` and `memory` updated (e.g. your piece color, turn count, next move).
-      2) Move pieces visually using `drag` from piece `(x,y)` to destination `(end_x,end_y)` OR click piece then click destination. Use `wait_for_change` (`timeout_s:12`) ONLY when waiting for an opponent's move or a slow render/download (normal web page loads settle automatically).
-      3) Check `LAST_EFFECT`: if `NO_CHANGE`, adjust coordinates or try `drag` vs `click`. Set `"think":"deep"` before hard tactical moves.
-    - Keep thinking concise (1-2 sentences unless `"think":"deep"`).
+      1) Keep `plan` and `memory` updated (e.g. your color, moves played like `1. e4 e5`, next tactical move).
+      2) Prefer ONE smooth `drag` from piece center `(x,y)` to destination square center `(end_x,end_y)` to move a piece in a single step! If a piece is already highlighted yellow with legal-move dots, click the destination square directly.
+      3) Use `wait_for_change` (`timeout_s:10`) ONLY after your move has visibly landed on the board and it is the opponent's turn to reply (or a render/download is in progress).
+      4) Check `LAST_EFFECT`: if `NO_CHANGE`, adjust coordinates or switch between `drag` and `click`. Set `"think":"deep"` before complex tactical moves.
+    - Think step-by-step concisely: (1) check for blocking popups/modals, (2) verify current state on the live screenshot, (3) choose exact action & pixel coordinates.
     """
 
     private static let deepOverlayPrompt = """
@@ -216,16 +218,6 @@ public actor QwenOllamaClient {
             scaleFactor: 2.0
         )
 
-        var messages: [[String: Any]]
-        if includeImage, let frame {
-            messages = buildCachedPrefixMessages(for: frame)
-            if harnessContext.stepNumber == 1 {
-                cachedFrame = frame
-            }
-        } else {
-            messages = [["role": "system", "content": Self.systemPrompt]]
-        }
-
         let goal = harnessContext.goal
         let modeTag = harnessContext.isLongRunning ? " | MODE: LONG_RUNNING" : ""
         let winTag = axSnapshot.windowTitle.isEmpty ? "" : " | WIN: \"\(axSnapshot.windowTitle.prefix(52))\""
@@ -273,7 +265,26 @@ public actor QwenOllamaClient {
         }
         lines.append("Output ONLY one valid JSON object (include action, done, speak; omit null fields).")
         let userTurn = lines.joined(separator: "\n")
-        messages.append(["role": "user", "content": userTurn])
+
+        // Clean 2-message format: 100% KV-cached system prompt + ONE fresh live screenshot turn
+        // (NEVER inject a fake "Live screen frame cached." + assistant "wait" turn, which misled Inkling into thinking screenshots were stale!)
+        var messages: [[String: Any]] = [
+            ["role": "system", "content": Self.systemPrompt],
+        ]
+        if includeImage, let frame {
+            if harnessContext.stepNumber == 1 {
+                cachedFrame = frame
+            }
+            messages.append([
+                "role": "user",
+                "content": [
+                    ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(frame.jpegBase64)"]],
+                    ["type": "text", "text": "FRESH LIVE SCREENSHOT (captured NOW after all steps in DONE_SO_FAR):\n\(userTurn)"],
+                ],
+            ])
+        } else {
+            messages.append(["role": "user", "content": userTurn])
+        }
 
         // Keep reasoning_effort="minimal" unified across all calls so 100% of `systemPrompt` hits oMLX's paged KV cache!
         // Dynamically scale `thinking_budget` via AgentHarness (40 fast / 95 normal / 165-220 deep tactical or recovery).
@@ -564,7 +575,7 @@ public actor QwenOllamaClient {
                             throw ThinkingSpiralError.exceededThinkingBudget
                         }
                         let now = CFAbsoluteTimeGetCurrent()
-                        if let cb = onThinkingUpdate, now - lastSnippetEmit >= 0.22 {
+                        if let cb = onThinkingUpdate, now - lastSnippetEmit >= 0.45 {
                             lastSnippetEmit = now
                             let snippet = Self.extractLiveThinkingSnippet(from: thinking)
                             if !snippet.isEmpty {
