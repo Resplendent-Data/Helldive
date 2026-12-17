@@ -76,7 +76,7 @@ public actor QwenOllamaClient {
     Respond with ONE valid JSON object ONLY (no markdown fences). Omit unused fields. Always include "action", "done" (bool), and "speak" (short visual status/reply).
 
     Actions:
-    - click | double_click | right_click | middle_click: {x, y, target?, modifiers?, then_keys?} (set concise "target" e.g. "blue Post button" for 1:1 foveated lock-on)
+    - click | double_click | right_click | middle_click: {x, y, target?, refine?, modifiers?, then_keys?} (set concise "target" e.g. "Confirm squash and merge" for fast 10ms visual text lock-on; set refine:true for icon-only crop zoom)
     - drag: {x, y, end_x, end_y, button?, modifiers?}
     - hover | point: {x, y}
     - type: {text, then_keys?}
@@ -365,7 +365,18 @@ public actor QwenOllamaClient {
             }
             curLines.append("Result of Step \(lastTurn.stepNumber): \(lastTurn.resultSummary)")
         }
+        let desktopWindows = ScreenWatcher.visibleDesktopWindowsSummary(maxWindows: 5)
+        let desktopWinLine: String? = {
+            guard !desktopWindows.isEmpty else { return nil }
+            let summary = desktopWindows.map { w in
+                w.title.isEmpty ? w.app : "\(w.app) (\"\(w.title.prefix(52))\")"
+            }.joined(separator: " | ")
+            return "Visible windows: \(summary)"
+        }()
         curLines.append(observationHeader)
+        if let dw = desktopWinLine {
+            curLines.append(dw)
+        }
         curLines.append("Apps: \(appProfileSummary)")
         if let plan = harnessContext.plan, !plan.isEmpty {
             curLines.append("Plan: \(plan)")
@@ -477,12 +488,20 @@ public actor QwenOllamaClient {
             let decision = try parseJSON(AgentDecision.self, from: result.content)
             return (decision, result.metrics, display, result.thinking, cleanRaw, observationHeader)
         } catch {
-            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] JSON parse fallback -> retrying once with effort=none")
+            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] JSON parse fallback -> retrying once with preserved reasoning")
+            var retryMessages = messages
+            if !cleanThink.isEmpty {
+                let snippet = cleanThink.count > 2400 ? "…" + String(cleanThink.suffix(2400)) : cleanThink
+                retryMessages.append([
+                    "role": "user",
+                    "content": "Your reasoning for this turn:\n\(snippet)\n\nOutput ONLY ONE valid JSON action object (no extra text, no second JSON object).",
+                ])
+            }
             var retry = try await streamChat(
-                messages: messages,
+                messages: retryMessages,
                 reasoningEffort: "none",
                 thinkingBudget: nil,
-                maxTokens: 280,
+                maxTokens: 320,
                 formatJSON: true,
                 maxThinkingChars: 0,
                 onThinkingUpdate: nil
@@ -491,7 +510,8 @@ public actor QwenOllamaClient {
             let retryRaw = retry.content.replacingOccurrences(of: "\n", with: " ")
             DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] RETRY raw=\(retryRaw)")
             let decision = try parseJSON(AgentDecision.self, from: retry.content)
-            return (decision, retry.metrics, display, retry.thinking, retryRaw, observationHeader)
+            let finalThinking = result.thinking.isEmpty ? retry.thinking : result.thinking
+            return (decision, retry.metrics, display, finalThinking, retryRaw, observationHeader)
         }
     }
 
@@ -549,9 +569,8 @@ public actor QwenOllamaClient {
         }
     }
 
-    /// 1:1 Foveated Zoom Lock-On: locates pinpoint center coordinates inside a native 1:1 `440x440` pixel crop
-    /// centered on the model's rough `(x, y)` estimate! Runs at `effort=none` (~680ms on Cloud) with `found` guard
-    /// so it never degrades an already-accurate click if the label isn't cleanly visible.
+    /// 1:1 Foveated Zoom Lock-On (explicit opt-in via `refine: true` for unlabeled icons/graphics).
+    /// Uses real reasoning (never blind `effort=none` anchor parroting!) with no literal numeric coordinates in the prompt example.
     public func refinePointInCrop(
         targetDescription: String,
         cropBase64: String,
@@ -566,7 +585,7 @@ public actor QwenOllamaClient {
         let messages: [[String: Any]] = [
             [
                 "role": "system",
-                "content": "You locate a UI target inside a \(cropPixelSize)x\(cropPixelSize) px zoomed screenshot crop. Output ONLY valid JSON: {\"found\":true,\"x\":220,\"y\":220} with exact pixel center integers (x in 0..\(cropPixelSize), y in 0..\(cropPixelSize), top-left 0,0). If the target is not clearly visible in this crop, output {\"found\":false,\"x\":0,\"y\":0}.",
+                "content": "You locate a UI target inside a \(cropPixelSize)x\(cropPixelSize) px zoomed screenshot crop. Measure the exact pixel center (x in 0..\(cropPixelSize), y in 0..\(cropPixelSize), top-left 0,0) and respond with ONE JSON object containing keys \"found\" (bool), \"x\" (int), and \"y\" (int). If the target is not clearly visible, set \"found\" to false.",
             ],
             [
                 "role": "user",
@@ -585,9 +604,9 @@ public actor QwenOllamaClient {
         do {
             let result = try await streamChat(
                 messages: messages,
-                reasoningEffort: isCloudBackend ? "none" : "minimal",
-                thinkingBudget: isCloudBackend ? nil : 12,
-                maxTokens: 160,
+                reasoningEffort: isCloudBackend ? "max" : "minimal",
+                thinkingBudget: isCloudBackend ? nil : 24,
+                maxTokens: isCloudBackend ? 1200 : 180,
                 formatJSON: true
             )
             let pt = try parseJSON(PointJSON.self, from: result.content)
@@ -859,22 +878,53 @@ public actor QwenOllamaClient {
     }
 
     /// Adapts an OpenAI `delta.tool_calls` emission (`name` + `arguments` JSON) back into our unified action JSON.
+    /// When a model names the tool `"action"` (generic wrapper), infers the real `AgentActionKind` cleanly from the fields.
     private static func synthesizeJSONFromToolCall(name: String, arguments: String) -> String? {
         let trimmedArgs = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validActions: Set<String> = [
+            "click", "double_click", "right_click", "middle_click", "drag", "hover", "point",
+            "type", "key", "scroll", "window_action", "focus_app", "wait_for_change",
+            "inspect_region", "clear_region", "full_screen", "write_notes",
+            "dismiss_overlays", "annotate", "explain", "wait", "done",
+        ]
         if !trimmedArgs.isEmpty,
            let data = trimmedArgs.data(using: .utf8),
            var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if obj["action"] == nil && !trimmedName.isEmpty {
-                obj["action"] = trimmedName
+            let existingAction = (obj["action"] as? String)?.lowercased()
+            if existingAction == nil || existingAction == "action" {
+                let loweredName = trimmedName.lowercased()
+                if validActions.contains(loweredName) {
+                    obj["action"] = loweredName
+                } else if obj["keys"] != nil || obj["key"] != nil {
+                    obj["action"] = "key"
+                } else if obj["end_x"] != nil || obj["end_y"] != nil {
+                    obj["action"] = "drag"
+                } else if obj["app"] != nil {
+                    obj["action"] = "focus_app"
+                } else if obj["scroll_dir"] != nil || obj["scroll_dy"] != nil || obj["scroll_dx"] != nil {
+                    obj["action"] = "scroll"
+                } else if obj["window_preset"] != nil {
+                    obj["action"] = "window_action"
+                } else if obj["timeout_s"] != nil {
+                    obj["action"] = "wait_for_change"
+                } else if obj["box"] != nil {
+                    obj["action"] = "inspect_region"
+                } else if obj["x"] != nil && obj["y"] != nil {
+                    obj["action"] = (obj["text"] != nil) ? "annotate" : "click"
+                } else if obj["text"] != nil {
+                    obj["action"] = "type"
+                } else if obj["done"] as? Bool == true {
+                    obj["action"] = "done"
+                }
             }
             if let out = try? JSONSerialization.data(withJSONObject: obj),
                let str = String(data: out, encoding: .utf8) {
                 return str
             }
         }
-        if !trimmedName.isEmpty && trimmedArgs.isEmpty {
-            return "{\"action\":\"\(trimmedName)\"}"
+        if !trimmedName.isEmpty && trimmedArgs.isEmpty && validActions.contains(trimmedName.lowercased()) {
+            return "{\"action\":\"\(trimmedName.lowercased())\"}"
         }
         return nil
     }
@@ -897,18 +947,38 @@ public actor QwenOllamaClient {
     }
 
     private func parseJSON<T: Decodable>(_ type: T.Type, from raw: String) throws -> T {
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Balanced JSON object extraction (handles prose + JSON, markdown fences, AND accidental double-JSON!)
+        if T.self != [OverlayPlanItem].self {
+            let candidates = Self.extractBalancedJSONObjects(from: trimmed)
+            var lastError: Error?
+            for candidate in candidates {
+                if let data = candidate.data(using: .utf8) {
+                    do {
+                        return try JSONDecoder().decode(T.self, from: data)
+                    } catch {
+                        lastError = error
+                    }
+                }
+            }
+            if let err = lastError {
+                throw NSError(
+                    domain: "Helldive.Parse",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "JSON parse failed: \(err.localizedDescription) | raw: \(trimmed.prefix(160))"]
+                )
+            }
+        }
+
+        var cleaned = trimmed
         if cleaned.hasPrefix("```") {
             let lines = cleaned.components(separatedBy: .newlines)
             cleaned = lines.dropFirst().dropLast(lines.last?.hasPrefix("```") == true ? 1 : 0).joined(separator: "\n")
         }
-
-        if let startObj = cleaned.firstIndex(of: "{"), let endObj = cleaned.lastIndex(of: "}"), T.self != [OverlayPlanItem].self {
-            cleaned = String(cleaned[startObj...endObj])
-        } else if let startArr = cleaned.firstIndex(of: "["), let endArr = cleaned.lastIndex(of: "]") {
+        if let startArr = cleaned.firstIndex(of: "["), let endArr = cleaned.lastIndex(of: "]") {
             cleaned = String(cleaned[startArr...endArr])
         }
-
         guard let data = cleaned.data(using: .utf8) else {
             throw NSError(domain: "Helldive.Parse", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid UTF-8 JSON"])
         }
@@ -921,5 +991,45 @@ public actor QwenOllamaClient {
                 userInfo: [NSLocalizedDescriptionKey: "JSON parse failed: \(error.localizedDescription) | raw: \(cleaned.prefix(160))"]
             )
         }
+    }
+
+    /// Extracts every top-level balanced `{...}` JSON substring, respecting string quotes and backslash escapes.
+    private static func extractBalancedJSONObjects(from text: String) -> [String] {
+        var results: [String] = []
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var startIdx: String.Index?
+
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    if depth == 0 { startIdx = idx }
+                    depth += 1
+                } else if ch == "}" {
+                    if depth > 0 {
+                        depth -= 1
+                        if depth == 0, let s = startIdx {
+                            results.append(String(text[s...idx]))
+                            startIdx = nil
+                        }
+                    }
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return results
     }
 }

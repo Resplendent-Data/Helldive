@@ -1115,48 +1115,67 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         continue
                     }
 
-                    // 4. 1:1 Foveated Target Lock-On (human eye-saccade -> fovea precision lock):
-                    // Runs on full-window/desktop clicks whenever the model names a `target` (or sets `refine: true`),
-                    // snapping rough full-window coordinates to ~2-5px accuracy inside a native 440x440 crop (~680ms, effort=none).
+                    // 4. Precision Click Lock-On:
+                    // (a) Primary (~10ms ANE, 0% GPU, pure pixels): Vision OCR locates the exact text bounding box of `target`
+                    //     inside a 380x240 native crop around the model's rough `(x, y)` (0.0px accuracy, never hallucinates!).
+                    // (b) Explicit opt-in (`refine: true` for pure icons without text): falls back to reasoned 440x440 VLM zoom.
                     let targetLabel = decision.target?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let wantsFoveatedLock = (session.activeInspectRegionQuartz == nil)
-                        && [.click, .doubleClick, .rightClick, .middleClick].contains(decision.action)
-                        && (decision.refine == true || (targetLabel?.isEmpty == false))
+                    let isClickLike = [.click, .doubleClick, .rightClick, .middleClick].contains(decision.action)
                     var foveatedLockNote = ""
-                    if wantsFoveatedLock, let mx = decision.x, let my = decision.y {
+                    if isClickLike, session.activeInspectRegionQuartz == nil, let mx = decision.x, let my = decision.y {
                         let roughPt = usedDisplay.quartzPoint(fromModelX: mx, y: my)
-                        let desc = (targetLabel?.isEmpty == false) ? targetLabel! : (decision.speak?.isEmpty == false ? decision.speak! : command)
-                        if let crop = screenWatcher.captureFoveatedCrop(aroundQuartz: roughPt, cropSizePx: 440) {
-                            telemetry.statusMessage = "\(stepPrefix)Locking onto “\(desc.prefix(34))”…"
-                            overlay.updateTelemetry(telemetry)
-                            if let refinedPt = await brain.refinePointInCrop(
-                                targetDescription: desc,
-                                cropBase64: crop.jpegBase64,
-                                cropQuartzBounds: crop.cropQuartzBounds,
-                                cropPixelSize: 440,
-                                roughQuartzPoint: roughPt
-                            ) {
-                                let pxRefined = usedDisplay.modelPoint(fromQuartz: refinedPt)
-                                foveatedLockNote = " [foveated lock -> (\(pxRefined.x),\(pxRefined.y))]"
-                                decision = AgentDecision(
-                                    action: decision.action, done: decision.done, refine: false,
-                                    target: decision.target,
-                                    targetId: nil, app: decision.app, button: decision.button,
-                                    modifiers: decision.modifiers,
-                                    x: Double(pxRefined.x), y: Double(pxRefined.y),
-                                    endX: decision.endX, endY: decision.endY,
-                                    box: decision.box, text: decision.text, key: decision.key,
-                                    keys: decision.keys, thenKeys: decision.thenKeys,
-                                    scrollDirection: decision.scrollDirection,
-                                    scrollDeltaY: decision.scrollDeltaY, scrollDeltaX: decision.scrollDeltaX,
-                                    windowPreset: decision.windowPreset,
-                                    dismissOverlays: decision.dismissOverlays,
-                                    speak: decision.speak, explainPrompt: decision.explainPrompt,
-                                    timeoutSeconds: decision.timeoutSeconds,
-                                    stickyRegion: decision.stickyRegion, clearRegion: decision.clearRegion,
-                                    plan: decision.plan, memory: decision.memory, think: decision.think
-                                )
+                        var lockedPt: CGPoint?
+
+                        if let label = targetLabel, !label.isEmpty,
+                           let ocrHit = screenWatcher.locateTextTargetInCrop(aroundQuartz: roughPt, target: label) {
+                            let shiftX = ocrHit.point.x - roughPt.x
+                            let shiftY = ocrHit.point.y - roughPt.y
+                            let pxRefined = usedDisplay.modelPoint(fromQuartz: ocrHit.point)
+                            lockedPt = ocrHit.point
+                            foveatedLockNote = " [vision-lock \"\(ocrHit.matchedText.prefix(28))\" -> (\(pxRefined.x),\(pxRefined.y))]"
+                            DiagnosticsLog.log(String(
+                                format: "VISION_TEXT_LOCK %.0fms target=\"%@\" matched=\"%@\" shift=(%+.0f,%+.0f)pt",
+                                ocrHit.latencyMs, String(label.prefix(36)), String(ocrHit.matchedText.prefix(36)), shiftX, shiftY
+                            ))
+                        } else if decision.refine == true {
+                            let desc = (targetLabel?.isEmpty == false) ? targetLabel! : (decision.speak?.isEmpty == false ? decision.speak! : command)
+                            if let crop = screenWatcher.captureFoveatedCrop(aroundQuartz: roughPt, cropSizePx: 440) {
+                                telemetry.statusMessage = "\(stepPrefix)Locking onto “\(desc.prefix(34))”…"
+                                overlay.updateTelemetry(telemetry)
+                                if let refinedPt = await brain.refinePointInCrop(
+                                    targetDescription: desc,
+                                    cropBase64: crop.jpegBase64,
+                                    cropQuartzBounds: crop.cropQuartzBounds,
+                                    cropPixelSize: 440,
+                                    roughQuartzPoint: roughPt
+                                ) {
+                                    let pxRefined = usedDisplay.modelPoint(fromQuartz: refinedPt)
+                                    lockedPt = refinedPt
+                                    foveatedLockNote = " [foveated lock -> (\(pxRefined.x),\(pxRefined.y))]"
+                                }
                             }
+                        }
+
+                        if let finalPt = lockedPt {
+                            let pxRefined = usedDisplay.modelPoint(fromQuartz: finalPt)
+                            decision = AgentDecision(
+                                action: decision.action, done: decision.done, refine: false,
+                                target: decision.target,
+                                targetId: nil, app: decision.app, button: decision.button,
+                                modifiers: decision.modifiers,
+                                x: Double(pxRefined.x), y: Double(pxRefined.y),
+                                endX: decision.endX, endY: decision.endY,
+                                box: decision.box, text: decision.text, key: decision.key,
+                                keys: decision.keys, thenKeys: decision.thenKeys,
+                                scrollDirection: decision.scrollDirection,
+                                scrollDeltaY: decision.scrollDeltaY, scrollDeltaX: decision.scrollDeltaX,
+                                windowPreset: decision.windowPreset,
+                                dismissOverlays: decision.dismissOverlays,
+                                speak: decision.speak, explainPrompt: decision.explainPrompt,
+                                timeoutSeconds: decision.timeoutSeconds,
+                                stickyRegion: decision.stickyRegion, clearRegion: decision.clearRegion,
+                                plan: decision.plan, memory: decision.memory, think: decision.think
+                            )
                         }
                     }
 

@@ -24,6 +24,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
     private var _accumulatedHumanMove: CGFloat = 0
     private var _lastPhysicalMousePos: CGPoint?
     private var _lastEscapePressTime: CFAbsoluteTime = 0
+    private var _suppressWarpUntil: CFAbsoluteTime = 0
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -262,6 +263,9 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                 }
             case .mouseMoved:
                 if acting {
+                    if CFAbsoluteTimeGetCurrent() < _suppressWarpUntil {
+                        break
+                    }
                     let loc = event.location
                     if let prev = _lastPhysicalMousePos {
                         let dist = hypot(loc.x - prev.x, loc.y - prev.y)
@@ -592,8 +596,21 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         return flags
     }
 
+    private func restoreUserMouseCursor(to origin: CGPoint?) {
+        guard let origin, !isAbortRequested else { return }
+        usleep(22_000)
+        guard !isAbortRequested else { return }
+        stateLock.lock()
+        _suppressWarpUntil = CFAbsoluteTimeGetCurrent() + 0.09
+        _lastPhysicalMousePos = origin
+        _accumulatedHumanMove = 0
+        stateLock.unlock()
+        CGWarpMouseCursorPosition(origin)
+    }
+
     private func postMouseClick(at point: CGPoint, kind: AgentActionKind, modifiers: CGEventFlags = []) {
         guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+        let savedUserMouse = CGEvent(source: nil)?.location
 
         if let move = tag(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)) {
             move.flags = modifiers
@@ -629,12 +646,15 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                 }
             }
         }
+        // Immediately restore the user's real macOS pointer so Helldive doesn't leave it stranded across the screen!
+        restoreUserMouseCursor(to: savedUserMouse)
     }
 
     /// Smooth multi-step mouse drag (supports left, right, and middle mouse + modifiers for 3D apps like Blender!).
     @MainActor
     private func postSmoothDrag(from start: CGPoint, to end: CGPoint, buttonName: String, modifiers: CGEventFlags) async -> Bool {
         guard let src = CGEventSource(stateID: .hidSystemState) else { return false }
+        let savedUserMouse = CGEvent(source: nil)?.location
 
         let downType: CGEventType
         let dragType: CGEventType
@@ -684,6 +704,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             up.flags = modifiers
             up.post(tap: .cghidEventTap)
         }
+        restoreUserMouseCursor(to: savedUserMouse)
         return true
     }
 
@@ -831,6 +852,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
 
     private func postScroll(at point: CGPoint?, deltaY: Int32, deltaX: Int32 = 0) {
         guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+        let savedUserMouse = CGEvent(source: nil)?.location
         if let pt = point,
            let move = tag(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)) {
             move.post(tap: .cghidEventTap)
@@ -845,6 +867,9 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                 scroll.post(tap: .cghidEventTap)
                 usleep(14_000)
             }
+        }
+        if point != nil {
+            restoreUserMouseCursor(to: savedUserMouse)
         }
     }
 
