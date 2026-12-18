@@ -40,11 +40,27 @@ private final class KeyablePanel: NSPanel {
     }
 }
 
+private enum TETheme {
+    static let chassis = Color(red: 0.949, green: 0.945, blue: 0.925)       // #F2F1EC
+    static let surfaceRaised = Color(red: 0.965, green: 0.961, blue: 0.945) // #F6F5F1
+    static let well = Color(red: 0.898, green: 0.890, blue: 0.859)          // #E5E3DB
+    static let wellDeep = Color(red: 0.855, green: 0.847, blue: 0.816)      // #DAD8D0
+    static let ink = Color(red: 0.110, green: 0.110, blue: 0.102)           // #1C1C1A
+    static let inkMuted = Color(red: 0.420, green: 0.416, blue: 0.392)      // #6B6A64
+    static let orange = Color(red: 1.000, green: 0.310, blue: 0.000)        // #FF4F00
+    static let orangeDeep = Color(red: 0.800, green: 0.235, blue: 0.000)    // #CC3C00
+    static let ledGreen = Color(red: 0.122, green: 0.659, blue: 0.400)      // #1FA866
+    static let ledRed = Color(red: 0.898, green: 0.180, blue: 0.180)        // #E52E2E
+    static let ledOchre = Color(red: 0.898, green: 0.584, blue: 0.000)      // #E59500
+}
+
 @MainActor
 private final class CommandBarModel: ObservableObject {
     @Published var text: String = ""
+    @Published var voiceActive: Bool = false
     @Published var dryRun: Bool = false
     @Published var showMask: Bool = false
+    @Published var brainLabel: String = "CLOUD · DEEPSEEK"
     @Published var focusRequestID: Int = 0
 }
 
@@ -90,13 +106,13 @@ private struct FocusableCommandField: NSViewRepresentable {
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 16.5, weight: .regular)
-        field.textColor = .white
+        field.font = NSFont.systemFont(ofSize: 15.0, weight: .regular)
+        field.textColor = NSColor(calibratedRed: 0.110, green: 0.110, blue: 0.102, alpha: 1.0)
         field.placeholderAttributedString = NSAttributedString(
-            string: "Tell Helldive what to do… (e.g. “point at search”, “click Export”)",
+            string: "Type an instruction or press ⌥⇧V to talk…",
             attributes: [
-                .foregroundColor: NSColor.white.withAlphaComponent(0.36),
-                .font: NSFont.systemFont(ofSize: 16.0, weight: .regular),
+                .foregroundColor: NSColor(calibratedRed: 0.420, green: 0.416, blue: 0.392, alpha: 0.62),
+                .font: NSFont.systemFont(ofSize: 14.5, weight: .regular),
             ]
         )
         field.delegate = context.coordinator
@@ -123,42 +139,102 @@ private struct FocusableCommandField: NSViewRepresentable {
     }
 }
 
-private struct VisualEffectBlur: NSViewRepresentable {
-    let material: NSVisualEffectView.Material
-    let blendingMode: NSVisualEffectView.BlendingMode
+/// Tactile Teenage Engineering neumorphic hardware switch key (sinks inward + lights LED when active).
+private struct TEHardwareKey: View {
+    let label: String
+    let isActive: Bool
+    let ledColor: Color
+    let action: () -> Void
 
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
-        view.blendingMode = blendingMode
-        view.state = .active
-        return view
-    }
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                // Recessed LED pip
+                ZStack {
+                    Circle()
+                        .fill(TETheme.wellDeep)
+                        .frame(width: 8, height: 8)
+                    Circle()
+                        .fill(isActive ? ledColor : TETheme.ink.opacity(0.20))
+                        .frame(width: 5.5, height: 5.5)
+                }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
+                Text(label)
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .tracking(0.6)
+                    .foregroundStyle(isActive ? TETheme.ink : TETheme.inkMuted)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isActive ? TETheme.well : TETheme.surfaceRaised)
+                    .shadow(
+                        color: isActive ? .clear : Color.white.opacity(0.90),
+                        radius: 1.5, x: -1, y: -1
+                    )
+                    .shadow(
+                        color: isActive ? .clear : Color.black.opacity(0.11),
+                        radius: 2.5, x: 0, y: 2
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        isActive ? ledColor.opacity(0.45) : TETheme.ink.opacity(0.11),
+                        lineWidth: 1
+                    )
+            )
+            .offset(y: isActive ? 0.8 : 0)
+        }
+        .buttonStyle(.plain)
     }
 }
 
-private struct KeycapHint: View {
+/// Recessed industrial keycap legend hint.
+private struct TEKeycapLegend: View {
     let key: String
     let label: String
 
     var body: some View {
         HStack(spacing: 4) {
             Text(key)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.72))
+                .font(.system(size: 9.2, weight: .bold, design: .monospaced))
+                .foregroundStyle(TETheme.ink.opacity(0.76))
                 .padding(.horizontal, 5)
-                .padding(.vertical, 2)
+                .padding(.vertical, 2.5)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(.white.opacity(0.10))
+                        .fill(TETheme.well)
                 )
-            Text(label)
-                .font(.system(size: 10.5, weight: .regular))
-                .foregroundStyle(.white.opacity(0.45))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(TETheme.ink.opacity(0.10), lineWidth: 0.75)
+                )
+            Text(label.uppercased())
+                .font(.system(size: 8.8, weight: .medium, design: .monospaced))
+                .tracking(0.4)
+                .foregroundStyle(TETheme.inkMuted.opacity(0.82))
+        }
+    }
+}
+
+/// Subtle speaker-grille dot array motif inspired by Teenage Engineering hardware chassis.
+private struct TEDotGrille: View {
+    let columns: Int
+    let rows: Int
+
+    var body: some View {
+        VStack(spacing: 2.8) {
+            ForEach(0..<rows, id: \.self) { _ in
+                HStack(spacing: 3.2) {
+                    ForEach(0..<columns, id: \.self) { _ in
+                        Circle()
+                            .fill(TETheme.ink.opacity(0.18))
+                            .frame(width: 2.0, height: 2.0)
+                    }
+                }
+            }
         }
     }
 }
@@ -167,6 +243,7 @@ private struct CommandBarView: View {
     @ObservedObject var model: CommandBarModel
     let onSubmit: () -> Void
     let onCancel: () -> Void
+    let onToggleVoice: () -> Void
     let onToggleDryRun: (Bool) -> Void
     let onToggleMask: (Bool) -> Void
     let onClearOverlays: () -> Void
@@ -177,210 +254,194 @@ private struct CommandBarView: View {
 
     var body: some View {
         ZStack {
-            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
-                .overlay(Color(red: 0.05, green: 0.07, blue: 0.11).opacity(0.74))
+            // Matte warm off-white hardware chassis
+            TETheme.chassis
 
             VStack(spacing: 0) {
-                // Top input row
-                HStack(spacing: 12) {
-                    // Glowing cyan orb matching the AI cursor
+                // Micro industrial header strip
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(TETheme.orange)
+                        .frame(width: 6.5, height: 6.5)
+
+                    Text("HELLDIVE // CMD-01")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .tracking(1.1)
+                        .foregroundStyle(TETheme.inkMuted)
+
+                    TEDotGrille(columns: 5, rows: 2)
+                        .padding(.leading, 4)
+
+                    Spacer()
+
+                    Text(model.brainLabel)
+                        .font(.system(size: 9.0, weight: .bold, design: .monospaced))
+                        .tracking(0.6)
+                        .foregroundStyle(TETheme.inkMuted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(TETheme.well)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(TETheme.ink.opacity(0.08), lineWidth: 0.75)
+                        )
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 7)
+
+                // Recessed neumorphic input well + chunky International Orange RUN keycap
+                HStack(spacing: 10) {
                     ZStack {
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        Color(red: 0.42, green: 0.88, blue: 1.0),
-                                        Color(red: 0.14, green: 0.54, blue: 0.96),
-                                    ],
-                                    center: .center,
-                                    startRadius: 1,
-                                    endRadius: 10
-                                )
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(TETheme.well)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .stroke(Color.black.opacity(0.13), lineWidth: 1.1)
+                                    .blur(radius: 1.0)
+                                    .offset(x: 0.5, y: 1.0)
+                                    .mask(RoundedRectangle(cornerRadius: 9, style: .continuous))
                             )
-                            .frame(width: 14, height: 14)
-                            .shadow(color: Color(red: 0.20, green: 0.78, blue: 1.0).opacity(0.75), radius: 6)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.75), lineWidth: 0.8)
+                            )
+
+                        FocusableCommandField(
+                            text: $model.text,
+                            focusRequestID: model.focusRequestID,
+                            onSubmit: onSubmit,
+                            onCancel: onCancel
+                        )
+                        .padding(.horizontal, 12)
+                        .frame(height: 24)
                     }
-                    .frame(width: 22, height: 22)
+                    .frame(height: 38)
 
-                    FocusableCommandField(
-                        text: $model.text,
-                        focusRequestID: model.focusRequestID,
-                        onSubmit: onSubmit,
-                        onCancel: onCancel
-                    )
-                    .frame(height: 26)
-
+                    // Chunky International Signal Orange tactile keycap
                     Button(action: onSubmit) {
                         HStack(spacing: 4) {
-                            Text("Run")
-                                .font(.system(size: 12, weight: .semibold))
+                            Text("RUN")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .tracking(0.8)
                             Text("↵")
-                                .font(.system(size: 12, weight: .bold))
+                                .font(.system(size: 11.5, weight: .bold))
                         }
-                        .foregroundStyle(hasInput ? Color.black.opacity(0.92) : Color.white.opacity(0.35))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .foregroundStyle(hasInput ? Color.white : TETheme.inkMuted.opacity(0.65))
+                        .frame(width: 68, height: 36)
                         .background(
-                            Capsule(style: .continuous)
-                                .fill(
-                                    hasInput
-                                        ? Color(red: 0.30, green: 0.84, blue: 1.0)
-                                        : Color.white.opacity(0.08)
-                                )
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(hasInput ? TETheme.orangeDeep : TETheme.wellDeep)
+                                    .offset(y: 2)
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(hasInput ? TETheme.orange : TETheme.surfaceRaised)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(
+                                                hasInput ? Color.white.opacity(0.28) : TETheme.ink.opacity(0.10),
+                                                lineWidth: 1
+                                            )
+                                    )
+                            }
                         )
+                        .shadow(color: Color.black.opacity(hasInput ? 0.16 : 0.06), radius: 3, x: 0, y: 2)
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasInput)
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 15)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
 
-                Rectangle()
-                    .fill(.white.opacity(0.08))
-                    .frame(height: 1)
+                // Machined horizontal seam (dark groove + white highlight edge)
+                VStack(spacing: 0) {
+                    Rectangle().fill(TETheme.ink.opacity(0.10)).frame(height: 0.75)
+                    Rectangle().fill(Color.white.opacity(0.75)).frame(height: 0.75)
+                }
 
-                // Clean bottom toolbar
-                HStack(spacing: 10) {
-                    // Sleek Dry-Run pill toggle
-                    Button {
-                        model.dryRun.toggle()
-                        onToggleDryRun(model.dryRun)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(
-                                    model.dryRun
-                                        ? Color(red: 1.0, green: 0.76, blue: 0.24)
-                                        : Color.white.opacity(0.28)
-                                )
-                                .frame(width: 7, height: 7)
-                            Text(model.dryRun ? "Dry-Run ON" : "Dry-Run")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(
-                                    model.dryRun
-                                        ? Color(red: 1.0, green: 0.84, blue: 0.42)
-                                        : Color.white.opacity(0.62)
-                                )
+                // Bottom tactile hardware switch deck
+                HStack(spacing: 8) {
+                    TEHardwareKey(
+                        label: model.voiceActive ? "MIC ON" : "MIC",
+                        isActive: model.voiceActive,
+                        ledColor: TETheme.ledGreen,
+                        action: onToggleVoice
+                    )
+
+                    TEHardwareKey(
+                        label: "DRY",
+                        isActive: model.dryRun,
+                        ledColor: TETheme.ledOchre,
+                        action: {
+                            model.dryRun.toggle()
+                            onToggleDryRun(model.dryRun)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(
-                                    model.dryRun
-                                        ? Color(red: 1.0, green: 0.72, blue: 0.16).opacity(0.16)
-                                        : Color.white.opacity(0.06)
-                                )
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(
-                                    model.dryRun
-                                        ? Color(red: 1.0, green: 0.76, blue: 0.24).opacity(0.45)
-                                        : Color.white.opacity(0.09),
-                                    lineWidth: 1
-                                )
-                        )
-                    }
-                    .buttonStyle(.plain)
+                    )
 
-                    // Debug Cost Mask pill toggle
-                    Button {
-                        model.showMask.toggle()
-                        onToggleMask(model.showMask)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(
-                                    model.showMask
-                                        ? Color(red: 0.30, green: 0.90, blue: 0.58)
-                                        : Color.white.opacity(0.28)
-                                )
-                                .frame(width: 7, height: 7)
-                            Text(model.showMask ? "Mask ON" : "Mask")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(
-                                    model.showMask
-                                        ? Color(red: 0.48, green: 0.96, blue: 0.72)
-                                        : Color.white.opacity(0.62)
-                                )
+                    TEHardwareKey(
+                        label: "MASK",
+                        isActive: model.showMask,
+                        ledColor: TETheme.orange,
+                        action: {
+                            model.showMask.toggle()
+                            onToggleMask(model.showMask)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(
-                                    model.showMask
-                                        ? Color(red: 0.24, green: 0.86, blue: 0.54).opacity(0.16)
-                                        : Color.white.opacity(0.06)
-                                )
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(
-                                    model.showMask
-                                        ? Color(red: 0.32, green: 0.90, blue: 0.58).opacity(0.45)
-                                        : Color.white.opacity(0.09),
-                                    lineWidth: 1
-                                )
-                        )
-                    }
-                    .buttonStyle(.plain)
+                    )
 
-                    // Clear overlays pill
+                    // Momentary clear switch
                     Button(action: onClearOverlays) {
-                        Text("Clear")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.62))
+                        Text("CLR")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .tracking(0.6)
+                            .foregroundStyle(TETheme.inkMuted)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 6)
                             .background(
-                                Capsule(style: .continuous)
-                                    .fill(.white.opacity(0.06))
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(TETheme.surfaceRaised)
+                                    .shadow(color: Color.white.opacity(0.90), radius: 1.5, x: -1, y: -1)
+                                    .shadow(color: Color.black.opacity(0.10), radius: 2.0, x: 0, y: 1.5)
                             )
                             .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(.white.opacity(0.09), lineWidth: 1)
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(TETheme.ink.opacity(0.11), lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
 
-                    HStack(spacing: 12) {
-                        KeycapHint(key: "esc", label: "close")
-                        KeycapHint(key: "esc×2", label: "stop")
-                        KeycapHint(key: "mouse", label: "takeover")
+                    HStack(spacing: 10) {
+                        TEKeycapLegend(key: "⌥⇧V", label: "voice")
+                        TEKeycapLegend(key: "ESC×2", label: "stop")
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.35, green: 0.84, blue: 1.0).opacity(0.55),
-                            Color.white.opacity(0.14),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.0
-                )
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.2)
+                .padding(0.8)
         )
-        .frame(width: 640, height: 104)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(TETheme.ink.opacity(0.15), lineWidth: 1.0)
+        )
+        .frame(width: 660, height: 128)
     }
 }
 
-/// Floating Spotlight-style command bar (toggled with Option+Space) for Experiment 1 testing
-/// before the live voice daemon is wired in Experiment 3.
+/// Floating Teenage Engineering hardware Command Deck (toggled with Option+Space).
 @MainActor
 public final class CommandBarController: NSObject, NSWindowDelegate {
     public var onSubmitCommand: ((String) -> Void)?
+    public var onToggleVoiceMode: (() -> Void)?
     public var onToggleDryRun: ((Bool) -> Void)?
     public var onToggleMask: ((Bool) -> Void)?
     public var onClearOverlays: (() -> Void)?
@@ -391,8 +452,8 @@ public final class CommandBarController: NSObject, NSWindowDelegate {
     public var isVisible: Bool { panel.isVisible }
 
     public override init() {
-        let width: CGFloat = 640
-        let height: CGFloat = 104
+        let width: CGFloat = 660
+        let height: CGFloat = 128
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(
             x: screenFrame.midX - width * 0.5,
@@ -425,6 +486,7 @@ public final class CommandBarController: NSObject, NSWindowDelegate {
             model: model,
             onSubmit: { [weak self] in self?.submitCurrentText() },
             onCancel: { [weak self] in self?.hide() },
+            onToggleVoice: { [weak self] in self?.onToggleVoiceMode?() },
             onToggleDryRun: { [weak self] enabled in self?.onToggleDryRun?(enabled) },
             onToggleMask: { [weak self] enabled in self?.onToggleMask?(enabled) },
             onClearOverlays: { [weak self] in self?.onClearOverlays?() }
@@ -461,6 +523,14 @@ public final class CommandBarController: NSObject, NSWindowDelegate {
 
     public func hide() {
         panel.orderOut(nil)
+    }
+
+    public func setVoiceActive(_ active: Bool) {
+        model.voiceActive = active
+    }
+
+    public func setBrainLabel(_ label: String) {
+        model.brainLabel = label
     }
 
     public func setDryRun(_ enabled: Bool) {

@@ -59,7 +59,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             let effortTag = cfg.defaultReasoningEffort ?? "max"
             telemetry.cacheStatus = "CLOUD · \(model) (\(effortTag))"
             telemetry.statusMessage = "Ready (\(model) · \(effortTag)) · ⌥Space type · ⌥⇧V voice"
-            brainModeMenuItem?.title = "Brain: Cloud (\(model) · \(effortTag)) — Switch to Local oMLX"
+            brainModeMenuItem?.title = "Brain: Cloud (\(model) · \(effortTag)) - Switch to Local oMLX"
+            commandBar.setBrainLabel("CLOUD · \(effortTag.uppercased())")
             overlay.updateTelemetry(telemetry)
             return
         }
@@ -70,7 +71,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             model: "Inkling-2-Mini-oQ4e-mtp",
             isCloud: false
         )
-        brainModeMenuItem?.title = "Brain: Local (Inkling-2-Mini) — Switch to Cloud"
+        brainModeMenuItem?.title = "Brain: Local (Inkling-2-Mini) - Switch to Cloud"
+        commandBar.setBrainLabel("LOCAL · INKLING")
         await omlxServer.startIfNeeded { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -228,6 +230,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         commandBar.onSubmitCommand = { [weak self] cmd in
             self?.handleUserCommand(cmd)
         }
+        commandBar.onToggleVoiceMode = { [weak self] in
+            self?.toggleVoiceMode()
+        }
         commandBar.onToggleDryRun = { [weak self] enabled in
             self?.setDryRun(enabled)
         }
@@ -256,6 +261,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             case .off:
                 self.isVoiceModeEnabled = false
                 self.voiceModeMenuItem?.state = .off
+                self.commandBar.setVoiceActive(false)
                 self.telemetry.voiceActive = false
                 self.telemetry.voiceListening = false
                 self.telemetry.voiceTranscript = ""
@@ -263,12 +269,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.telemetry.statusMessage = "Voice off · ⌥Space type · ⌥⇧V voice"
                 }
             case .loadingModels:
+                self.commandBar.setVoiceActive(true)
                 self.telemetry.voiceActive = true
                 self.telemetry.voiceListening = false
                 self.telemetry.statusMessage = message
             case .ready:
                 self.isVoiceModeEnabled = true
                 self.voiceModeMenuItem?.state = .on
+                self.commandBar.setVoiceActive(true)
                 self.telemetry.voiceActive = true
                 self.telemetry.voiceListening = false
                 self.telemetry.voiceTranscript = ""
@@ -287,6 +295,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             case .error:
                 self.isVoiceModeEnabled = false
                 self.voiceModeMenuItem?.state = .off
+                self.commandBar.setVoiceActive(false)
                 self.telemetry.voiceActive = false
                 self.telemetry.voiceListening = false
                 self.telemetry.voiceTranscript = ""
@@ -518,6 +527,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             voiceEngine.stop()
             isVoiceModeEnabled = false
             voiceModeMenuItem?.state = .off
+            commandBar.setVoiceActive(false)
             telemetry.voiceActive = false
             telemetry.voiceListening = false
             telemetry.voiceTranscript = ""
@@ -528,6 +538,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             isVoiceModeEnabled = true
             voiceModeMenuItem?.state = .on
+            commandBar.setVoiceActive(true)
             telemetry.voiceActive = true
             telemetry.statusMessage = "Starting silent continuous listening (ANE)…"
             overlay.updateTelemetry(telemetry)
