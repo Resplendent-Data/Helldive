@@ -123,8 +123,8 @@ public final class OverlayCanvasView: NSView {
     private var lastDynamicDirtyRect: CGRect = .zero
 
     private var hudDirtyRect: CGRect {
-        let w = min(bounds.width, 1360)
-        return CGRect(x: (bounds.width - w) * 0.5, y: 12, width: w, height: 86)
+        let w = min(bounds.width, 540)
+        return CGRect(x: (bounds.width - w) * 0.5, y: 14, width: w, height: 108)
     }
 
     private static let cardWidth: CGFloat = 316
@@ -1248,7 +1248,7 @@ public final class OverlayCanvasView: NSView {
 
         var tagX = min(max(rect.midX - tagW * 0.5, 16.0), max(16.0, bounds.width - tagW - 16.0))
         var tagY = rect.minY - tagH - 8.0
-        if tagY < 82.0 {
+        if tagY < 108.0 {
             tagY = min(rect.maxY + 8.0, bounds.height - tagH - 16.0)
         }
         if tagX + tagW > bounds.width - 12.0 {
@@ -1668,8 +1668,9 @@ public final class OverlayCanvasView: NSView {
         }
     }
 
-    /// Top-center matte off-white Teenage Engineering hardware status strip with recessed LED socket,
-    /// uppercase monospace mode tag, hairline divider, dark charcoal copy, and subtle 3x2 grille dots.
+    /// Fixed-size floating Helldive hardware pill at top-center (constant 172x30 pt, never resizes)
+    /// paired with a separate fixed-width (460x30 pt) content readout tray directly underneath for
+    /// thoughts, status, countdown timers, and live voice transcription.
     private func drawTelemetryPill(in ctx: CGContext) {
         let isVoiceSpeakingNow = telemetry.voiceListening
         let isActiveWork: Bool
@@ -1696,7 +1697,7 @@ public final class OverlayCanvasView: NSView {
                 isActiveWork = true
             case .paused, .humanOverride, .aborted:
                 ledColor = TEPalette.ledCaution
-                modeCode = "HOLD"
+                modeCode = "HLD"
                 isActiveWork = false
             case .error:
                 ledColor = TEPalette.ledRecord
@@ -1705,91 +1706,49 @@ public final class OverlayCanvasView: NSView {
             }
         }
 
-        var primaryText: String
-        if isVoiceSpeakingNow {
-            if !telemetry.voiceTranscript.isEmpty {
-                primaryText = "“\(telemetry.voiceTranscript.suffix(74))”"
-            } else {
-                primaryText = "Listening…"
-            }
-        } else if !telemetry.statusMessage.isEmpty {
-            primaryText = telemetry.statusMessage
-        } else {
-            primaryText = telemetry.voiceActive ? "Listening · just talk" : "Ready · ⌥Space type · ⌥⇧V voice"
-        }
-        if telemetry.dryRunMode {
-            primaryText = "[DRY] " + primaryText
-        }
-
-        if showDebugMask {
-            var dbg: [String] = [telemetry.cacheStatus]
-            if telemetry.lastOCRCount > 0 { dbg.append("OCR:\(telemetry.lastOCRCount)") }
-            if let s1 = telemetry.lastSys1 {
-                dbg.append(String(format: "LLM:%.0fms", s1.totalMs))
-            }
-            primaryText += "  |  " + dbg.joined(separator: " · ")
-        }
-
-        let tagAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 9.8, weight: .bold),
-            .foregroundColor: (isVoiceSpeakingNow || isActiveWork) ? ledColor : TEPalette.inkMuted,
-            .kern: 0.7,
-        ]
-        let textAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: isActiveWork ? 12.5 : 12.0, weight: isActiveWork ? .medium : .regular),
-            .foregroundColor: TEPalette.inkPrimary.withAlphaComponent(isActiveWork ? 0.96 : 0.86),
-        ]
-
-        let nsTag = modeCode as NSString
-        let tagSize = nsTag.size(withAttributes: tagAttrs)
-        let nsText = primaryText as NSString
-        let textSize = nsText.size(withAttributes: textAttrs)
-
-        let leftSectionW: CGFloat = 12 + 14 + 8 + tagSize.width + 10 + 1 + 10
-        let rightSectionW: CGFloat = 24
-        let pillW = min(bounds.width - 80, max(190, leftSectionW + textSize.width + rightSectionW))
-        let pillH: CGFloat = isActiveWork ? 34 : 30
-        let pillRect = CGRect(x: (bounds.width - pillW) * 0.5, y: 34, width: pillW, height: pillH)
-        let cornerR: CGFloat = 10.0
-        let path = CGPath(roundedRect: pillRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+        // MARK: 1. Top Fixed-Size Floating Helldive Pill (ALWAYS 172 x 30 pt — never resizes!)
+        let pillW: CGFloat = 172.0
+        let pillH: CGFloat = 30.0
+        let pillRect = CGRect(x: (bounds.width - pillW) * 0.5, y: 32.0, width: pillW, height: pillH)
+        let cornerR: CGFloat = pillH * 0.5
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
 
         ctx.saveGState()
 
-        // Grounded soft physical shadow (never neon glow)
         ctx.setShadow(
             offset: CGSize(width: 0, height: -4),
-            blur: isActiveWork ? 14 : 10,
+            blur: isActiveWork ? 13 : 9,
             color: TEPalette.dropShadow.withAlphaComponent(isActiveWork ? 0.24 : 0.18).cgColor
         )
-        ctx.addPath(path)
-        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(isActiveWork ? 0.97 : 0.94).cgColor)
+        ctx.addPath(pillPath)
+        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.96).cgColor)
         ctx.fillPath()
 
         // Top-left neumorphic light bevel
         ctx.setShadow(offset: .zero, blur: 0, color: nil)
-        let bevelPath = CGPath(roundedRect: pillRect.insetBy(dx: 0.8, dy: 0.8), cornerWidth: cornerR - 0.8, cornerHeight: cornerR - 0.8, transform: nil)
+        let bevelPath = CGPath(roundedRect: pillRect.insetBy(dx: 0.85, dy: 0.85), cornerWidth: cornerR - 0.85, cornerHeight: cornerR - 0.85, transform: nil)
         ctx.addPath(bevelPath)
         ctx.setStrokeColor(TEPalette.bevelHighlight.cgColor)
         ctx.setLineWidth(1.0)
         ctx.strokePath()
 
-        // Crisp machined outer border (subtle signal accent when active/recording)
-        let borderColor: NSColor
+        // Crisp machined outer border
+        let pillBorderColor: NSColor
         if isVoiceSpeakingNow {
-            borderColor = TEPalette.ledRecord.withAlphaComponent(0.45)
+            pillBorderColor = TEPalette.ledRecord.withAlphaComponent(0.48)
         } else if isActiveWork {
-            borderColor = TEPalette.signalOrange.withAlphaComponent(0.38)
+            pillBorderColor = TEPalette.signalOrange.withAlphaComponent(0.42)
         } else {
-            borderColor = TEPalette.inkPrimary.withAlphaComponent(0.14)
+            pillBorderColor = TEPalette.inkPrimary.withAlphaComponent(0.15)
         }
-        ctx.addPath(path)
-        ctx.setStrokeColor(borderColor.cgColor)
+        ctx.addPath(pillPath)
+        ctx.setStrokeColor(pillBorderColor.cgColor)
         ctx.setLineWidth(1.05)
         ctx.strokePath()
 
-        // Recessed circular hardware LED socket
-        let socketCenter = CGPoint(x: pillRect.minX + 19, y: pillRect.midY)
-        let socketRect = CGRect(x: socketCenter.x - 6.5, y: socketCenter.y - 6.5, width: 13, height: 13)
+        // Recessed circular hardware LED socket on left
+        let socketCenter = CGPoint(x: pillRect.minX + 17.5, y: pillRect.midY)
+        let socketRect = CGRect(x: socketCenter.x - 6.0, y: socketCenter.y - 6.0, width: 12.0, height: 12.0)
         ctx.setFillColor(TEPalette.chassisWell.cgColor)
         ctx.fillEllipse(in: socketRect)
         ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.14).cgColor)
@@ -1797,48 +1756,201 @@ public final class OverlayCanvasView: NSView {
         ctx.strokeEllipse(in: socketRect)
 
         // Crisp matte indicator LED inside socket
-        let ledRect = CGRect(x: socketCenter.x - 3.6, y: socketCenter.y - 3.6, width: 7.2, height: 7.2)
+        let ledRect = CGRect(x: socketCenter.x - 3.3, y: socketCenter.y - 3.3, width: 6.6, height: 6.6)
         ctx.setFillColor(ledColor.cgColor)
         ctx.fillEllipse(in: ledRect)
-        // Tiny specular highlight dot on LED lens
         ctx.setFillColor(NSColor.white.withAlphaComponent(0.55).cgColor)
-        ctx.fillEllipse(in: CGRect(x: socketCenter.x - 1.8, y: socketCenter.y - 2.0, width: 1.8, height: 1.8))
+        ctx.fillEllipse(in: CGRect(x: socketCenter.x - 1.6, y: socketCenter.y - 1.8, width: 1.7, height: 1.7))
 
-        // Uppercase monospace mode tag
-        let tagX = socketRect.maxX + 8
-        nsTag.draw(
-            at: CGPoint(x: tagX, y: pillRect.midY - tagSize.height * 0.5 + 0.5),
-            withAttributes: tagAttrs
+        // Helldive brand wordmark (fixed position & width)
+        let brandAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.8, weight: .bold),
+            .foregroundColor: TEPalette.inkPrimary.withAlphaComponent(0.92),
+            .kern: 1.1,
+        ]
+        let nsBrand = "HELLDIVE" as NSString
+        let brandSize = nsBrand.size(withAttributes: brandAttrs)
+        let brandX = socketRect.maxX + 8.5
+        nsBrand.draw(
+            at: CGPoint(x: brandX, y: pillRect.midY - brandSize.height * 0.5 + 0.4),
+            withAttributes: brandAttrs
         )
 
-        // Machined vertical hairline divider
-        let divX = tagX + tagSize.width + 9
+        // Vertical hairline divider
+        let divX = pillRect.maxX - 54.0
         ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.12).cgColor)
         ctx.setLineWidth(1.0)
         ctx.beginPath()
-        ctx.move(to: CGPoint(x: divX, y: pillRect.minY + 7))
-        ctx.addLine(to: CGPoint(x: divX, y: pillRect.maxY - 7))
+        ctx.move(to: CGPoint(x: divX, y: pillRect.minY + 7.5))
+        ctx.addLine(to: CGPoint(x: divX, y: pillRect.maxY - 7.5))
         ctx.strokePath()
 
-        // Primary readable status or live transcript
-        let textX = divX + 10
-        let maxTextW = max(40, pillRect.maxX - textX - rightSectionW)
-        nsText.draw(
-            in: CGRect(x: textX, y: pillRect.midY - textSize.height * 0.5, width: maxTextW, height: textSize.height + 2),
-            withAttributes: textAttrs
+        // Fixed 3-character uppercase monospace mode code
+        let modeAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.2, weight: .bold),
+            .foregroundColor: (isVoiceSpeakingNow || isActiveWork || telemetry.mode == .error) ? ledColor : TEPalette.inkMuted,
+            .kern: 0.6,
+        ]
+        let nsMode = modeCode as NSString
+        let modeSize = nsMode.size(withAttributes: modeAttrs)
+        nsMode.draw(
+            at: CGPoint(x: divX + 8.0, y: pillRect.midY - modeSize.height * 0.5 + 0.4),
+            withAttributes: modeAttrs
         )
 
-        // Subtle 2x3 Teenage Engineering tactile dot grille on right end
-        ctx.setFillColor(TEPalette.inkPrimary.withAlphaComponent(0.18).cgColor)
-        let grilleStartX = pillRect.maxX - 15.5
-        let grilleStartY = pillRect.midY - 3.5
+        // Subtle 2x2 tactile hardware grille on right end
+        ctx.setFillColor(TEPalette.inkPrimary.withAlphaComponent(0.19).cgColor)
+        let grilleX = pillRect.maxX - 15.5
+        let grilleY = pillRect.midY - 2.6
         for col in 0..<2 {
-            for row in 0..<3 {
-                let gx = grilleStartX + CGFloat(col) * 4.2
-                let gy = grilleStartY + CGFloat(row) * 3.1
-                ctx.fillEllipse(in: CGRect(x: gx, y: gy, width: 1.7, height: 1.7))
+            for row in 0..<2 {
+                ctx.fillEllipse(in: CGRect(x: grilleX + CGFloat(col) * 4.0, y: grilleY + CGFloat(row) * 3.8, width: 1.6, height: 1.6))
             }
         }
+
+        ctx.restoreGState()
+
+        // MARK: 2. Separate Fixed-Size Content Readout Tray Underneath (NEVER resizes!)
+        let rawStatus = telemetry.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isPassiveIdleCopy = !isVoiceSpeakingNow && !isActiveWork && telemetry.mode == .idle && !showDebugMask && !telemetry.dryRunMode && (
+            rawStatus.isEmpty
+                || rawStatus.hasPrefix("Ready")
+                || rawStatus.hasPrefix("Watching screen")
+                || rawStatus.hasPrefix("Voice off")
+                || rawStatus.hasPrefix("Listening ·")
+                || rawStatus.hasPrefix("Cleared")
+                || rawStatus.hasPrefix("Context cleared")
+        )
+        guard !isPassiveIdleCopy else { return }
+
+        var contentText: String
+        var channelTag: String
+        var channelColor: NSColor
+        var truncateHead = false
+
+        if isVoiceSpeakingNow {
+            channelTag = "VOICE"
+            channelColor = TEPalette.ledRecord
+            if !telemetry.voiceTranscript.isEmpty {
+                contentText = "“\(telemetry.voiceTranscript)”"
+                truncateHead = true
+            } else {
+                contentText = "Listening…"
+            }
+        } else {
+            contentText = rawStatus.isEmpty ? (telemetry.voiceActive ? "Listening · just talk" : "Ready") : rawStatus
+            if contentText.contains("Waiting ") || contentText.contains("Watching ") {
+                channelTag = "WAIT"
+                channelColor = TEPalette.signalOrange
+            } else if contentText.hasPrefix("✓") {
+                channelTag = "DONE"
+                channelColor = TEPalette.ledLive
+            } else if telemetry.mode == .error {
+                channelTag = "ERR"
+                channelColor = TEPalette.ledRecord
+            } else if telemetry.mode == .paused || telemetry.mode == .humanOverride || telemetry.mode == .aborted {
+                channelTag = "HOLD"
+                channelColor = TEPalette.ledCaution
+            } else if isActiveWork {
+                channelTag = "LIVE"
+                channelColor = TEPalette.signalOrange
+            } else {
+                channelTag = "INFO"
+                channelColor = TEPalette.inkMuted
+            }
+        }
+
+        if telemetry.dryRunMode {
+            contentText = "[DRY] " + contentText
+        }
+        if showDebugMask {
+            var dbg: [String] = [telemetry.cacheStatus]
+            if telemetry.lastOCRCount > 0 { dbg.append("OCR:\(telemetry.lastOCRCount)") }
+            if let s1 = telemetry.lastSys1 {
+                dbg.append(String(format: "LLM:%.0fms", s1.totalMs))
+            }
+            contentText += "  |  " + dbg.joined(separator: " · ")
+        }
+
+        // Constant readout tray geometry: fixed 460 x 30 pt (clamped only on ultra-narrow displays)
+        let trayW: CGFloat = min(bounds.width - 80.0, 460.0)
+        let trayH: CGFloat = 30.0
+        let trayRect = CGRect(x: (bounds.width - trayW) * 0.5, y: pillRect.maxY + 7.0, width: trayW, height: trayH)
+        let trayR: CGFloat = 8.5
+        let trayPath = CGPath(roundedRect: trayRect, cornerWidth: trayR, cornerHeight: trayR, transform: nil)
+
+        ctx.saveGState()
+
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -3.5),
+            blur: 11.0,
+            color: TEPalette.dropShadow.withAlphaComponent(0.20).cgColor
+        )
+        ctx.addPath(trayPath)
+        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.95).cgColor)
+        ctx.fillPath()
+
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+        let trayBevel = CGPath(roundedRect: trayRect.insetBy(dx: 0.75, dy: 0.75), cornerWidth: trayR - 0.75, cornerHeight: trayR - 0.75, transform: nil)
+        ctx.addPath(trayBevel)
+        ctx.setStrokeColor(TEPalette.bevelHighlight.withAlphaComponent(0.85).cgColor)
+        ctx.setLineWidth(0.9)
+        ctx.strokePath()
+
+        ctx.addPath(trayPath)
+        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.13).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+
+        // Fixed-width channel label slot on left (50 pt)
+        let chAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 8.8, weight: .bold),
+            .foregroundColor: channelColor,
+            .kern: 0.65,
+        ]
+        let nsCh = channelTag as NSString
+        let chSize = nsCh.size(withAttributes: chAttrs)
+        let chSlotEnd = trayRect.minX + 54.0
+        nsCh.draw(
+            at: CGPoint(x: trayRect.minX + 11.0, y: trayRect.midY - chSize.height * 0.5 + 0.3),
+            withAttributes: chAttrs
+        )
+
+        // Subtle recessed inner readout well for the changing text
+        let wellRect = CGRect(
+            x: chSlotEnd,
+            y: trayRect.minY + 3.5,
+            width: max(40.0, trayRect.maxX - chSlotEnd - 5.0),
+            height: trayRect.height - 7.0
+        )
+        let wellPath = CGPath(roundedRect: wellRect, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
+        ctx.addPath(wellPath)
+        ctx.setFillColor(TEPalette.chassisWell.withAlphaComponent(0.62).cgColor)
+        ctx.fillPath()
+        ctx.addPath(wellPath)
+        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.08).cgColor)
+        ctx.setLineWidth(0.75)
+        ctx.strokePath()
+
+        // Single-line clipped text with clean ellipsis (head-truncate for live voice, tail-truncate for status/thoughts)
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = truncateHead ? .byTruncatingHead : .byTruncatingTail
+        para.alignment = .left
+
+        let contentAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.8, weight: isVoiceSpeakingNow ? .medium : .regular),
+            .foregroundColor: TEPalette.inkPrimary.withAlphaComponent(0.92),
+            .paragraphStyle: para,
+        ]
+        let singleLineH = ceil(("Ag" as NSString).size(withAttributes: contentAttrs).height)
+        let textInsetRect = CGRect(
+            x: wellRect.minX + 9.0,
+            y: wellRect.midY - singleLineH * 0.5,
+            width: max(20.0, wellRect.width - 18.0),
+            height: singleLineH
+        )
+        ctx.clip(to: wellRect.insetBy(dx: 4.0, dy: 1.0))
+        (contentText as NSString).draw(in: textInsetRect, withAttributes: contentAttrs)
 
         ctx.restoreGState()
     }

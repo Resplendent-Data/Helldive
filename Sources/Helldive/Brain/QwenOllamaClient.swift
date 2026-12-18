@@ -10,12 +10,26 @@ public struct BrainBackendConfig: Codable, Sendable {
     public var model: String?
     public var defaultReasoningEffort: String?
     public var localReasoningEffort: String?
+    public var contextWindowTokens: Int?
 
     public var isCloud: Bool {
         backend.lowercased() == "cloud"
             && (baseURL?.isEmpty == false)
             && (apiKey?.isEmpty == false)
             && (model?.isEmpty == false)
+    }
+
+    public var isGeminiModel: Bool {
+        (model?.lowercased().contains("gemini") == true)
+    }
+
+    /// Effective context window / compaction threshold in tokens.
+    /// Defaults to at least 400,000 tokens for Cloud and Gemini models, and 8,000 tokens for local oMLX.
+    public var effectiveContextWindowTokens: Int {
+        if let explicit = contextWindowTokens, explicit > 0 {
+            return (isCloud || isGeminiModel) ? max(explicit, 400_000) : explicit
+        }
+        return (isCloud || isGeminiModel) ? 400_000 : 8_000
     }
 
     public static var configURL: URL {
@@ -26,7 +40,7 @@ public struct BrainBackendConfig: Codable, Sendable {
     public static func load() -> BrainBackendConfig {
         guard let data = try? Data(contentsOf: configURL),
               let cfg = try? JSONDecoder().decode(BrainBackendConfig.self, from: data) else {
-            return BrainBackendConfig(backend: "local", baseURL: nil, apiKey: nil, model: nil, defaultReasoningEffort: nil)
+            return BrainBackendConfig(backend: "local", baseURL: nil, apiKey: nil, model: nil, defaultReasoningEffort: nil, localReasoningEffort: nil, contextWindowTokens: nil)
         }
         return cfg
     }
@@ -51,7 +65,7 @@ public actor QwenOllamaClient {
     public private(set) var apiKey: String
     public private(set) var model: String
     public private(set) var isCloudBackend: Bool
-    public let numCtx: Int
+    public private(set) var numCtx: Int
 
     private let session: URLSession
     private var cachedFrame: ScreenFrameSnapshot?
@@ -88,11 +102,12 @@ public actor QwenOllamaClient {
     - clear_region: {} (zoom back out to active window)
     - full_screen: {} (capture the full desktop on the next turn)
     - write_notes: {text, append?} (persist structured notes to external session scratchpad)
-    - wait_for_change: {timeout_s?, box?} (wait passively until visual pixels change)
+    - wait: {seconds (or timeout_s), wake_on_change?, box?} (passive wake-up timer up to 600s; sleep until the timer expires and then get a fresh screen observation; ideal for long-running commands like apt update/upgrade, builds, downloads, or installs; set wake_on_change:true to wake sooner if screen/box pixels change)
+    - wait_for_change: {timeout_s?, box?} (wait passively up to 600s and wake early as soon as visual pixels change and settle)
     - draw: {shape?: "circle|ellipse|rect|highlight|arrow|line|path", x?, y?, radius?, rx?, ry?, box?, end_x?, end_y?, points?: [[x,y],...], color?: "orange|red|amber|green|charcoal|white|gray|#RRGGBB", stroke_width?, filled?, dashed?, closed?, brackets?, label?, target?, duration_s?, tag?, clear_existing?, shapes?: [{...}]} (draw visual callouts on screen; duration_s defaults to 12s with fade-out, 0 keeps until cleared)
     - clear_drawings: {dismiss_overlays?: ["all" | tag]} (clear drawn shapes)
     - explain: {explain_prompt?} | annotate: {x, y, text} | dismiss_overlays: {dismiss_overlays?}
-    - wait | done: {}
+    - done: {}
 
     Optional persistent state fields: plan (string), memory (string), think ("none"|"minimal"|"low"|"medium"|"high"|"max").
     """
@@ -123,14 +138,20 @@ public actor QwenOllamaClient {
         self.session = URLSession(configuration: cfg)
     }
 
-    public func configure(baseURL: URL, apiKey: String, model: String, isCloud: Bool) {
+    public func configure(baseURL: URL, apiKey: String, model: String, isCloud: Bool, contextWindowTokens: Int? = nil) {
         cancelActiveRequests()
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.model = model
         self.isCloudBackend = isCloud
+        let isGemini = model.lowercased().contains("gemini")
+        if let ctx = contextWindowTokens, ctx > 0 {
+            self.numCtx = (isCloud || isGemini) ? max(ctx, 400_000) : ctx
+        } else {
+            self.numCtx = (isCloud || isGemini) ? 400_000 : 8_192
+        }
         self.hasSeededSystemPrefix = false
-        DiagnosticsLog.log("BRAIN_CONFIG backend=\(isCloud ? "cloud" : "local") model=\(model) host=\(baseURL.host ?? "unknown")")
+        DiagnosticsLog.log("BRAIN_CONFIG backend=\(isCloud ? "cloud" : "local") model=\(model) ctx=\(self.numCtx) host=\(baseURL.host ?? "unknown")")
     }
 
     public func backendDisplayLabel() -> String {
@@ -312,7 +333,7 @@ public actor QwenOllamaClient {
                     let prev = harnessContext.recentTurns[idx - 1]
                     if !prev.assistantThinking.isEmpty {
                         let isRecent = (totalPriorTurns - idx) <= 4
-                        let cap = isRecent ? 2400 : 600
+                        let cap: Int = isCloudBackend ? (isRecent ? 8000 : 2400) : (isRecent ? 2400 : 600)
                         let th = prev.assistantThinking.count > cap
                             ? String(prev.assistantThinking.prefix(cap)) + "…"
                             : prev.assistantThinking
@@ -361,8 +382,9 @@ public actor QwenOllamaClient {
             }
         } else if let lastTurn = harnessContext.recentTurns.last {
             if !lastTurn.assistantThinking.isEmpty {
-                let th = lastTurn.assistantThinking.count > 2400
-                    ? String(lastTurn.assistantThinking.prefix(2400)) + "…"
+                let cap = isCloudBackend ? 8000 : 2400
+                let th = lastTurn.assistantThinking.count > cap
+                    ? String(lastTurn.assistantThinking.prefix(cap)) + "…"
                     : lastTurn.assistantThinking
                 curLines.append("Your reasoning on Step \(lastTurn.stepNumber): \(th)")
             }
@@ -922,10 +944,16 @@ public actor QwenOllamaClient {
                     if !mappedShape.isEmpty && obj["shape"] == nil && obj["shapes"] == nil {
                         obj["shape"] = mappedShape
                     }
+                } else if ["sleep", "timer", "wake_timer", "set_timer", "delay", "wait_timer"].contains(loweredName) {
+                    obj["action"] = "wait"
+                } else if ["wait_change", "watch"].contains(loweredName) {
+                    obj["action"] = "wait_for_change"
                 } else if ["clear_draw", "clear_shapes", "clear_markup", "erase", "erase_drawings"].contains(loweredName) {
                     obj["action"] = "clear_drawings"
                 } else if obj["shapes"] != nil || obj["shape"] != nil || obj["points"] != nil || obj["radius"] != nil || obj["r"] != nil || obj["rx"] != nil || obj["ry"] != nil {
                     obj["action"] = "draw"
+                } else if obj["seconds"] != nil || obj["wait_s"] != nil || obj["delay_s"] != nil || obj["wake_on_change"] != nil {
+                    obj["action"] = "wait"
                 } else if obj["keys"] != nil || obj["key"] != nil {
                     obj["action"] = "key"
                 } else if obj["end_x"] != nil || obj["end_y"] != nil {
@@ -937,7 +965,7 @@ public actor QwenOllamaClient {
                 } else if obj["window_preset"] != nil {
                     obj["action"] = "window_action"
                 } else if obj["timeout_s"] != nil {
-                    obj["action"] = "wait_for_change"
+                    obj["action"] = (obj["box"] != nil) ? "wait_for_change" : "wait"
                 } else if obj["box"] != nil {
                     obj["action"] = "inspect_region"
                 } else if obj["x"] != nil && obj["y"] != nil {

@@ -55,7 +55,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         brainConfig = cfg
         if cfg.isCloud, let urlStr = cfg.baseURL, let url = URL(string: urlStr), let key = cfg.apiKey, let model = cfg.model {
             await omlxServer.stop()
-            await brain.configure(baseURL: url, apiKey: key, model: model, isCloud: true)
+            await brain.configure(
+                baseURL: url,
+                apiKey: key,
+                model: model,
+                isCloud: true,
+                contextWindowTokens: cfg.effectiveContextWindowTokens
+            )
             let effortTag = cfg.defaultReasoningEffort ?? "max"
             telemetry.cacheStatus = "CLOUD · \(model) (\(effortTag))"
             telemetry.statusMessage = "Ready (\(model) · \(effortTag)) · ⌥Space type · ⌥⇧V voice"
@@ -69,7 +75,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             baseURL: URL(string: "http://127.0.0.1:11436")!,
             apiKey: "helldive-local",
             model: "Inkling-2-Mini-oQ4e-mtp",
-            isCloud: false
+            isCloud: false,
+            contextWindowTokens: cfg.effectiveContextWindowTokens
         )
         brainModeMenuItem?.title = "Brain: Local (Inkling-2-Mini) - Switch to Cloud"
         commandBar.setBrainLabel("LOCAL · INKLING")
@@ -766,10 +773,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 let curAppProfile = appRegistry.compactPromptSummary()
 
-                // Deep-Agent Context Compaction: compact before TTFT degrades or context hits ceiling (14k cloud / 8k local)
-                let compactThreshold = brainConfig.isCloud ? 14_000 : 8_000
+                // Deep-Agent Context Compaction: compact only when approaching configured context window
+                // (400,000+ tokens on Cloud / Gemini models; 8,000 tokens on local oMLX)
+                let compactThreshold = brainConfig.effectiveContextWindowTokens
                 if session.needsCompaction(thresholdTokens: compactThreshold) {
-                    let oldTurns = session.oldestTurnsForCompaction(keepRecent: 6)
+                    let keepRecent = (brainConfig.isCloud || brainConfig.isGeminiModel) ? 16 : 6
+                    let oldTurns = session.oldestTurnsForCompaction(keepRecent: keepRecent)
                     if !oldTurns.isEmpty {
                         telemetry.statusMessage = "\(stepPrefix)Compacting session context…"
                         overlay.updateTelemetry(telemetry)
@@ -1088,49 +1097,30 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         continue
                     }
 
-                    // 3. Passive 0%-GPU visual wait (`wait_for_change`) — exits instantly if user speaks mid-wait!
-                    if decision.action == .waitForChange {
+                    // 3. Passive 0%-GPU wake-up timer (`wait`) & visual change watcher (`wait_for_change`)
+                    // Exits instantly if the user speaks mid-wait or triggers abort/takeover!
+                    if decision.action == .wait || decision.action == .waitForChange {
                         staleRestartsForCurrentState = 0
-                        let watchRect: CGRect? = {
-                            if let box = decision.box, let r = usedDisplay.quartzRect(fromModelBox: box) {
-                                return r
-                            }
-                            return session.activeInspectRegionQuartz ?? curAX.windowFrame
-                        }()
-                        recordVisualStep(decision, nil, nil, watchRect)
-                        let timeout = decision.timeoutSeconds ?? 12.0
-                        let label = decision.speak ?? "Waiting for change…"
-                        telemetry.mode = .multiStep
-                        telemetry.statusMessage = "\(stepPrefix)\(label)"
-                        overlay.updateTelemetry(telemetry)
-                        if let r = watchRect {
-                            overlay.showHighlight(quartzRect: r, duration: 1.2)
-                        }
-                        let waitBaseline = (watchRect == thinkRegion) ? thinkBaseSig : nil
-                        let waitRes = await screenWatcher.waitForPixelChange(
-                            regionQuartz: watchRect,
-                            baselineSignature: waitBaseline,
-                            timeoutSeconds: timeout,
-                            shouldCancel: { [cursorDriver, session] in cursorDriver.isAbortRequested || session.hasPendingUserMessages }
+                        let finishedWait = await performPassiveWait(
+                            decision: decision,
+                            step: step,
+                            stepPrefix: stepPrefix,
+                            session: session,
+                            usedDisplay: usedDisplay,
+                            curAX: curAX,
+                            curFrame: curFrame,
+                            curBundleID: curBundleID,
+                            thinkRegion: thinkRegion,
+                            thinkBaseSig: thinkBaseSig,
+                            thinkBaseIdentity: thinkBaseIdentity,
+                            stepObsHeader: stepObsHeader,
+                            turnUserMessageJoined: turnUserMessageJoined,
+                            stepThinking: stepThinking,
+                            stepRawJSON: stepRawJSON,
+                            cmdStart: cmdStart,
+                            recordVisualStep: recordVisualStep
                         )
-                        if Task.isCancelled || cursorDriver.isAbortRequested { return }
-                        let effectNote = session.hasPendingUserMessages
-                            ? String(format: "wait_for_change interrupted early after %dms because user spoke.", waitRes.waitedMs)
-                            : (waitRes.changed
-                                ? String(format: "wait_for_change detected pixel change (diff=%.3f) after %dms.", waitRes.diff, waitRes.waitedMs)
-                                : String(format: "wait_for_change timed out after %dms with no pixel change.", waitRes.waitedMs))
-                        DiagnosticsLog.log("HARNESS_WAIT_CHANGE \(effectNote)")
-                        RunRecorder.shared.recordEffect(step: step, action: "wait_for_change", diff: waitRes.diff, settleMs: waitRes.waitedMs, titleChanged: false)
-                        session.appendTurn(
-                            stepNumber: step,
-                            observationHeader: stepObsHeader,
-                            frameBase64: curFrame.jpegBase64,
-                            userMessage: turnUserMessageJoined,
-                            assistantThinking: stepThinking,
-                            assistantJSON: stepRawJSON,
-                            resultSummary: effectNote,
-                            hadVisualChange: waitRes.changed
-                        )
+                        if finishedWait || Task.isCancelled || cursorDriver.isAbortRequested { return }
                         continue
                     }
 
@@ -1422,6 +1412,147 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             showReplyCard(title: "Paused", body: "Paused at step \(session.stepCount). Say “continue” or press ⌥Space whenever you're ready.", autoDismissSeconds: 8.0)
             scheduleCursorAutoHide()
         }
+    }
+
+    /// Executes a passive 0%-GPU wake-up timer (`wait`) or visual-change wait (`wait_for_change`),
+    /// returning `true` if the command session completed (`done == true`).
+    private func performPassiveWait(
+        decision: AgentDecision,
+        step: Int,
+        stepPrefix: String,
+        session: HarnessSession,
+        usedDisplay: DisplayGeometry,
+        curAX: AXSnapshot,
+        curFrame: ScreenFrameSnapshot,
+        curBundleID: String?,
+        thinkRegion: CGRect?,
+        thinkBaseSig: [UInt8]?,
+        thinkBaseIdentity: String,
+        stepObsHeader: String,
+        turnUserMessageJoined: String?,
+        stepThinking: String,
+        stepRawJSON: String,
+        cmdStart: CFAbsoluteTime,
+        recordVisualStep: (AgentDecision, CGPoint?, CGPoint?, CGRect?) -> Void
+    ) async -> Bool {
+        let requestedSeconds: Double = decision.timeoutSeconds
+            ?? decision.durationSeconds
+            ?? (decision.action == .waitForChange ? 12.0 : 5.0)
+        let clampedSeconds = min(max(requestedSeconds, 0.5), 600.0)
+        let wakeOnChange: Bool = {
+            if decision.action == .waitForChange { return true }
+            if let explicit = decision.wakeOnChange { return explicit }
+            return decision.box != nil
+        }()
+        let watchRect: CGRect? = {
+            if let box = decision.box, let r = usedDisplay.quartzRect(fromModelBox: box) {
+                return r
+            }
+            return session.activeInspectRegionQuartz ?? curAX.windowFrame
+        }()
+        recordVisualStep(decision, nil, nil, wakeOnChange ? watchRect : nil)
+
+        let cleanSpeak = decision.speak?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let verb = wakeOnChange ? "Watching" : "Waiting"
+        overlay.hideCursor()
+        telemetry.mode = .multiStep
+        telemetry.statusMessage = cleanSpeak.isEmpty
+            ? "\(stepPrefix)\(verb) \(Int(clampedSeconds.rounded()))s…"
+            : "\(stepPrefix)\(verb) \(Int(clampedSeconds.rounded()))s · \(cleanSpeak.prefix(46))"
+        overlay.updateTelemetry(telemetry)
+
+        if wakeOnChange, decision.box != nil, let r = watchRect {
+            overlay.showHighlight(quartzRect: r, duration: 1.2)
+        }
+
+        let waitBaseline = (wakeOnChange && watchRect == thinkRegion) ? thinkBaseSig : nil
+        let identityProvider: (@Sendable () -> String)?
+        if wakeOnChange {
+            let axRef = axInspector
+            identityProvider = { @Sendable in axRef.currentWindowIdentity() }
+        } else {
+            identityProvider = nil
+        }
+        let waitRes = await screenWatcher.waitPassively(
+            seconds: clampedSeconds,
+            wakeOnChange: wakeOnChange,
+            regionQuartz: watchRect,
+            baselineSignature: waitBaseline,
+            initialWindowIdentity: wakeOnChange ? thinkBaseIdentity : nil,
+            currentWindowIdentity: identityProvider,
+            settleMs: decision.action == .waitForChange ? 260 : 600,
+            onTick: { [weak self] remSec, totalSec in
+                Task { @MainActor [weak self] in
+                    guard let self, self.telemetry.mode == .multiStep else { return }
+                    let status = cleanSpeak.isEmpty
+                        ? "\(stepPrefix)\(verb) \(remSec)s / \(totalSec)s…"
+                        : "\(stepPrefix)\(verb) \(remSec)s · \(cleanSpeak.prefix(46))"
+                    self.telemetry.statusMessage = status
+                    self.overlay.updateTelemetry(self.telemetry)
+                }
+            },
+            shouldCancel: { [cursorDriver, session] in cursorDriver.isAbortRequested || session.hasPendingUserMessages }
+        )
+        if Task.isCancelled || cursorDriver.isAbortRequested { return true }
+
+        let waitedSec = Double(waitRes.waitedMs) / 1000.0
+        let effectNote: String
+        if session.hasPendingUserMessages {
+            effectNote = String(format: "%@ interrupted early after %.1fs because user spoke.", decision.action.rawValue, waitedSec)
+        } else {
+            switch waitRes.reason {
+            case .pixelChange:
+                effectNote = String(format: "%@ woke early after %.1fs (screen changed, diff=%.3f); capturing fresh screen.", decision.action.rawValue, waitedSec, waitRes.diff)
+            case .titleChanged:
+                effectNote = String(format: "%@ woke early after %.1fs (window title changed); capturing fresh screen.", decision.action.rawValue, waitedSec)
+            case .timeout:
+                effectNote = wakeOnChange
+                    ? String(format: "%@ timed out after %.1fs with no visual change; capturing fresh screen.", decision.action.rawValue, waitedSec)
+                    : String(format: "Waited %.1fs (wake-up timer expired); capturing fresh screen.", waitedSec)
+            case .interrupted:
+                effectNote = String(format: "%@ interrupted after %.1fs.", decision.action.rawValue, waitedSec)
+            }
+        }
+
+        DiagnosticsLog.log("HARNESS_WAIT action=\(decision.action.rawValue) wakeOnChange=\(wakeOnChange) target=\(String(format: "%.1f", clampedSeconds))s reason=\(waitRes.reason.rawValue) waited=\(waitRes.waitedMs)ms")
+        RunRecorder.shared.recordEffect(
+            step: step,
+            action: decision.action.rawValue,
+            diff: waitRes.diff,
+            settleMs: waitRes.waitedMs,
+            titleChanged: waitRes.reason == .titleChanged
+        )
+        let waitChangedFlag: Bool? = wakeOnChange ? (waitRes.reason == .pixelChange || waitRes.reason == .titleChanged) : nil
+        session.appendTurn(
+            stepNumber: step,
+            observationHeader: stepObsHeader,
+            frameBase64: curFrame.jpegBase64,
+            userMessage: turnUserMessageJoined,
+            assistantThinking: stepThinking,
+            assistantJSON: stepRawJSON,
+            resultSummary: effectNote,
+            hadVisualChange: waitChangedFlag
+        )
+
+        if decision.done == true && !session.hasPendingUserMessages {
+            let elapsed = CFAbsoluteTimeGetCurrent() - cmdStart
+            let finalSummary = cleanSpeak.isEmpty ? String(format: "Waited %.1fs", waitedSec) : cleanSpeak
+            harness.completeActiveSession()
+            telemetry.mode = .idle
+            telemetry.statusMessage = String(format: "✓ %@ (%.1fs)", finalSummary, elapsed)
+            overlay.updateTelemetry(telemetry)
+            if !cleanSpeak.isEmpty {
+                showReplyCard(
+                    title: "Helldive",
+                    body: cleanSpeak,
+                    anchorQuartz: nil,
+                    sourceBundleID: curBundleID,
+                    autoDismissSeconds: 9.0
+                )
+            }
+            return true
+        }
+        return false
     }
 
     private func launchSystem2(

@@ -170,6 +170,14 @@ public final class RunRecorder: @unchecked Sendable {
                 entry["drawCount"] = specs.count
                 entry["drawShapes"] = specs.map { $0.inferredKind().rawValue }
             }
+            if decision.action == .wait || decision.action == .waitForChange {
+                if let sec = decision.timeoutSeconds ?? decision.durationSeconds {
+                    entry["waitSeconds"] = sec
+                }
+                if let woc = decision.wakeOnChange {
+                    entry["wakeOnChange"] = woc
+                }
+            }
             if let mp = mappedPx { entry["mappedImagePx"] = [Int(mp.x.rounded()), Int(mp.y.rounded())] }
             if let qp = targetQuartzPoint { entry["mappedQuartzPt"] = [Int(qp.x.rounded()), Int(qp.y.rounded())] }
             if let imgFile = savedImagePath { entry["imageFile"] = imgFile }

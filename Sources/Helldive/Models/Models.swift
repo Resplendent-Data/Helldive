@@ -802,6 +802,10 @@ public enum AgentActionKind: String, Codable, Sendable {
             self = .type
         case "open_app", "switch_app", "launch_app", "activate_app":
             self = .focusApp
+        case "sleep", "timer", "wake_timer", "set_timer", "delay", "wait_timer":
+            self = .wait
+        case "wait_change", "watch":
+            self = .waitForChange
         case "move_mouse", "move":
             self = .hover
         case "finish", "complete", "stop":
@@ -840,8 +844,9 @@ public struct AgentDecision: Codable, Sendable {
     public let dismissOverlays: [String]?
     public let speak: String?
     public let explainPrompt: String?
-    // Agent Harness v1 fields (long-running state, dynamic reasoning, region zoom, zero-GPU wait)
+    // Agent Harness v1 fields (long-running state, dynamic reasoning, region zoom, zero-GPU wait / wake-up timer)
     public let timeoutSeconds: Double?
+    public let wakeOnChange: Bool?
     public let stickyRegion: Bool?
     public let clearRegion: Bool?
     public let plan: String?
@@ -895,6 +900,7 @@ public struct AgentDecision: Codable, Sendable {
         speak: String? = nil,
         explainPrompt: String? = nil,
         timeoutSeconds: Double? = nil,
+        wakeOnChange: Bool? = nil,
         stickyRegion: Bool? = nil,
         clearRegion: Bool? = nil,
         plan: String? = nil,
@@ -946,6 +952,7 @@ public struct AgentDecision: Codable, Sendable {
         self.speak = speak
         self.explainPrompt = explainPrompt
         self.timeoutSeconds = timeoutSeconds
+        self.wakeOnChange = wakeOnChange
         self.stickyRegion = stickyRegion
         self.clearRegion = clearRegion
         self.plan = plan
@@ -990,6 +997,7 @@ public struct AgentDecision: Codable, Sendable {
         case speak
         case explainPrompt = "explain_prompt"
         case timeoutSeconds = "timeout_s"
+        case wakeOnChange = "wake_on_change"
         case stickyRegion = "sticky"
         case clearRegion = "clear_region"
         case plan, memory, think, append
@@ -1007,6 +1015,8 @@ public struct AgentDecision: Codable, Sendable {
         case cx, cy, x1, y1, x2, y2, from, to, start, end, center
         case rect, bounds, bbox, path, stroke
         case line_width, thickness, fill, duration, ttl_s, fade_after_s, replace, tags
+        case seconds, wait_s, delay_s, timeout, sec, secs
+        case until_change, early_wake
     }
 
     public init(from decoder: Decoder) throws {
@@ -1081,7 +1091,20 @@ public struct AgentDecision: Codable, Sendable {
         )
         self.speak = try c.decodeIfPresent(String.self, forKey: .speak)
         self.explainPrompt = try c.decodeIfPresent(String.self, forKey: .explainPrompt)
-        self.timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds)
+        self.timeoutSeconds = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .timeoutSeconds),
+            try? e.decodeIfPresent(Double.self, forKey: .seconds),
+            try? e.decodeIfPresent(Double.self, forKey: .wait_s),
+            try? e.decodeIfPresent(Double.self, forKey: .delay_s),
+            try? e.decodeIfPresent(Double.self, forKey: .timeout),
+            try? e.decodeIfPresent(Double.self, forKey: .sec),
+            try? e.decodeIfPresent(Double.self, forKey: .secs)
+        )
+        self.wakeOnChange = firstPresent(
+            try? c.decodeIfPresent(Bool.self, forKey: .wakeOnChange),
+            try? e.decodeIfPresent(Bool.self, forKey: .until_change),
+            try? e.decodeIfPresent(Bool.self, forKey: .early_wake)
+        )
         self.stickyRegion = try c.decodeIfPresent(Bool.self, forKey: .stickyRegion)
         self.clearRegion = try c.decodeIfPresent(Bool.self, forKey: .clearRegion)
         self.plan = try c.decodeIfPresent(String.self, forKey: .plan)

@@ -123,11 +123,11 @@ public final class HarnessSession: @unchecked Sendable {
     /// Persist model-emitted state fields (`plan`, `memory`, `think`, `clear_region`).
     public func applyAgentStateUpdates(from decision: AgentDecision) {
         if let p = decision.plan?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
-            self.plan = String(p.prefix(4000))
+            self.plan = String(p.prefix(8000))
             persistScratchpadToDisk()
         }
         if let m = decision.memory?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
-            self.memory = String(m.prefix(4000))
+            self.memory = String(m.prefix(8000))
             persistScratchpadToDisk()
         }
         if let t = decision.think?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !t.isEmpty {
@@ -148,8 +148,8 @@ public final class HarnessSession: @unchecked Sendable {
         } else {
             workspaceNotes = trimmed
         }
-        if workspaceNotes.count > 12_000 {
-            workspaceNotes = String(workspaceNotes.suffix(12_000))
+        if workspaceNotes.count > 24_000 {
+            workspaceNotes = String(workspaceNotes.suffix(24_000))
         }
         persistScratchpadToDisk()
     }

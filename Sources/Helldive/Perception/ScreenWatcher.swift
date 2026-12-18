@@ -867,32 +867,70 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         return Double(diffSum) / Double(pixels * 255)
     }
 
-    /// Zero-GPU pixel-change watcher for `wait_for_change` (e.g. waiting for a page load, opponent move, or render).
-    /// Polls `SCStream`'s latest pixel buffer at ~10 Hz (<0.5% CPU, 0% GPU) and wakes the instant the watched region changes and settles!
-    /// Accepts an optional `baselineSignature` captured when the model received its screenshot, so if the screen ALREADY
-    /// finished changing while the model was thinking, `wait_for_change` detects it immediately instead of timing out!
-    public func waitForPixelChange(
-        regionQuartz: CGRect?,
+    public enum PassiveWaitReason: String, Sendable {
+        case timeout
+        case pixelChange = "pixel_change"
+        case titleChanged = "title_changed"
+        case interrupted
+    }
+
+    /// Passive 0%-GPU wake-up timer and optional visual-change watcher (supports up to 600s).
+    /// - When `wakeOnChange == false`: pure countdown timer (0% GPU, ~0% CPU), wakes on timer expiry or `shouldCancel()` (user voice / abort).
+    /// - When `wakeOnChange == true`: polls `SCStream`'s latest pixel buffer at ~10 Hz (<0.5% CPU, 0% GPU) and wakes early
+    ///   as soon as the watched region changes and settles OR the active window identity changes.
+    public func waitPassively(
+        seconds: Double,
+        wakeOnChange: Bool,
+        regionQuartz: CGRect? = nil,
         baselineSignature: [UInt8]? = nil,
-        timeoutSeconds: Double = 12.0,
+        initialWindowIdentity: String? = nil,
+        currentWindowIdentity: (@Sendable () -> String)? = nil,
         minDiff: Double = 0.006,
-        settleMs: Int = 260,
+        settleMs: Int = 300,
+        onTick: (@Sendable (Int, Int) -> Void)? = nil,
         shouldCancel: @Sendable () -> Bool
-    ) async -> (changed: Bool, diff: Double, waitedMs: Int) {
-        let clampedTimeout = min(max(timeoutSeconds, 0.5), 35.0)
+    ) async -> (reason: PassiveWaitReason, diff: Double, waitedMs: Int) {
+        let clampedTimeout = min(max(seconds, 0.5), 600.0)
+        let totalSec = max(1, Int(clampedTimeout.rounded()))
         let start = CFAbsoluteTimeGetCurrent()
-        guard let baseline = baselineSignature ?? captureRegionLumaSignature(regionQuartz: regionQuartz) else {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            return (false, 0.0, 500)
+        var lastReportedRem = -1
+
+        func emitTickIfNeeded(elapsed: CFAbsoluteTime) {
+            let rem = max(0, Int(ceil(clampedTimeout - elapsed)))
+            if rem != lastReportedRem {
+                lastReportedRem = rem
+                onTick?(rem, totalSec)
+            }
+        }
+        emitTickIfNeeded(elapsed: 0)
+
+        // Pure wake-up timer mode: zero pixel reads, zero GPU, instant wakeup on user speech or abort.
+        if !wakeOnChange {
+            while true {
+                if Task.isCancelled || shouldCancel() {
+                    let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+                    return (.interrupted, 0.0, ms)
+                }
+                let elapsed = CFAbsoluteTimeGetCurrent() - start
+                if elapsed >= clampedTimeout {
+                    let ms = Int(elapsed * 1000.0)
+                    return (.timeout, 0.0, ms)
+                }
+                emitTickIfNeeded(elapsed: elapsed)
+                let remainingNs = UInt64(min(0.10, max(0.01, clampedTimeout - elapsed)) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: remainingNs)
+            }
         }
 
+        // Visual-change watch mode: wakes early if watched region changes and settles OR window title changes.
+        let baseline = baselineSignature ?? captureRegionLumaSignature(regionQuartz: regionQuartz)
         var maxObservedDiff = 0.0
         var changeDetectedAt: CFAbsoluteTime?
         var lastChangedGrid: [UInt8]?
 
-        // Check immediately once against provided baseline so transitions that completed mid-thought return fast!
-        if baselineSignature != nil, let immediate = captureRegionLumaSignature(regionQuartz: regionQuartz) {
-            let d = Self.lumaSignatureDiff(baseline, immediate)
+        if let base = baseline, baselineSignature != nil,
+           let immediate = captureRegionLumaSignature(regionQuartz: regionQuartz) {
+            let d = Self.lumaSignatureDiff(base, immediate)
             if d >= minDiff {
                 maxObservedDiff = d
                 changeDetectedAt = start
@@ -903,22 +941,32 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         while true {
             if Task.isCancelled || shouldCancel() {
                 let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
-                return (false, maxObservedDiff, ms)
+                return (.interrupted, maxObservedDiff, ms)
             }
             let elapsed = CFAbsoluteTimeGetCurrent() - start
             if elapsed >= clampedTimeout {
                 let ms = Int(elapsed * 1000.0)
-                return (changeDetectedAt != nil, maxObservedDiff, ms)
+                return (changeDetectedAt != nil ? .pixelChange : .timeout, maxObservedDiff, ms)
             }
+            emitTickIfNeeded(elapsed: elapsed)
 
             try? await Task.sleep(nanoseconds: 100_000_000)
             if Task.isCancelled || shouldCancel() {
                 let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
-                return (false, maxObservedDiff, ms)
+                return (.interrupted, maxObservedDiff, ms)
             }
 
-            guard let current = captureRegionLumaSignature(regionQuartz: regionQuartz) else { continue }
-            let diffFromBase = Self.lumaSignatureDiff(baseline, current)
+            if let initId = initialWindowIdentity, let getCurId = currentWindowIdentity {
+                let curId = getCurId()
+                if !curId.isEmpty && curId != initId {
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+                    return (.titleChanged, maxObservedDiff, ms)
+                }
+            }
+
+            guard let base = baseline, let current = captureRegionLumaSignature(regionQuartz: regionQuartz) else { continue }
+            let diffFromBase = Self.lumaSignatureDiff(base, current)
             if diffFromBase > maxObservedDiff {
                 maxObservedDiff = diffFromBase
             }
@@ -927,7 +975,6 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 if let prev = lastChangedGrid {
                     let motion = Self.lumaSignatureDiff(prev, current)
                     if motion >= 0.004 {
-                        // Still animating (e.g. sliding piece or loading spinner) — reset settle clock!
                         changeDetectedAt = CFAbsoluteTimeGetCurrent()
                     }
                 } else {
@@ -938,10 +985,31 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 if let detected = changeDetectedAt,
                    (CFAbsoluteTimeGetCurrent() - detected) * 1000.0 >= Double(settleMs) {
                     let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
-                    return (true, maxObservedDiff, ms)
+                    return (.pixelChange, maxObservedDiff, ms)
                 }
             }
         }
+    }
+
+    /// Zero-GPU pixel-change watcher for `wait_for_change` (forwards to `waitPassively` with `wakeOnChange: true`).
+    public func waitForPixelChange(
+        regionQuartz: CGRect?,
+        baselineSignature: [UInt8]? = nil,
+        timeoutSeconds: Double = 12.0,
+        minDiff: Double = 0.006,
+        settleMs: Int = 260,
+        shouldCancel: @Sendable () -> Bool
+    ) async -> (changed: Bool, diff: Double, waitedMs: Int) {
+        let res = await waitPassively(
+            seconds: timeoutSeconds,
+            wakeOnChange: true,
+            regionQuartz: regionQuartz,
+            baselineSignature: baselineSignature,
+            minDiff: minDiff,
+            settleMs: settleMs,
+            shouldCancel: shouldCancel
+        )
+        return (res.reason == .pixelChange || res.reason == .titleChanged, res.diff, res.waitedMs)
     }
 
     public func currentDisplayGeometry() -> DisplayGeometry {

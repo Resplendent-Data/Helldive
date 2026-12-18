@@ -147,7 +147,7 @@ public final class NonOccludingLayoutEngine: @unchecked Sendable {
         let cellW = bounds.width / CGFloat(cols)
         let cellH = bounds.height / CGFloat(rows)
         let diag = max(hypot(bounds.width, bounds.height), 1.0)
-        let topSafeRow = max(2, Int(ceil(76.0 / cellH)))
+        let topSafeRow = max(2, Int(ceil(108.0 / cellH)))
         let edgePadCols = 1
         let edgePadRows = 1
 
