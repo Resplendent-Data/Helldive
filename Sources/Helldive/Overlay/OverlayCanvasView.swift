@@ -133,12 +133,26 @@ public final class OverlayCanvasView: NSView {
     private static let drawingRevealSeconds: CFAbsoluteTime = 0.28
     private static let drawingFadeOutSeconds: CFAbsoluteTime = 0.75
 
+    private struct CardMetrics {
+        let size: CGSize
+        let pad: CGFloat
+        let headerHeight: CGFloat
+        let bodyHeight: CGFloat
+        let bodyGap: CGFloat
+        let cornerRadius: CGFloat
+        let wallHeight: CGFloat
+        let titleFontSize: CGFloat
+        let badgeFontSize: CGFloat
+        let bodyFontSize: CGFloat
+        let lineSpacing: CGFloat
+        let paragraphSpacing: CGFloat
+    }
+
     // Spring-animated non-occluding spec cards
     private struct AnimatedCard {
         var annotation: OverlayAnnotation
-        var size: CGSize
-        var headerHeight: CGFloat
-        var bodyHeight: CGFloat
+        var metrics: CardMetrics
+        var size: CGSize { metrics.size }
         var currentOrigin: CGPoint
         var velocity: CGPoint
         var targetOrigin: CGPoint
@@ -190,20 +204,6 @@ public final class OverlayCanvasView: NSView {
         let w = min(bounds.width, 550)
         return CGRect(x: (bounds.width - w) * 0.5, y: 12, width: w, height: 124)
     }
-
-    private static let cardWidth: CGFloat = 316
-    private static let cardPad: CGFloat = 14
-    private static let cardHeaderHeight: CGFloat = 31
-
-    private static let cardTitleAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold),
-        .foregroundColor: ResplendentPalette.inkPrimary,
-        .kern: 0.6,
-    ]
-    private static let cardBodyAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
-        .foregroundColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.90),
-    ]
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -444,24 +444,20 @@ public final class OverlayCanvasView: NSView {
         var updated: [AnimatedCard] = []
 
         for item in items {
-            let measured = Self.measureCard(title: item.title, body: item.body)
+            let measured = measureCard(title: item.title, body: item.body)
             if var prev = existingByID[item.id] {
                 prev.annotation = item
-                prev.size = measured.size
-                prev.headerHeight = measured.headerHeight
-                prev.bodyHeight = measured.bodyHeight
+                prev.metrics = measured
                 updated.append(prev)
             } else {
                 let anchor = toLocal(item.anchorQuartzPoint)
                 let initialOrigin = CGPoint(
                     x: min(max(anchor.x + 36, 20), max(20, bounds.width - measured.size.width - 20)),
-                    y: min(max(anchor.y - measured.size.height * 0.5, 84), max(84, bounds.height - measured.size.height - 24))
+                    y: min(max(anchor.y - measured.size.height * 0.5, 124), max(124, bounds.height - measured.size.height - 24))
                 )
                 updated.append(AnimatedCard(
                     annotation: item,
-                    size: measured.size,
-                    headerHeight: measured.headerHeight,
-                    bodyHeight: measured.bodyHeight,
+                    metrics: measured,
                     currentOrigin: initialOrigin,
                     velocity: .zero,
                     targetOrigin: initialOrigin,
@@ -538,18 +534,145 @@ public final class OverlayCanvasView: NSView {
         needsDisplay = true
     }
 
-    // MARK: - Card Metrics
+    // MARK: - Screen-Responsive Card Metrics (Zero Cutoff)
 
-    private static func measureCard(title: String, body: String) -> (size: CGSize, headerHeight: CGFloat, bodyHeight: CGFloat) {
-        let contentW = cardWidth - cardPad * 2
-        let bodyBox = (body as NSString).boundingRect(
-            with: CGSize(width: contentW, height: 280),
-            options: [.usesLineFragmentOrigin],
-            attributes: cardBodyAttrs
+    /// Scales annotation typography to the active display so callouts immediately draw attention:
+    /// - Small / compact laptop displays (<=1520 pt wide) use bold ~15 pt body copy (1.08x)
+    /// - High-resolution / large logical displays (2560..3840 pt wide) scale cleanly up to ~1.58x (~19-21 pt)
+    private func annotationScale() -> CGFloat {
+        let w = max(bounds.width, 1024)
+        let h = max(bounds.height, 640)
+        if w <= 1520 {
+            return 1.08
+        }
+        let t = (w - 1520.0) / (3200.0 - 1520.0)
+        let widthScale = 1.08 + min(max(t, 0.0), 1.25) * 0.40
+        let heightFactor = min(max(h / 1080.0, 0.94), 1.65)
+        return min(max(widthScale * 0.75 + heightFactor * 0.25, 1.08), 1.58)
+    }
+
+    private static func cardBodyAttributes(
+        fontSize: CGFloat,
+        lineSpacing: CGFloat,
+        paragraphSpacing: CGFloat,
+        alpha: CGFloat
+    ) -> [NSAttributedString.Key: Any] {
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byWordWrapping
+        para.lineSpacing = lineSpacing
+        para.paragraphSpacing = paragraphSpacing
+        return [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
+            .foregroundColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.92 * alpha),
+            .paragraphStyle: para,
+        ]
+    }
+
+    private static func exactWrappedHeight(for text: String, width: CGFloat, attributes: [NSAttributedString.Key: Any]) -> CGFloat {
+        guard !text.isEmpty, width > 10 else { return 18 }
+        let storage = NSTextStorage(string: text, attributes: attributes)
+        let container = NSTextContainer(containerSize: CGSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        let layout = NSLayoutManager()
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        layout.ensureLayout(for: container)
+        let used = layout.usedRect(for: container)
+        return ceil(max(18.0, used.height))
+    }
+
+    private func measureCard(title: String, body: String) -> CardMetrics {
+        let screenW = max(bounds.width, 1024)
+        let screenH = max(bounds.height, 640)
+        let scale = annotationScale()
+
+        let pad = round(14.0 * scale)
+        let headerH = round(31.0 * scale)
+        let bodyGap = round(10.0 * scale)
+        let cornerR = round(10.5 * scale)
+        let wallH = min(3.5, max(2.2, round(2.5 * scale * 2.0) / 2.0))
+        let titleFontSize = round(10.2 * scale * 2.0) / 2.0
+        let badgeFontSize = round(8.8 * scale * 2.0) / 2.0
+        var bodyFontSize = round(14.0 * scale * 2.0) / 2.0
+
+        // Choose a generous width scaled to the screen, widening gracefully for longer multi-point responses
+        let baseW = min(max(round(screenW * 0.18), 360.0), 560.0)
+        let expandedW = min(max(round(screenW * 0.30), 460.0), 760.0)
+        let maxWideW = min(max(round(screenW * 0.44), 540.0), 920.0)
+        let maxCardH = max(280.0, screenH - 170.0)
+
+        let newlineCount = body.filter { $0 == "\n" }.count
+        var cardW: CGFloat
+        if body.count > 260 || newlineCount >= 3 {
+            cardW = expandedW
+        } else if body.count > 130 || newlineCount >= 2 {
+            cardW = round((baseW + expandedW) * 0.5)
+        } else {
+            cardW = baseW
+        }
+
+        var lineSpacing = round(bodyFontSize * 0.22)
+        var paraSpacing = round(bodyFontSize * 0.28)
+        var bodyH = Self.exactWrappedHeight(
+            for: body,
+            width: cardW - pad * 2,
+            attributes: Self.cardBodyAttributes(
+                fontSize: bodyFontSize,
+                lineSpacing: lineSpacing,
+                paragraphSpacing: paraSpacing,
+                alpha: 1.0
+            )
         )
-        let bodyH = ceil(max(18, bodyBox.height))
-        let totalH = ceil(cardHeaderHeight + 10 + bodyH + cardPad)
-        return (CGSize(width: cardWidth, height: max(74, totalH)), cardHeaderHeight, bodyH)
+        var totalH = ceil(headerH + 2.0 + bodyGap + bodyH + pad + 4.0)
+
+        // If a very long response exceeds viewport height, widen first before gently reducing font size
+        if totalH > maxCardH && cardW < maxWideW {
+            cardW = maxWideW
+            bodyH = Self.exactWrappedHeight(
+                for: body,
+                width: cardW - pad * 2,
+                attributes: Self.cardBodyAttributes(
+                    fontSize: bodyFontSize,
+                    lineSpacing: lineSpacing,
+                    paragraphSpacing: paraSpacing,
+                    alpha: 1.0
+                )
+            )
+            totalH = ceil(headerH + 2.0 + bodyGap + bodyH + pad + 4.0)
+        }
+
+        let minBodyFont: CGFloat = 12.5
+        while totalH > maxCardH && bodyFontSize > minBodyFont {
+            bodyFontSize = max(minBodyFont, bodyFontSize - 0.5)
+            lineSpacing = round(bodyFontSize * 0.18)
+            paraSpacing = round(bodyFontSize * 0.22)
+            bodyH = Self.exactWrappedHeight(
+                for: body,
+                width: cardW - pad * 2,
+                attributes: Self.cardBodyAttributes(
+                    fontSize: bodyFontSize,
+                    lineSpacing: lineSpacing,
+                    paragraphSpacing: paraSpacing,
+                    alpha: 1.0
+                )
+            )
+            totalH = ceil(headerH + 2.0 + bodyGap + bodyH + pad + 4.0)
+        }
+
+        return CardMetrics(
+            size: CGSize(width: cardW, height: max(round(78.0 * scale), totalH)),
+            pad: pad,
+            headerHeight: headerH,
+            bodyHeight: bodyH,
+            bodyGap: bodyGap,
+            cornerRadius: cornerR,
+            wallHeight: wallH,
+            titleFontSize: titleFontSize,
+            badgeFontSize: badgeFontSize,
+            bodyFontSize: bodyFontSize,
+            lineSpacing: lineSpacing,
+            paragraphSpacing: paraSpacing
+        )
     }
 
     // MARK: - Animation Loop (60 Hz On-Demand)
@@ -1874,41 +1997,46 @@ public final class OverlayCanvasView: NSView {
                 cardBorderColor = ResplendentPalette.inkPrimary.withAlphaComponent(0.14)
             }
 
+            let m = card.metrics
             drawStandingKeyRect(
                 cardRect,
-                radius: 10.5,
+                radius: m.cornerRadius,
                 faceColor: ResplendentPalette.surfaceCard,
                 wallColor: ResplendentPalette.keyWallNeutral,
-                wallHeight: 2.5,
+                wallHeight: m.wallHeight,
                 borderColor: cardBorderColor,
                 alpha: card.alpha,
-                shadowBlur: 15.0,
+                shadowBlur: 15.0 * (m.pad / 14.0),
                 in: ctx
             )
 
-            // Header band: Resplendent Gold "HD" reply key badge OR Violet numbered badge + title + upright status tick
-            let pad = Self.cardPad
-            let headerMidY = cardRect.minY + card.headerHeight * 0.5 + 0.5
+            // Header band: Resplendent Gold "HD" reply key badge OR Violet numbered badge + scaled title + upright tick
+            let pad = m.pad
+            let headerMidY = cardRect.minY + m.headerHeight * 0.5 + 0.5
+            let scaleRatio = m.headerHeight / 31.0
             let badgeCode = isReplyCard ? "HD" : String(format: "%02d", idx + 1)
             let badgeFace = isReplyCard ? ResplendentPalette.brandGold : ResplendentPalette.violet
             let badgeWall = isReplyCard ? ResplendentPalette.brandGoldDeep : ResplendentPalette.violetWall
             let badgeInk = isReplyCard ? ResplendentPalette.inkPrimary : NSColor.white
 
-            let badgeRect = CGRect(x: cardRect.minX + pad, y: headerMidY - 8.0, width: 25, height: 15.5)
-            let badgeWallPath = CGPath(roundedRect: badgeRect.offsetBy(dx: 0, dy: 1.2), cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+            let badgeW = round(25.0 * scaleRatio)
+            let badgeH = round(16.0 * scaleRatio)
+            let badgeR = round(4.0 * scaleRatio)
+            let badgeRect = CGRect(x: cardRect.minX + pad, y: headerMidY - badgeH * 0.5, width: badgeW, height: badgeH)
+            let badgeWallPath = CGPath(roundedRect: badgeRect.offsetBy(dx: 0, dy: max(1.2, 1.3 * scaleRatio)), cornerWidth: badgeR, cornerHeight: badgeR, transform: nil)
             ctx.addPath(badgeWallPath)
             ctx.setFillColor(badgeWall.withAlphaComponent(0.95 * card.alpha).cgColor)
             ctx.fillPath()
 
-            let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+            let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: badgeR, cornerHeight: badgeR, transform: nil)
             ctx.addPath(badgePath)
             ctx.setFillColor(badgeFace.withAlphaComponent(0.98 * card.alpha).cgColor)
             ctx.fillPath()
 
             let badgeAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedSystemFont(ofSize: 8.8, weight: .bold),
+                .font: NSFont.monospacedSystemFont(ofSize: m.badgeFontSize, weight: .bold),
                 .foregroundColor: badgeInk.withAlphaComponent(card.alpha),
-                .kern: 0.4,
+                .kern: 0.4 * scaleRatio,
             ]
             let badgeStr = badgeCode as NSString
             let bSz = badgeStr.size(withAttributes: badgeAttrs)
@@ -1918,17 +2046,26 @@ public final class OverlayCanvasView: NSView {
             )
 
             // Uppercase monospace title
-            var tAttrs = Self.cardTitleAttrs
-            tAttrs[.foregroundColor] = ResplendentPalette.inkPrimary.withAlphaComponent(card.alpha)
+            let titlePara = NSMutableParagraphStyle()
+            titlePara.lineBreakMode = .byTruncatingTail
+            let tAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: m.titleFontSize, weight: .bold),
+                .foregroundColor: ResplendentPalette.inkPrimary.withAlphaComponent(card.alpha),
+                .kern: 0.6 * scaleRatio,
+                .paragraphStyle: titlePara,
+            ]
             let upperTitle = item.title.uppercased() as NSString
-            let titleX = badgeRect.maxX + 8.5
-            let titleW = max(40, cardRect.maxX - titleX - 24)
+            let titleLineH = ceil(("Ag" as NSString).size(withAttributes: tAttrs).height)
+            let titleX = badgeRect.maxX + round(8.5 * scaleRatio)
+            let tickW = max(3.0, round(3.0 * scaleRatio))
+            let tickH = round(12.0 * scaleRatio)
+            let titleW = max(40, cardRect.maxX - titleX - pad - tickW - 10.0)
             upperTitle.draw(
-                in: CGRect(x: titleX, y: headerMidY - 6.8, width: titleW, height: 15),
+                in: CGRect(x: titleX, y: headerMidY - titleLineH * 0.5, width: titleW, height: titleLineH),
                 withAttributes: tAttrs
             )
 
-            // Resplendent upright 3x12 status tick on header right
+            // Resplendent upright status tick on header right
             let tickColor: NSColor
             if card.isRetreating {
                 tickColor = ResplendentPalette.statusWarning
@@ -1938,9 +2075,9 @@ public final class OverlayCanvasView: NSView {
                 tickColor = ResplendentPalette.violet
             }
             drawUprightStatusTick(
-                at: CGPoint(x: cardRect.maxX - pad - 3.0, y: headerMidY - 6.0),
-                width: 3.0,
-                height: 12.0,
+                at: CGPoint(x: cardRect.maxX - pad - tickW, y: headerMidY - tickH * 0.5),
+                width: tickW,
+                height: tickH,
                 color: tickColor,
                 isWorking: item.isThinkingPlaceholder,
                 phase: CGFloat(now),
@@ -1949,28 +2086,35 @@ public final class OverlayCanvasView: NSView {
             )
 
             // Engraved horizontal seam under header (indigo groove + white lit lip)
-            let divY = cardRect.minY + card.headerHeight + 2.0
+            let divY = cardRect.minY + m.headerHeight + 2.0
             ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.12 * card.alpha).cgColor)
-            ctx.setLineWidth(0.85)
+            ctx.setLineWidth(0.9)
             ctx.beginPath()
             ctx.move(to: CGPoint(x: cardRect.minX + pad, y: divY))
             ctx.addLine(to: CGPoint(x: cardRect.maxX - pad, y: divY))
             ctx.strokePath()
 
             ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85 * card.alpha).cgColor)
-            ctx.setLineWidth(0.85)
+            ctx.setLineWidth(0.9)
             ctx.beginPath()
             ctx.move(to: CGPoint(x: cardRect.minX + pad, y: divY + 0.9))
             ctx.addLine(to: CGPoint(x: cardRect.maxX - pad, y: divY + 0.9))
             ctx.strokePath()
 
-            // Crisp deep-indigo body text
-            var bAttrs = Self.cardBodyAttrs
-            bAttrs[.foregroundColor] = ResplendentPalette.inkPrimary.withAlphaComponent(0.92 * card.alpha)
-            (item.body as NSString).draw(
-                in: CGRect(x: cardRect.minX + pad, y: divY + 8.5, width: cardRect.width - pad * 2, height: card.bodyHeight + 4),
-                withAttributes: bAttrs
+            // Crisp screen-scaled deep-indigo body text (exact NSTextStorage/NSLayoutManager fit, zero cutoff)
+            let bAttrs = Self.cardBodyAttributes(
+                fontSize: m.bodyFontSize,
+                lineSpacing: m.lineSpacing,
+                paragraphSpacing: m.paragraphSpacing,
+                alpha: card.alpha
             )
+            let bodyRect = CGRect(
+                x: cardRect.minX + pad,
+                y: divY + m.bodyGap,
+                width: cardRect.width - pad * 2,
+                height: m.bodyHeight + 6.0
+            )
+            NSAttributedString(string: item.body, attributes: bAttrs).draw(in: bodyRect)
 
             ctx.restoreGState()
         }

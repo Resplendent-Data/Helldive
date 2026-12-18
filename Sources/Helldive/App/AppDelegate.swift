@@ -597,8 +597,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         replyCardAutoDismissTask?.cancel()
         if autoDismissSeconds > 0 {
+            let readingSeconds = max(autoDismissSeconds, min(24.0, Double(cleaned.count) * 0.045))
             replyCardAutoDismissTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(autoDismissSeconds * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(readingSeconds * 1_000_000_000))
                 guard let self, !Task.isCancelled else { return }
                 self.overlay.dismissAnnotations(tags: ["reply"])
             }

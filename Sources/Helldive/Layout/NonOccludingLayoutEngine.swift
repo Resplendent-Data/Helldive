@@ -147,7 +147,7 @@ public final class NonOccludingLayoutEngine: @unchecked Sendable {
         let cellW = bounds.width / CGFloat(cols)
         let cellH = bounds.height / CGFloat(rows)
         let diag = max(hypot(bounds.width, bounds.height), 1.0)
-        let topSafeRow = max(2, Int(ceil(108.0 / cellH)))
+        let topSafeRow = max(2, Int(ceil(124.0 / cellH)))
         let edgePadCols = 1
         let edgePadRows = 1
 
@@ -374,7 +374,7 @@ public final class NonOccludingLayoutEngine: @unchecked Sendable {
 
     private func fallbackRect(for req: LayoutCardRequest, bounds: CGRect) -> CGRect {
         let x = min(max(req.anchorQuartzPoint.x + 40, bounds.minX + 24), bounds.maxX - req.cardSize.width - 24)
-        let y = min(max(req.anchorQuartzPoint.y - req.cardSize.height * 0.4, bounds.minY + 84), bounds.maxY - req.cardSize.height - 24)
+        let y = min(max(req.anchorQuartzPoint.y - req.cardSize.height * 0.4, bounds.minY + 124), max(bounds.minY + 124, bounds.maxY - req.cardSize.height - 24))
         return CGRect(x: x, y: y, width: req.cardSize.width, height: req.cardSize.height)
     }
 }
