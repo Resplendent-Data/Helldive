@@ -80,6 +80,48 @@ public struct DisplayGeometry: Sendable, Equatable {
         return (min(max(px, 0), Int(maxW)), min(max(py, 0), Int(maxH)))
     }
 
+    /// Convert model-space width/height (`0..IMG_W, 0..IMG_H`, or `0..1` fractions, or `0..1000` fallback) to Quartz points.
+    public func quartzSize(fromModelWidth mw: Double, height mh: Double) -> CGSize {
+        if mw > 0, mw <= 1.0, mh > 0, mh <= 1.0 {
+            return CGSize(
+                width: CGFloat(mw) * quartzBounds.width,
+                height: CGFloat(mh) * quartzBounds.height
+            )
+        }
+        if let imgSz = imagePixelSize, imgSz.width > 1, imgSz.height > 1 {
+            return CGSize(
+                width: CGFloat(mw / Double(imgSz.width)) * quartzBounds.width,
+                height: CGFloat(mh / Double(imgSz.height)) * quartzBounds.height
+            )
+        }
+        return CGSize(
+            width: CGFloat(mw / 1000.0) * quartzBounds.width,
+            height: CGFloat(mh / 1000.0) * quartzBounds.height
+        )
+    }
+
+    /// Convert a model-space radius into isotropic Quartz points (keeps circles circular across aspect ratios).
+    public func quartzRadius(fromModelRadius r: Double) -> CGFloat {
+        guard r > 0 else { return 0 }
+        if r <= 1.0 {
+            return CGFloat(r) * min(quartzBounds.width, quartzBounds.height)
+        }
+        if let imgSz = imagePixelSize, imgSz.width > 1, imgSz.height > 1 {
+            let sx = quartzBounds.width / imgSz.width
+            let sy = quartzBounds.height / imgSz.height
+            return CGFloat(r) * ((sx + sy) * 0.5)
+        }
+        return CGFloat(r / 1000.0) * min(quartzBounds.width, quartzBounds.height)
+    }
+
+    /// Convert an array of model-space `[x, y]` coordinate pairs to global Quartz points.
+    public func quartzPoints(fromModelPoints pts: [[Double]]) -> [CGPoint] {
+        pts.compactMap { pair in
+            guard pair.count >= 2 else { return nil }
+            return quartzPoint(fromModelX: pair[0], y: pair[1])
+        }
+    }
+
     /// Convert normalized coordinates (0...1000, 0...1000) to global Quartz point (used by Clef AX fast path & System 2 OCR/AX overlays).
     public func quartzPoint(fromNormalizedX nx: Double, y ny: Double) -> CGPoint {
         var ax = nx
@@ -261,6 +303,445 @@ public struct ScreenFrameSnapshot: @unchecked Sendable {
     public let changedFraction: Double
 }
 
+public enum OverlayDrawingKind: String, Codable, Sendable {
+    case circle
+    case ellipse
+    case rect
+    case highlight
+    case arrow
+    case line
+    case path
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let parsed = Self.parse(raw) {
+            self = parsed
+            return
+        }
+        throw DecodingError.dataCorruptedError(
+            in: container,
+            debugDescription: "Unknown OverlayDrawingKind: \(raw)"
+        )
+    }
+
+    public static func parse(_ raw: String) -> OverlayDrawingKind? {
+        let norm = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        if let exact = OverlayDrawingKind(rawValue: norm) {
+            return exact
+        }
+        switch norm {
+        case "ring", "draw_circle":
+            return .circle
+        case "oval", "draw_ellipse":
+            return .ellipse
+        case "rectangle", "box", "rounded_rect", "rounded_box", "frame", "brackets", "viewfinder", "draw_rect", "draw_box":
+            return .rect
+        case "marker", "highlighter", "text_highlight", "band", "draw_highlight":
+            return .highlight
+        case "pointer", "vector", "draw_arrow":
+            return .arrow
+        case "segment", "rule", "divider", "draw_line":
+            return .line
+        case "freehand", "pen", "stroke", "polyline", "scribble", "curve", "freeform", "draw_path", "draw_freehand", "sketch":
+            return .path
+        default:
+            return nil
+        }
+    }
+}
+
+private struct FlexibleXYObj: Decodable {
+    let x: Double
+    let y: Double
+}
+
+private func firstPresent<T>(_ values: T?...) -> T? {
+    for v in values {
+        if let v { return v }
+    }
+    return nil
+}
+
+/// Decodes point lists flexibly whether the VLM emits `[[x, y], ...]`, `[{"x": ..., "y": ...}, ...]`, or flat `[x1, y1, x2, y2, ...]`.
+private func decodeFlexiblePoints<K: CodingKey>(from container: KeyedDecodingContainer<K>, key: K) -> [[Double]]? {
+    if let nested = try? container.decodeIfPresent([[Double]].self, forKey: key) {
+        let valid = nested.filter { $0.count >= 2 }
+        return valid.isEmpty ? nil : valid
+    }
+    if let objs = try? container.decodeIfPresent([FlexibleXYObj].self, forKey: key) {
+        let pairs = objs.map { [$0.x, $0.y] }
+        return pairs.isEmpty ? nil : pairs
+    }
+    if let flat = try? container.decodeIfPresent([Double].self, forKey: key), flat.count >= 4 {
+        var pairs: [[Double]] = []
+        var i = 0
+        while i + 1 < flat.count {
+            pairs.append([flat[i], flat[i + 1]])
+            i += 2
+        }
+        return pairs.isEmpty ? nil : pairs
+    }
+    return nil
+}
+
+/// Model-facing specification for one visual drawing primitive in image-pixel coordinates.
+public struct DrawShapeSpec: Codable, Sendable {
+    public let shape: OverlayDrawingKind?
+    public let tag: String?
+    public let target: String?
+    public let x: Double?
+    public let y: Double?
+    public let endX: Double?
+    public let endY: Double?
+    public let radius: Double?
+    public let rx: Double?
+    public let ry: Double?
+    public let width: Double?
+    public let height: Double?
+    public let box: [Double]?
+    public let points: [[Double]]?
+    public let color: String?
+    public let strokeWidth: Double?
+    public let cornerRadius: Double?
+    public let filled: Bool?
+    public let dashed: Bool?
+    public let closed: Bool?
+    public let brackets: Bool?
+    public let label: String?
+    public let durationSeconds: Double?
+
+    public init(
+        shape: OverlayDrawingKind? = nil,
+        tag: String? = nil,
+        target: String? = nil,
+        x: Double? = nil,
+        y: Double? = nil,
+        endX: Double? = nil,
+        endY: Double? = nil,
+        radius: Double? = nil,
+        rx: Double? = nil,
+        ry: Double? = nil,
+        width: Double? = nil,
+        height: Double? = nil,
+        box: [Double]? = nil,
+        points: [[Double]]? = nil,
+        color: String? = nil,
+        strokeWidth: Double? = nil,
+        cornerRadius: Double? = nil,
+        filled: Bool? = nil,
+        dashed: Bool? = nil,
+        closed: Bool? = nil,
+        brackets: Bool? = nil,
+        label: String? = nil,
+        durationSeconds: Double? = nil
+    ) {
+        self.shape = shape
+        self.tag = tag
+        self.target = target
+        self.x = x
+        self.y = y
+        self.endX = endX
+        self.endY = endY
+        self.radius = radius
+        self.rx = rx
+        self.ry = ry
+        self.width = width
+        self.height = height
+        self.box = box
+        self.points = points
+        self.color = color
+        self.strokeWidth = strokeWidth
+        self.cornerRadius = cornerRadius
+        self.filled = filled
+        self.dashed = dashed
+        self.closed = closed
+        self.brackets = brackets
+        self.label = label
+        self.durationSeconds = durationSeconds
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case shape, tag, target, x, y
+        case endX = "end_x"
+        case endY = "end_y"
+        case radius, rx, ry, width, height, box, points, color
+        case strokeWidth = "stroke_width"
+        case cornerRadius = "corner_radius"
+        case filled, dashed, closed, brackets, label
+        case durationSeconds = "duration_s"
+    }
+
+    private enum AliasKeys: String, CodingKey {
+        case type, kind
+        case cx, cy, x1, y1, start_x, start_y, center, from, start
+        case x2, y2, to_x, to_y, to, end
+        case r, radius_x, radius_y, w, h
+        case rect, bounds, bbox
+        case path, stroke
+        case line_width, thickness, fill
+        case text, title
+        case duration, ttl_s, fade_after_s
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let a = try decoder.container(keyedBy: AliasKeys.self)
+
+        let rawShapeStr: String? = firstPresent(
+            try? c.decodeIfPresent(String.self, forKey: .shape),
+            try? a.decodeIfPresent(String.self, forKey: .type),
+            try? a.decodeIfPresent(String.self, forKey: .kind)
+        )
+        self.shape = rawShapeStr.flatMap(OverlayDrawingKind.parse)
+
+        self.tag = try c.decodeIfPresent(String.self, forKey: .tag)
+        self.target = try c.decodeIfPresent(String.self, forKey: .target)
+
+        let fromPair: [Double]? = firstPresent(
+            try? a.decodeIfPresent([Double].self, forKey: .from),
+            try? a.decodeIfPresent([Double].self, forKey: .start),
+            try? a.decodeIfPresent([Double].self, forKey: .center)
+        )
+        let toPair: [Double]? = firstPresent(
+            try? a.decodeIfPresent([Double].self, forKey: .to),
+            try? a.decodeIfPresent([Double].self, forKey: .end)
+        )
+        let fromX: Double? = (fromPair != nil && fromPair!.count >= 2) ? fromPair![0] : nil
+        let fromY: Double? = (fromPair != nil && fromPair!.count >= 2) ? fromPair![1] : nil
+        let toX: Double? = (toPair != nil && toPair!.count >= 2) ? toPair![0] : nil
+        let toY: Double? = (toPair != nil && toPair!.count >= 2) ? toPair![1] : nil
+
+        self.x = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .x),
+            try? a.decodeIfPresent(Double.self, forKey: .cx),
+            try? a.decodeIfPresent(Double.self, forKey: .x1),
+            try? a.decodeIfPresent(Double.self, forKey: .start_x),
+            fromX
+        )
+        self.y = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .y),
+            try? a.decodeIfPresent(Double.self, forKey: .cy),
+            try? a.decodeIfPresent(Double.self, forKey: .y1),
+            try? a.decodeIfPresent(Double.self, forKey: .start_y),
+            fromY
+        )
+        self.endX = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .endX),
+            try? a.decodeIfPresent(Double.self, forKey: .x2),
+            try? a.decodeIfPresent(Double.self, forKey: .to_x),
+            toX
+        )
+        self.endY = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .endY),
+            try? a.decodeIfPresent(Double.self, forKey: .y2),
+            try? a.decodeIfPresent(Double.self, forKey: .to_y),
+            toY
+        )
+
+        self.radius = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .radius),
+            try? a.decodeIfPresent(Double.self, forKey: .r)
+        )
+        self.rx = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .rx),
+            try? a.decodeIfPresent(Double.self, forKey: .radius_x)
+        )
+        self.ry = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .ry),
+            try? a.decodeIfPresent(Double.self, forKey: .radius_y)
+        )
+        self.width = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .width),
+            try? a.decodeIfPresent(Double.self, forKey: .w)
+        )
+        self.height = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .height),
+            try? a.decodeIfPresent(Double.self, forKey: .h)
+        )
+
+        self.box = firstPresent(
+            try? c.decodeIfPresent([Double].self, forKey: .box),
+            try? a.decodeIfPresent([Double].self, forKey: .rect),
+            try? a.decodeIfPresent([Double].self, forKey: .bounds),
+            try? a.decodeIfPresent([Double].self, forKey: .bbox)
+        )
+
+        self.points = firstPresent(
+            decodeFlexiblePoints(from: c, key: .points),
+            decodeFlexiblePoints(from: a, key: .path),
+            decodeFlexiblePoints(from: a, key: .stroke)
+        )
+
+        self.color = try? c.decodeIfPresent(String.self, forKey: .color)
+        self.strokeWidth = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .strokeWidth),
+            try? a.decodeIfPresent(Double.self, forKey: .line_width),
+            try? a.decodeIfPresent(Double.self, forKey: .thickness)
+        )
+        self.cornerRadius = try? c.decodeIfPresent(Double.self, forKey: .cornerRadius)
+        self.filled = firstPresent(
+            try? c.decodeIfPresent(Bool.self, forKey: .filled),
+            try? a.decodeIfPresent(Bool.self, forKey: .fill)
+        )
+        self.dashed = try? c.decodeIfPresent(Bool.self, forKey: .dashed)
+        self.closed = try? c.decodeIfPresent(Bool.self, forKey: .closed)
+        self.brackets = try? c.decodeIfPresent(Bool.self, forKey: .brackets)
+        self.label = firstPresent(
+            try? c.decodeIfPresent(String.self, forKey: .label),
+            try? a.decodeIfPresent(String.self, forKey: .text),
+            try? a.decodeIfPresent(String.self, forKey: .title)
+        )
+        self.durationSeconds = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .durationSeconds),
+            try? a.decodeIfPresent(Double.self, forKey: .duration),
+            try? a.decodeIfPresent(Double.self, forKey: .ttl_s),
+            try? a.decodeIfPresent(Double.self, forKey: .fade_after_s)
+        )
+    }
+
+    /// Infer the most natural drawing primitive when `shape` was omitted.
+    public func inferredKind() -> OverlayDrawingKind {
+        if let s = shape { return s }
+        if let pts = points, pts.count >= 3 { return .path }
+        if rx != nil || ry != nil { return .ellipse }
+        if radius != nil { return .circle }
+        if endX != nil && endY != nil { return .arrow }
+        if let pts = points, pts.count == 2 { return .arrow }
+        if box != nil || (width != nil && height != nil) { return .rect }
+        return .circle
+    }
+}
+
+/// Resolved, global-Quartz drawing primitive ready for OverlayCanvasView rendering and lifecycle fade-out.
+public struct OverlayDrawing: Identifiable, Sendable {
+    public let id: UUID
+    public let tag: String
+    public let kind: OverlayDrawingKind
+    public let quartzRect: CGRect?
+    public let centerQuartz: CGPoint?
+    public let radiusX: CGFloat
+    public let radiusY: CGFloat
+    public let startQuartz: CGPoint?
+    public let endQuartz: CGPoint?
+    public let pointsQuartz: [CGPoint]
+    public let colorName: String
+    public let strokeWidth: CGFloat
+    public let cornerRadius: CGFloat
+    public let filled: Bool
+    public let dashed: Bool
+    public let closed: Bool
+    public let brackets: Bool
+    public let label: String?
+    public let sourceBundleID: String?
+    public let createdAt: CFAbsoluteTime
+    /// Duration in seconds before full fade-out completes; `nil` means persistent until explicitly cleared.
+    public let duration: TimeInterval?
+
+    public init(
+        id: UUID = UUID(),
+        tag: String = "d1",
+        kind: OverlayDrawingKind,
+        quartzRect: CGRect? = nil,
+        centerQuartz: CGPoint? = nil,
+        radiusX: CGFloat = 0,
+        radiusY: CGFloat = 0,
+        startQuartz: CGPoint? = nil,
+        endQuartz: CGPoint? = nil,
+        pointsQuartz: [CGPoint] = [],
+        colorName: String = "orange",
+        strokeWidth: CGFloat = 2.6,
+        cornerRadius: CGFloat = 7.0,
+        filled: Bool = false,
+        dashed: Bool = false,
+        closed: Bool = false,
+        brackets: Bool = false,
+        label: String? = nil,
+        sourceBundleID: String? = nil,
+        createdAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        duration: TimeInterval? = 12.0
+    ) {
+        self.id = id
+        self.tag = tag
+        self.kind = kind
+        self.quartzRect = quartzRect
+        self.centerQuartz = centerQuartz
+        self.radiusX = radiusX
+        self.radiusY = radiusY
+        self.startQuartz = startQuartz
+        self.endQuartz = endQuartz
+        self.pointsQuartz = pointsQuartz
+        self.colorName = colorName
+        self.strokeWidth = strokeWidth
+        self.cornerRadius = cornerRadius
+        self.filled = filled
+        self.dashed = dashed
+        self.closed = closed
+        self.brackets = brackets
+        self.label = label
+        self.sourceBundleID = sourceBundleID
+        self.createdAt = createdAt
+        self.duration = (duration != nil && duration! > 0) ? duration : nil
+    }
+
+    /// Global Quartz bounding rectangle enclosing the shape (including stroke margin & optional label tag).
+    public var boundingQuartzRect: CGRect {
+        let base: CGRect
+        switch kind {
+        case .circle, .ellipse:
+            if let r = quartzRect, r.width > 1, r.height > 1 {
+                base = r
+            } else if let c = centerQuartz {
+                let rx = max(radiusX, 6)
+                let ry = max(radiusY > 0 ? radiusY : radiusX, 6)
+                base = CGRect(x: c.x - rx, y: c.y - ry, width: rx * 2, height: ry * 2)
+            } else {
+                base = .zero
+            }
+        case .rect, .highlight:
+            base = quartzRect ?? .zero
+        case .arrow, .line:
+            if pointsQuartz.count >= 2 {
+                base = Self.boundsOf(pointsQuartz)
+            } else if let s = startQuartz, let e = endQuartz {
+                base = CGRect(
+                    x: min(s.x, e.x),
+                    y: min(s.y, e.y),
+                    width: abs(e.x - s.x),
+                    height: abs(e.y - s.y)
+                )
+            } else {
+                base = .zero
+            }
+        case .path:
+            base = Self.boundsOf(pointsQuartz)
+        }
+        let pad = max(24.0, strokeWidth * 3.0 + 16.0)
+        let extraTop: CGFloat = (label?.isEmpty == false) ? 34.0 : 0.0
+        return CGRect(
+            x: base.minX - pad,
+            y: base.minY - pad - extraTop,
+            width: base.width + pad * 2 + ((label?.isEmpty == false) ? 140.0 : 0.0),
+            height: base.height + pad * 2 + extraTop
+        )
+    }
+
+    private static func boundsOf(_ pts: [CGPoint]) -> CGRect {
+        guard let first = pts.first else { return .zero }
+        var minX = first.x, maxX = first.x
+        var minY = first.y, maxY = first.y
+        for p in pts.dropFirst() {
+            minX = min(minX, p.x); maxX = max(maxX, p.x)
+            minY = min(minY, p.y); maxY = max(maxY, p.y)
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+}
+
 public enum AgentActionKind: String, Codable, Sendable {
     case click
     case doubleClick = "double_click"
@@ -279,6 +760,8 @@ public enum AgentActionKind: String, Codable, Sendable {
     case clearRegion = "clear_region"
     case fullScreen = "full_screen"
     case writeNotes = "write_notes"
+    case draw
+    case clearDrawings = "clear_drawings"
     case dismissOverlays = "dismiss_overlays"
     case annotate
     case explain
@@ -303,6 +786,12 @@ public enum AgentActionKind: String, Codable, Sendable {
             self = .fullScreen
         case "save_notes", "update_notes", "append_notes", "scratchpad", "note":
             self = .writeNotes
+        case "draw_shape", "draw_shapes", "draw_circle", "draw_ellipse", "draw_rect", "draw_box",
+             "draw_highlight", "highlight", "draw_arrow", "arrow", "draw_line", "draw_path",
+             "draw_freehand", "sketch", "markup", "circle", "box":
+            self = .draw
+        case "clear_draw", "clear_shapes", "clear_markup", "erase", "erase_drawings", "remove_drawings":
+            self = .clearDrawings
         case "left_click", "tap", "press_button":
             self = .click
         case "drag_and_drop", "drag_drop", "move_piece":
@@ -337,9 +826,9 @@ public struct AgentDecision: Codable, Sendable {
     public let modifiers: [String]?    // e.g. ["shift"], ["cmd"], ["opt"] (for drag/click)
     public let x: Double?
     public let y: Double?
-    public let endX: Double?           // drag destination x (0..1000)
-    public let endY: Double?           // drag destination y (0..1000)
-    public let box: [Double]?          // [x1, y1, x2, y2] in 0..1000 (for inspect_region / wait_for_change / annotate)
+    public let endX: Double?           // drag / arrow / line destination x
+    public let endY: Double?           // drag / arrow / line destination y
+    public let box: [Double]?          // [x1, y1, x2, y2] (for inspect_region / wait_for_change / annotate / draw)
     public let text: String?
     public let key: String?
     public let keys: [String]?         // Chained hotkeys/actions, e.g. ["shift+a", "m", "u"] or ["cmd+t", "type:stripe.com", "return"]
@@ -359,6 +848,26 @@ public struct AgentDecision: Codable, Sendable {
     public let memory: String?
     public let think: String?          // "fast" | "minimal" | "low" | "medium" | "high" | "max"
     public let append: Bool?           // for write_notes (append vs replace workspace scratchpad)
+    // Visual drawing overlay fields (`draw` / `clear_drawings`)
+    public let shape: OverlayDrawingKind?
+    public let shapes: [DrawShapeSpec]?
+    public let radius: Double?
+    public let rx: Double?
+    public let ry: Double?
+    public let width: Double?
+    public let height: Double?
+    public let points: [[Double]]?
+    public let color: String?
+    public let strokeWidth: Double?
+    public let cornerRadius: Double?
+    public let filled: Bool?
+    public let dashed: Bool?
+    public let closed: Bool?
+    public let brackets: Bool?
+    public let label: String?
+    public let durationSeconds: Double?
+    public let clearExisting: Bool?
+    public let tag: String?
 
     public init(
         action: AgentActionKind,
@@ -391,7 +900,26 @@ public struct AgentDecision: Codable, Sendable {
         plan: String? = nil,
         memory: String? = nil,
         think: String? = nil,
-        append: Bool? = nil
+        append: Bool? = nil,
+        shape: OverlayDrawingKind? = nil,
+        shapes: [DrawShapeSpec]? = nil,
+        radius: Double? = nil,
+        rx: Double? = nil,
+        ry: Double? = nil,
+        width: Double? = nil,
+        height: Double? = nil,
+        points: [[Double]]? = nil,
+        color: String? = nil,
+        strokeWidth: Double? = nil,
+        cornerRadius: Double? = nil,
+        filled: Bool? = nil,
+        dashed: Bool? = nil,
+        closed: Bool? = nil,
+        brackets: Bool? = nil,
+        label: String? = nil,
+        durationSeconds: Double? = nil,
+        clearExisting: Bool? = nil,
+        tag: String? = nil
     ) {
         self.action = action
         self.done = done
@@ -424,6 +952,25 @@ public struct AgentDecision: Codable, Sendable {
         self.memory = memory
         self.think = think
         self.append = append
+        self.shape = shape
+        self.shapes = shapes
+        self.radius = radius
+        self.rx = rx
+        self.ry = ry
+        self.width = width
+        self.height = height
+        self.points = points
+        self.color = color
+        self.strokeWidth = strokeWidth
+        self.cornerRadius = cornerRadius
+        self.filled = filled
+        self.dashed = dashed
+        self.closed = closed
+        self.brackets = brackets
+        self.label = label
+        self.durationSeconds = durationSeconds
+        self.clearExisting = clearExisting
+        self.tag = tag
     }
 
     enum CodingKeys: String, CodingKey {
@@ -446,6 +993,224 @@ public struct AgentDecision: Codable, Sendable {
         case stickyRegion = "sticky"
         case clearRegion = "clear_region"
         case plan, memory, think, append
+        case shape, shapes, radius, rx, ry, width, height, points, color
+        case strokeWidth = "stroke_width"
+        case cornerRadius = "corner_radius"
+        case filled, dashed, closed, brackets, label
+        case durationSeconds = "duration_s"
+        case clearExisting = "clear_existing"
+        case tag
+    }
+
+    private enum ExtraKeys: String, CodingKey {
+        case type, kind, r, radius_x, radius_y, w, h
+        case cx, cy, x1, y1, x2, y2, from, to, start, end, center
+        case rect, bounds, bbox, path, stroke
+        case line_width, thickness, fill, duration, ttl_s, fade_after_s, replace, tags
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let e = try decoder.container(keyedBy: ExtraKeys.self)
+
+        let rawActionStr = try c.decode(String.self, forKey: .action)
+        self.action = try c.decode(AgentActionKind.self, forKey: .action)
+        self.done = try c.decodeIfPresent(Bool.self, forKey: .done)
+        self.refine = try c.decodeIfPresent(Bool.self, forKey: .refine)
+        self.target = try c.decodeIfPresent(String.self, forKey: .target)
+        self.targetId = try c.decodeIfPresent(String.self, forKey: .targetId)
+        self.app = try c.decodeIfPresent(String.self, forKey: .app)
+        self.button = try c.decodeIfPresent(String.self, forKey: .button)
+        self.modifiers = try c.decodeIfPresent([String].self, forKey: .modifiers)
+
+        let fromPair: [Double]? = firstPresent(
+            try? e.decodeIfPresent([Double].self, forKey: .from),
+            try? e.decodeIfPresent([Double].self, forKey: .start),
+            try? e.decodeIfPresent([Double].self, forKey: .center)
+        )
+        let toPair: [Double]? = firstPresent(
+            try? e.decodeIfPresent([Double].self, forKey: .to),
+            try? e.decodeIfPresent([Double].self, forKey: .end)
+        )
+        let fromX: Double? = (fromPair != nil && fromPair!.count >= 2) ? fromPair![0] : nil
+        let fromY: Double? = (fromPair != nil && fromPair!.count >= 2) ? fromPair![1] : nil
+        let toX: Double? = (toPair != nil && toPair!.count >= 2) ? toPair![0] : nil
+        let toY: Double? = (toPair != nil && toPair!.count >= 2) ? toPair![1] : nil
+
+        self.x = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .x),
+            try? e.decodeIfPresent(Double.self, forKey: .cx),
+            try? e.decodeIfPresent(Double.self, forKey: .x1),
+            fromX
+        )
+        self.y = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .y),
+            try? e.decodeIfPresent(Double.self, forKey: .cy),
+            try? e.decodeIfPresent(Double.self, forKey: .y1),
+            fromY
+        )
+        self.endX = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .endX),
+            try? e.decodeIfPresent(Double.self, forKey: .x2),
+            toX
+        )
+        self.endY = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .endY),
+            try? e.decodeIfPresent(Double.self, forKey: .y2),
+            toY
+        )
+
+        self.box = firstPresent(
+            try? c.decodeIfPresent([Double].self, forKey: .box),
+            try? e.decodeIfPresent([Double].self, forKey: .rect),
+            try? e.decodeIfPresent([Double].self, forKey: .bounds),
+            try? e.decodeIfPresent([Double].self, forKey: .bbox)
+        )
+
+        self.text = try c.decodeIfPresent(String.self, forKey: .text)
+        self.key = try c.decodeIfPresent(String.self, forKey: .key)
+        self.keys = try c.decodeIfPresent([String].self, forKey: .keys)
+        self.thenKeys = try c.decodeIfPresent([String].self, forKey: .thenKeys)
+        self.scrollDirection = try c.decodeIfPresent(String.self, forKey: .scrollDirection)
+        self.scrollDeltaY = try c.decodeIfPresent(Double.self, forKey: .scrollDeltaY)
+        self.scrollDeltaX = try c.decodeIfPresent(Double.self, forKey: .scrollDeltaX)
+        self.windowPreset = try c.decodeIfPresent(String.self, forKey: .windowPreset)
+        self.dismissOverlays = firstPresent(
+            try? c.decodeIfPresent([String].self, forKey: .dismissOverlays),
+            try? e.decodeIfPresent([String].self, forKey: .tags)
+        )
+        self.speak = try c.decodeIfPresent(String.self, forKey: .speak)
+        self.explainPrompt = try c.decodeIfPresent(String.self, forKey: .explainPrompt)
+        self.timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds)
+        self.stickyRegion = try c.decodeIfPresent(Bool.self, forKey: .stickyRegion)
+        self.clearRegion = try c.decodeIfPresent(Bool.self, forKey: .clearRegion)
+        self.plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        self.memory = try c.decodeIfPresent(String.self, forKey: .memory)
+        self.think = try c.decodeIfPresent(String.self, forKey: .think)
+        self.append = try c.decodeIfPresent(Bool.self, forKey: .append)
+
+        let explicitShapeStr: String? = firstPresent(
+            try? c.decodeIfPresent(String.self, forKey: .shape),
+            try? e.decodeIfPresent(String.self, forKey: .type),
+            try? e.decodeIfPresent(String.self, forKey: .kind)
+        )
+        self.shape = explicitShapeStr.flatMap(OverlayDrawingKind.parse)
+            ?? OverlayDrawingKind.parse(rawActionStr)
+        self.shapes = try? c.decodeIfPresent([DrawShapeSpec].self, forKey: .shapes)
+        self.radius = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .radius),
+            try? e.decodeIfPresent(Double.self, forKey: .r)
+        )
+        self.rx = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .rx),
+            try? e.decodeIfPresent(Double.self, forKey: .radius_x)
+        )
+        self.ry = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .ry),
+            try? e.decodeIfPresent(Double.self, forKey: .radius_y)
+        )
+        self.width = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .width),
+            try? e.decodeIfPresent(Double.self, forKey: .w)
+        )
+        self.height = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .height),
+            try? e.decodeIfPresent(Double.self, forKey: .h)
+        )
+        self.points = firstPresent(
+            decodeFlexiblePoints(from: c, key: .points),
+            decodeFlexiblePoints(from: e, key: .path),
+            decodeFlexiblePoints(from: e, key: .stroke)
+        )
+        self.color = try? c.decodeIfPresent(String.self, forKey: .color)
+        self.strokeWidth = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .strokeWidth),
+            try? e.decodeIfPresent(Double.self, forKey: .line_width),
+            try? e.decodeIfPresent(Double.self, forKey: .thickness)
+        )
+        self.cornerRadius = try? c.decodeIfPresent(Double.self, forKey: .cornerRadius)
+        self.filled = firstPresent(
+            try? c.decodeIfPresent(Bool.self, forKey: .filled),
+            try? e.decodeIfPresent(Bool.self, forKey: .fill)
+        )
+        self.dashed = try? c.decodeIfPresent(Bool.self, forKey: .dashed)
+        self.closed = try? c.decodeIfPresent(Bool.self, forKey: .closed)
+        self.brackets = try? c.decodeIfPresent(Bool.self, forKey: .brackets)
+        self.label = try? c.decodeIfPresent(String.self, forKey: .label)
+        self.durationSeconds = firstPresent(
+            try? c.decodeIfPresent(Double.self, forKey: .durationSeconds),
+            try? e.decodeIfPresent(Double.self, forKey: .duration),
+            try? e.decodeIfPresent(Double.self, forKey: .ttl_s),
+            try? e.decodeIfPresent(Double.self, forKey: .fade_after_s)
+        )
+        self.clearExisting = firstPresent(
+            try? c.decodeIfPresent(Bool.self, forKey: .clearExisting),
+            try? e.decodeIfPresent(Bool.self, forKey: .replace)
+        )
+        self.tag = try? c.decodeIfPresent(String.self, forKey: .tag)
+    }
+
+    /// Returns the list of drawing specs from either batch `shapes: [...]` or top-level single-shape fields.
+    public func resolvedDrawSpecs() -> [DrawShapeSpec] {
+        if let batch = shapes, !batch.isEmpty {
+            return batch.map { item in
+                DrawShapeSpec(
+                    shape: item.shape ?? self.shape,
+                    tag: item.tag ?? self.tag,
+                    target: item.target ?? self.target,
+                    x: item.x,
+                    y: item.y,
+                    endX: item.endX,
+                    endY: item.endY,
+                    radius: item.radius,
+                    rx: item.rx,
+                    ry: item.ry,
+                    width: item.width,
+                    height: item.height,
+                    box: item.box,
+                    points: item.points,
+                    color: item.color ?? self.color,
+                    strokeWidth: item.strokeWidth ?? self.strokeWidth,
+                    cornerRadius: item.cornerRadius ?? self.cornerRadius,
+                    filled: item.filled ?? self.filled,
+                    dashed: item.dashed ?? self.dashed,
+                    closed: item.closed ?? self.closed,
+                    brackets: item.brackets ?? self.brackets,
+                    label: item.label,
+                    durationSeconds: item.durationSeconds ?? self.durationSeconds
+                )
+            }
+        }
+        guard shape != nil || box != nil || points != nil || radius != nil || rx != nil || ry != nil || (x != nil && y != nil) else {
+            return []
+        }
+        return [
+            DrawShapeSpec(
+                shape: shape,
+                tag: tag,
+                target: target,
+                x: x,
+                y: y,
+                endX: endX,
+                endY: endY,
+                radius: radius,
+                rx: rx,
+                ry: ry,
+                width: width,
+                height: height,
+                box: box,
+                points: points,
+                color: color,
+                strokeWidth: strokeWidth,
+                cornerRadius: cornerRadius,
+                filled: filled,
+                dashed: dashed,
+                closed: closed,
+                brackets: brackets,
+                label: label ?? text,
+                durationSeconds: durationSeconds
+            ),
+        ]
     }
 }
 

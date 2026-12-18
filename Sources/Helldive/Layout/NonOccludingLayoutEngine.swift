@@ -62,7 +62,8 @@ public final class NonOccludingLayoutEngine: @unchecked Sendable {
         vision: VisionAnalysis?,
         caretQuartzFrame: CGRect?,
         activeWindowQuartzFrame: CGRect?,
-        mouseQuartzPosition: CGPoint
+        mouseQuartzPosition: CGPoint,
+        extraObstacleRects: [CGRect] = []
     ) -> LayoutSolveOutput {
         let t0 = CFAbsoluteTimeGetCurrent()
         let bounds = display.quartzBounds
@@ -127,13 +128,16 @@ public final class NonOccludingLayoutEngine: @unchecked Sendable {
         let mouseCost: Float = isDwelling ? 32.0 : 24.0
         addCircleCost(center: mouseQuartzPosition, radius: mouseRadius, cost: mouseCost, to: &grid, bounds: bounds)
 
-        // 5. Protect all anchor UI elements themselves so cards tether beside them instead of covering them
+        // 5. Protect all anchor UI elements themselves and active screen drawings so cards dodge them
         for req in requests {
             if let hr = req.highlightQuartzRect {
                 addRectCost(hr.insetBy(dx: -12, dy: -12), cost: 18.0, to: &grid, bounds: bounds)
             } else {
                 addCircleCost(center: req.anchorQuartzPoint, radius: 42.0, cost: 16.0, to: &grid, bounds: bounds)
             }
+        }
+        for obsRect in extraObstacleRects where obsRect.width > 2 && obsRect.height > 2 {
+            addRectCost(obsRect.insetBy(dx: -8, dy: -8), cost: 20.0, to: &grid, bounds: bounds)
         }
 
         // 6. Build 2D Summed-Area Table (Integral Image) for O(1) candidate rectangle evaluation

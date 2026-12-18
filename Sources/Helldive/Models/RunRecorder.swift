@@ -165,6 +165,11 @@ public final class RunRecorder: @unchecked Sendable {
             if let rx = decision.x, let ry = decision.y { entry["rawXY"] = [rx, ry] }
             if let ex = decision.endX, let ey = decision.endY { entry["rawEndXY"] = [ex, ey] }
             if let box = decision.box { entry["rawBox"] = box }
+            if decision.action == .draw {
+                let specs = decision.resolvedDrawSpecs()
+                entry["drawCount"] = specs.count
+                entry["drawShapes"] = specs.map { $0.inferredKind().rawValue }
+            }
             if let mp = mappedPx { entry["mappedImagePx"] = [Int(mp.x.rounded()), Int(mp.y.rounded())] }
             if let qp = targetQuartzPoint { entry["mappedQuartzPt"] = [Int(qp.x.rounded()), Int(qp.y.rounded())] }
             if let imgFile = savedImagePath { entry["imageFile"] = imgFile }

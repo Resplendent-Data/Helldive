@@ -1018,7 +1018,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         cropWidthPx: CGFloat = 380,
         cropHeightPx: CGFloat = 240,
         maxShiftPt: CGFloat = 135
-    ) -> (point: CGPoint, matchedText: String, latencyMs: Double)? {
+    ) -> (point: CGPoint, quartzRect: CGRect, matchedText: String, latencyMs: Double)? {
         let t0 = CFAbsoluteTimeGetCurrent()
         let extracted: (cgImage: CGImage, cropQuartz: CGRect)? = captureQueue.sync {
             guard let pb = self.latestPixelBuffer, let disp = self.latestDisplay else { return nil }
@@ -1100,6 +1100,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
 
         var bestScore: Double = 0
         var bestPoint: CGPoint?
+        var bestRect: CGRect?
         var bestText: String = ""
         var bestDist: CGFloat = .greatestFiniteMagnitude
 
@@ -1145,6 +1146,12 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             // Vision normalized coordinates have bottom-left origin; convert to Quartz top-left
             let qx = cropQuartz.origin.x + normBox.midX * cropQuartz.width
             let qy = cropQuartz.origin.y + (1.0 - normBox.midY) * cropQuartz.height
+            let qRect = CGRect(
+                x: cropQuartz.origin.x + normBox.minX * cropQuartz.width,
+                y: cropQuartz.origin.y + (1.0 - normBox.maxY) * cropQuartz.height,
+                width: normBox.width * cropQuartz.width,
+                height: normBox.height * cropQuartz.height
+            )
             let pt = CGPoint(x: qx, y: qy)
             let dist = hypot(pt.x - quartzCenter.x, pt.y - quartzCenter.y)
             guard dist <= maxShiftPt else { continue }
@@ -1155,14 +1162,15 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             if combined > bestCombined {
                 bestScore = score
                 bestPoint = pt
+                bestRect = qRect
                 bestText = rawText
                 bestDist = dist
             }
         }
 
-        guard let finalPt = bestPoint else { return nil }
+        guard let finalPt = bestPoint, let finalRect = bestRect else { return nil }
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        return (finalPt, bestText, ms)
+        return (finalPt, finalRect, bestText, ms)
     }
 
     // MARK: - Private (captureQueue only)

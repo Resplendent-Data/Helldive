@@ -69,8 +69,8 @@ public actor QwenOllamaClient {
     /// Minimal, general-purpose system prompt (~330 tokens, 100% KV-cached via `seedSystemPrefix()`).
     /// Defines ONLY the coordinate space and available actions — ZERO scenario-specific prescriptions!
     private static let systemPrompt = """
-    You are Helldive, a silent macOS computer-use agent. You have no voice output; communicate with the user visually via on-screen annotation cards (`annotate` / `explain`) or your brief `speak` status text.
-    Style rule: You are strictly forbidden from using em dashes (U+2014) anywhere in any text you write, type, or display (including `text`, `speak`, and annotation cards). Use commas, periods, colons, or regular hyphens instead.
+    You are Helldive, a silent macOS computer-use agent. You have no voice output; communicate with the user visually via on-screen annotation cards (`annotate` / `explain`), screen drawings (`draw`), or your brief `speak` status text.
+    Style rule: You are strictly forbidden from using em dashes (U+2014) anywhere in any text you write, type, or display (including `text`, `speak`, `label`, and annotation cards). Use commas, periods, colons, or regular hyphens instead.
     Each turn provides live visual screenshots and objective system context.
     Coordinates are exact image pixel integers (x in 0..W, y in 0..H) with (0,0) at top-left. Boxes are [x1,y1,x2,y2].
     Respond with ONE valid JSON object ONLY (no markdown fences). Omit unused fields. Always include "action", "done" (bool), and "speak" (short visual status/reply).
@@ -89,6 +89,8 @@ public actor QwenOllamaClient {
     - full_screen: {} (capture the full desktop on the next turn)
     - write_notes: {text, append?} (persist structured notes to external session scratchpad)
     - wait_for_change: {timeout_s?, box?} (wait passively until visual pixels change)
+    - draw: {shape?: "circle|ellipse|rect|highlight|arrow|line|path", x?, y?, radius?, rx?, ry?, box?, end_x?, end_y?, points?: [[x,y],...], color?: "orange|red|amber|green|charcoal|white|gray|#RRGGBB", stroke_width?, filled?, dashed?, closed?, brackets?, label?, target?, duration_s?, tag?, clear_existing?, shapes?: [{...}]} (draw visual callouts on screen; duration_s defaults to 12s with fade-out, 0 keeps until cleared)
+    - clear_drawings: {dismiss_overlays?: ["all" | tag]} (clear drawn shapes)
     - explain: {explain_prompt?} | annotate: {x, y, text} | dismiss_overlays: {dismiss_overlays?}
     - wait | done: {}
 
@@ -249,6 +251,7 @@ public actor QwenOllamaClient {
         axSnapshot: AXSnapshot,
         appProfileSummary: String,
         activeOverlays: [OverlayAnnotation],
+        activeDrawings: [OverlayDrawing] = [],
         freshFrame: ScreenFrameSnapshot?,
         onThinkingUpdate: (@Sendable (String) -> Void)? = nil
     ) async throws -> (decision: AgentDecision, metrics: LatencyMetrics, usedDisplay: DisplayGeometry, thinking: String, rawJSON: String, observationHeader: String) {
@@ -396,6 +399,13 @@ public actor QwenOllamaClient {
         if !activeOverlays.isEmpty {
             let ov = activeOverlays.map { "\($0.tag):\"\($0.title.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
             curLines.append("Active overlays: [\(ov)]")
+        }
+        if !activeDrawings.isEmpty {
+            let dr = activeDrawings.map { d -> String in
+                let lbl = (d.label?.isEmpty == false) ? ":\"\(d.label!.replacingOccurrences(of: "\"", with: "'"))\"" : ""
+                return "\(d.tag)(\(d.kind.rawValue)\(lbl))"
+            }.joined(separator: ", ")
+            curLines.append("Active drawings: [\(dr)]")
         }
         let currentTurnText = curLines.joined(separator: "\n")
 
@@ -886,7 +896,18 @@ public actor QwenOllamaClient {
             "click", "double_click", "right_click", "middle_click", "drag", "hover", "point",
             "type", "key", "scroll", "window_action", "focus_app", "wait_for_change",
             "inspect_region", "clear_region", "full_screen", "write_notes",
+            "draw", "clear_drawings",
             "dismiss_overlays", "annotate", "explain", "wait", "done",
+        ]
+        let drawAliasToShape: [String: String] = [
+            "draw_circle": "circle", "circle": "circle",
+            "draw_ellipse": "ellipse", "ellipse": "ellipse",
+            "draw_rect": "rect", "draw_box": "rect", "rect": "rect",
+            "draw_highlight": "highlight", "highlight": "highlight",
+            "draw_arrow": "arrow", "arrow": "arrow",
+            "draw_line": "line", "line": "line",
+            "draw_path": "path", "draw_freehand": "path", "sketch": "path",
+            "draw_shape": "", "draw_shapes": "", "markup": "",
         ]
         if !trimmedArgs.isEmpty,
            let data = trimmedArgs.data(using: .utf8),
@@ -896,6 +917,15 @@ public actor QwenOllamaClient {
                 let loweredName = trimmedName.lowercased()
                 if validActions.contains(loweredName) {
                     obj["action"] = loweredName
+                } else if let mappedShape = drawAliasToShape[loweredName] {
+                    obj["action"] = "draw"
+                    if !mappedShape.isEmpty && obj["shape"] == nil && obj["shapes"] == nil {
+                        obj["shape"] = mappedShape
+                    }
+                } else if ["clear_draw", "clear_shapes", "clear_markup", "erase", "erase_drawings"].contains(loweredName) {
+                    obj["action"] = "clear_drawings"
+                } else if obj["shapes"] != nil || obj["shape"] != nil || obj["points"] != nil || obj["radius"] != nil || obj["r"] != nil || obj["rx"] != nil || obj["ry"] != nil {
+                    obj["action"] = "draw"
                 } else if obj["keys"] != nil || obj["key"] != nil {
                     obj["action"] = "key"
                 } else if obj["end_x"] != nil || obj["end_y"] != nil {
@@ -925,6 +955,9 @@ public actor QwenOllamaClient {
         }
         if !trimmedName.isEmpty && trimmedArgs.isEmpty && validActions.contains(trimmedName.lowercased()) {
             return "{\"action\":\"\(trimmedName.lowercased())\"}"
+        }
+        if !trimmedName.isEmpty && trimmedArgs.isEmpty && ["clear_draw", "clear_shapes", "clear_markup", "erase", "erase_drawings"].contains(trimmedName.lowercased()) {
+            return "{\"action\":\"clear_drawings\"}"
         }
         return nil
     }

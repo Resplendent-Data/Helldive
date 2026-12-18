@@ -300,6 +300,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         axInspector: AccessibilityInspector,
         appRegistry: AppFrecencyRegistry,
         overlay: OverlayPanelController,
+        screenWatcher: ScreenWatcher? = nil,
         sourceBundleID: String?,
         dryRun: Bool
     ) async -> String {
@@ -340,7 +341,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         let imgTag = display.imagePixelSize.map { "\(Int($0.width))x\(Int($0.height))" } ?? "norm1000"
         DiagnosticsLog.log("EXEC action=\(decision.action.rawValue) targetId=\(decision.targetId ?? "nil") img=\(imgTag) raw=(\(decision.x ?? -1),\(decision.y ?? -1)) box=\(String(describing: decision.box)) -> quartzPt=\(String(describing: targetPoint)) displayBounds=\(display.quartzBounds)")
 
-        if let rect = targetRect {
+        if let rect = targetRect, decision.action != .draw {
             overlay.showHighlight(quartzRect: rect, duration: 3.0)
         }
 
@@ -543,6 +544,37 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             }
             return "Could not find app \"\(name)\""
 
+        case .draw:
+            let specs = decision.resolvedDrawSpecs()
+            let built = buildOverlayDrawings(
+                from: specs,
+                display: display,
+                screenWatcher: screenWatcher,
+                sourceBundleID: sourceBundleID
+            )
+            let replaceExisting = decision.clearExisting ?? false
+            if built.isEmpty {
+                if replaceExisting {
+                    overlay.clearDrawings()
+                    return "Cleared drawings (no valid new shapes)"
+                }
+                return "No valid drawing coordinates provided"
+            }
+            overlay.addDrawings(built, replaceExisting: replaceExisting)
+            let summary = built.map { d in
+                let lbl = (d.label?.isEmpty == false) ? " \"\(d.label!.prefix(20))\"" : ""
+                return "\(d.kind.rawValue)\(lbl)"
+            }.joined(separator: ", ")
+            DiagnosticsLog.log("DRAW count=\(built.count) replace=\(replaceExisting) shapes=[\(summary)]")
+            return "Drew \(built.count) shape(s): \(summary)"
+
+        case .clearDrawings:
+            let tags = decision.dismissOverlays ?? (decision.tag.map { [$0] } ?? ["all"])
+            overlay.dismissDrawings(tags: tags, fadeOut: true)
+            overlay.hideCursor()
+            DiagnosticsLog.log("DRAW_CLEAR tags=\(tags)")
+            return "Cleared drawings (\(tags.joined(separator: ", ")))"
+
         case .dismissOverlays:
             let tags = decision.dismissOverlays ?? ["all"]
             overlay.dismissAnnotations(tags: tags)
@@ -573,6 +605,258 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             }
             return decision.speak ?? "Waiting"
         }
+    }
+
+    // MARK: - Programmatic Screen Drawing Builder
+
+    @MainActor
+    private func buildOverlayDrawings(
+        from specs: [DrawShapeSpec],
+        display: DisplayGeometry,
+        screenWatcher: ScreenWatcher?,
+        sourceBundleID: String?
+    ) -> [OverlayDrawing] {
+        var result: [OverlayDrawing] = []
+        let now = CFAbsoluteTimeGetCurrent()
+
+        for (idx, spec) in specs.enumerated() {
+            let kind = spec.inferredKind()
+            let tag = (spec.tag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? spec.tag!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : "d\(idx + 1)"
+            let colorName = spec.color ?? "orange"
+            let strokeW = CGFloat(spec.strokeWidth ?? (kind == .path ? 3.0 : 2.6))
+            let cornerR = CGFloat(spec.cornerRadius ?? 7.0)
+            let filled = spec.filled ?? false
+            let dashed = spec.dashed ?? false
+            let closed = spec.closed ?? false
+            let brackets = spec.brackets ?? false
+            let label = spec.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let duration: TimeInterval? = {
+                if let d = spec.durationSeconds {
+                    return d > 0 ? d : nil
+                }
+                return 12.0
+            }()
+            let targetText = spec.target?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            switch kind {
+            case .circle:
+                var center: CGPoint?
+                var radiusPt: CGFloat = 0
+
+                if let box = spec.box, let r = display.quartzRect(fromModelBox: box) {
+                    center = CGPoint(x: r.midX, y: r.midY)
+                    radiusPt = max(r.width, r.height) * 0.54 + 4.0
+                } else if let mx = spec.x, let my = spec.y {
+                    var c = display.quartzPoint(fromModelX: mx, y: my)
+                    var ocrRect: CGRect?
+                    if let t = targetText, !t.isEmpty, let hit = screenWatcher?.locateTextTargetInCrop(aroundQuartz: c, target: t) {
+                        c = hit.point
+                        ocrRect = hit.quartzRect
+                    }
+                    center = c
+                    if let rad = spec.radius, rad > 0 {
+                        radiusPt = max(display.quartzRadius(fromModelRadius: rad), 8.0)
+                    } else if let or = ocrRect {
+                        radiusPt = min(max(max(or.width, or.height) * 0.58 + 8.0, 20.0), 160.0)
+                    } else {
+                        radiusPt = 34.0
+                    }
+                }
+                guard let c = center else { continue }
+                result.append(OverlayDrawing(
+                    tag: tag,
+                    kind: .circle,
+                    centerQuartz: c,
+                    radiusX: radiusPt,
+                    radiusY: radiusPt,
+                    colorName: colorName,
+                    strokeWidth: strokeW,
+                    cornerRadius: cornerR,
+                    filled: filled,
+                    dashed: dashed,
+                    closed: true,
+                    brackets: false,
+                    label: label,
+                    sourceBundleID: sourceBundleID,
+                    createdAt: now,
+                    duration: duration
+                ))
+
+            case .ellipse:
+                var qRect: CGRect?
+                var center: CGPoint?
+                var rxPt: CGFloat = 0
+                var ryPt: CGFloat = 0
+
+                if let box = spec.box, let r = display.quartzRect(fromModelBox: box) {
+                    qRect = r
+                } else if let mx = spec.x, let my = spec.y {
+                    var c = display.quartzPoint(fromModelX: mx, y: my)
+                    var ocrRect: CGRect?
+                    if let t = targetText, !t.isEmpty, let hit = screenWatcher?.locateTextTargetInCrop(aroundQuartz: c, target: t) {
+                        c = hit.point
+                        ocrRect = hit.quartzRect
+                    }
+                    center = c
+                    if let rx = spec.rx, let ry = spec.ry, rx > 0, ry > 0 {
+                        let sz = display.quartzSize(fromModelWidth: rx, height: ry)
+                        rxPt = max(sz.width, 8.0)
+                        ryPt = max(sz.height, 8.0)
+                    } else if let w = spec.width, let h = spec.height, w > 0, h > 0 {
+                        let sz = display.quartzSize(fromModelWidth: w, height: h)
+                        rxPt = max(sz.width * 0.5, 8.0)
+                        ryPt = max(sz.height * 0.5, 8.0)
+                    } else if let or = ocrRect {
+                        rxPt = max(or.width * 0.5 + 12.0, 22.0)
+                        ryPt = max(or.height * 0.5 + 8.0, 14.0)
+                    } else if let rad = spec.radius, rad > 0 {
+                        let r = max(display.quartzRadius(fromModelRadius: rad), 8.0)
+                        rxPt = r * 1.35
+                        ryPt = r * 0.85
+                    } else {
+                        rxPt = 48.0
+                        ryPt = 28.0
+                    }
+                }
+                guard qRect != nil || center != nil else { continue }
+                result.append(OverlayDrawing(
+                    tag: tag,
+                    kind: .ellipse,
+                    quartzRect: qRect,
+                    centerQuartz: center,
+                    radiusX: rxPt,
+                    radiusY: ryPt,
+                    colorName: colorName,
+                    strokeWidth: strokeW,
+                    cornerRadius: cornerR,
+                    filled: filled,
+                    dashed: dashed,
+                    closed: true,
+                    brackets: false,
+                    label: label,
+                    sourceBundleID: sourceBundleID,
+                    createdAt: now,
+                    duration: duration
+                ))
+
+            case .rect, .highlight:
+                var qRect: CGRect?
+                if let box = spec.box, let r = display.quartzRect(fromModelBox: box) {
+                    qRect = r
+                    if kind == .highlight, let t = targetText, !t.isEmpty,
+                       let hit = screenWatcher?.locateTextTargetInCrop(aroundQuartz: CGPoint(x: r.midX, y: r.midY), target: t) {
+                        qRect = hit.quartzRect.insetBy(dx: -3.0, dy: -2.0)
+                    }
+                } else if let mx = spec.x, let my = spec.y, let w = spec.width, let h = spec.height, w > 0, h > 0 {
+                    let origin = display.quartzPoint(fromModelX: mx, y: my)
+                    let sz = display.quartzSize(fromModelWidth: w, height: h)
+                    qRect = CGRect(origin: origin, size: sz)
+                } else if let mx = spec.x, let my = spec.y {
+                    let c = display.quartzPoint(fromModelX: mx, y: my)
+                    if let t = targetText, !t.isEmpty,
+                       let hit = screenWatcher?.locateTextTargetInCrop(aroundQuartz: c, target: t) {
+                        qRect = hit.quartzRect.insetBy(dx: -5.0, dy: -3.0)
+                    } else {
+                        let halfW: CGFloat = kind == .highlight ? 72.0 : 54.0
+                        let halfH: CGFloat = kind == .highlight ? 14.0 : 26.0
+                        qRect = CGRect(x: c.x - halfW, y: c.y - halfH, width: halfW * 2, height: halfH * 2)
+                    }
+                }
+                guard let rect = qRect, rect.width >= 3.0, rect.height >= 3.0 else { continue }
+                result.append(OverlayDrawing(
+                    tag: tag,
+                    kind: kind,
+                    quartzRect: rect,
+                    colorName: colorName,
+                    strokeWidth: strokeW,
+                    cornerRadius: cornerR,
+                    filled: filled,
+                    dashed: dashed,
+                    closed: true,
+                    brackets: brackets,
+                    label: label,
+                    sourceBundleID: sourceBundleID,
+                    createdAt: now,
+                    duration: duration
+                ))
+
+            case .arrow, .line:
+                var qPts: [CGPoint] = []
+                var startPt: CGPoint?
+                var endPt: CGPoint?
+
+                if let pts = spec.points, pts.count >= 2 {
+                    qPts = display.quartzPoints(fromModelPoints: pts)
+                    if kind == .arrow, let t = targetText, !t.isEmpty, let last = qPts.last,
+                       let hit = screenWatcher?.locateTextTargetInCrop(aroundQuartz: last, target: t) {
+                        qPts[qPts.count - 1] = hit.point
+                    }
+                } else if let mx = spec.x, let my = spec.y, let ex = spec.endX, let ey = spec.endY {
+                    startPt = display.quartzPoint(fromModelX: mx, y: my)
+                    var ep = display.quartzPoint(fromModelX: ex, y: ey)
+                    if kind == .arrow, let t = targetText, !t.isEmpty,
+                       let hit = screenWatcher?.locateTextTargetInCrop(aroundQuartz: ep, target: t) {
+                        ep = hit.point
+                    }
+                    endPt = ep
+                } else if kind == .arrow, let mx = spec.x, let my = spec.y {
+                    var tip = display.quartzPoint(fromModelX: mx, y: my)
+                    if let t = targetText, !t.isEmpty,
+                       let hit = screenWatcher?.locateTextTargetInCrop(aroundQuartz: tip, target: t) {
+                        tip = hit.point
+                    }
+                    let b = display.quartzBounds
+                    let dx: CGFloat = (tip.x - b.minX > 110) ? -68.0 : 68.0
+                    let dy: CGFloat = (tip.y - b.minY > 120) ? -54.0 : 54.0
+                    startPt = CGPoint(x: tip.x + dx, y: tip.y + dy)
+                    endPt = tip
+                }
+
+                guard qPts.count >= 2 || (startPt != nil && endPt != nil) else { continue }
+                result.append(OverlayDrawing(
+                    tag: tag,
+                    kind: kind,
+                    startQuartz: startPt,
+                    endQuartz: endPt,
+                    pointsQuartz: qPts,
+                    colorName: colorName,
+                    strokeWidth: strokeW,
+                    cornerRadius: cornerR,
+                    filled: filled,
+                    dashed: dashed,
+                    closed: false,
+                    brackets: false,
+                    label: label,
+                    sourceBundleID: sourceBundleID,
+                    createdAt: now,
+                    duration: duration
+                ))
+
+            case .path:
+                guard let pts = spec.points, pts.count >= 2 else { continue }
+                let qPts = display.quartzPoints(fromModelPoints: pts)
+                guard qPts.count >= 2 else { continue }
+                result.append(OverlayDrawing(
+                    tag: tag,
+                    kind: .path,
+                    pointsQuartz: qPts,
+                    colorName: colorName,
+                    strokeWidth: strokeW,
+                    cornerRadius: cornerR,
+                    filled: filled,
+                    dashed: dashed,
+                    closed: closed,
+                    brackets: false,
+                    label: label,
+                    sourceBundleID: sourceBundleID,
+                    createdAt: now,
+                    duration: duration
+                ))
+            }
+        }
+        return result
     }
 
     // MARK: - Tagged Synthetic CGEvent Helpers

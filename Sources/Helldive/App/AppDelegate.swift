@@ -140,7 +140,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenuBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "HD"
-        item.button?.toolTip = "Helldive — Local Skydive Experiment 1"
+        item.button?.toolTip = "Helldive - Silent Computer-Use Overlay"
 
         let menu = NSMenu()
         let cmdItem = NSMenuItem(title: "Open Command Bar (⌥Space)", action: #selector(toggleCommandBar), keyEquivalent: "")
@@ -185,14 +185,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         demoCardsItem.target = self
         menu.addItem(demoCardsItem)
 
+        let demoDrawingsItem = NSMenuItem(title: "Drop Sample Screen Drawings", action: #selector(dropSampleDrawings), keyEquivalent: "")
+        demoDrawingsItem.target = self
+        menu.addItem(demoDrawingsItem)
+
         let prewarmItem = NSMenuItem(title: "Force Vision Cache Pre-Warm Now", action: #selector(forcePrewarm), keyEquivalent: "")
         prewarmItem.target = self
         menu.addItem(prewarmItem)
 
         let brainItem = NSMenuItem(
             title: brainConfig.isCloud
-                ? "Brain: Cloud (\(brainConfig.model ?? "cloud")) — Switch to Local oMLX"
-                : "Brain: Local (Inkling-2-Mini) — Switch to Cloud",
+                ? "Brain: Cloud (\(brainConfig.model ?? "cloud")) - Switch to Local oMLX"
+                : "Brain: Local (Inkling-2-Mini) - Switch to Cloud",
             action: #selector(toggleBrainBackendMenu),
             keyEquivalent: ""
         )
@@ -329,7 +333,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         cursorDriver.onHumanTakeover = { [weak self] in
             Task { @MainActor in
-                self?.handleInterrupt(mode: .humanOverride, message: "Human moved mouse — yielded control")
+                self?.handleInterrupt(mode: .humanOverride, message: "Human moved mouse - yielded control")
             }
         }
 
@@ -408,11 +412,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.axInspector.noteFrontmostApplication(app)
                 self.appRegistry.recordActivation(app)
 
-                // Automatically prune stale overlays anchored to a different app (when not mid-goal)
+                // Automatically prune stale overlays & drawings anchored to a different app (when not mid-goal)
                 if let bid = app.bundleIdentifier, self.telemetry.mode != .multiStep {
                     let pruned = self.overlay.pruneStaleAnnotationsForActiveApp(bundleID: bid)
-                    if pruned > 0 {
-                        DiagnosticsLog.log("Pruned \(pruned) stale overlay(s) after switching to \(app.localizedName ?? bid)")
+                    let prunedDrawings = self.overlay.pruneStaleDrawingsForActiveApp(bundleID: bid)
+                    if pruned > 0 || prunedDrawings > 0 {
+                        DiagnosticsLog.log("Pruned \(pruned) card(s) and \(prunedDrawings) drawing(s) after switching to \(app.localizedName ?? bid)")
                     }
                 }
             }
@@ -458,7 +463,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 DiagnosticsLog.log("ScreenWatcher start failed: \(error.localizedDescription)")
                 self.telemetry.screenRecordingGranted = false
                 self.telemetry.mode = .error
-                self.telemetry.statusMessage = "Screen Recording blocked — remove & re-add Helldive in System Settings, then relaunch"
+                self.telemetry.statusMessage = "Screen Recording blocked: remove & re-add Helldive in System Settings, then relaunch"
                 self.overlay.updateTelemetry(self.telemetry)
             }
         }
@@ -503,7 +508,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             vision: vision,
             caretQuartzFrame: cachedCaretFrame,
             activeWindowQuartzFrame: cachedWindowFrame,
-            mouseQuartzPosition: mousePos
+            mouseQuartzPosition: mousePos,
+            extraObstacleRects: overlay.activeDrawingBounds(forDisplay: display.displayID)
         )
         telemetry.lastLayoutMs = output.solveLatencyMs
         overlay.applyLayoutOutput(output)
@@ -630,7 +636,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if pausePhrases.contains(normalized) {
             if activeCommandTask != nil || activeDeepTask != nil {
                 handleInterrupt(mode: .humanOverride, message: "Paused")
-                showReplyCard(title: "Paused", body: "Paused — say “continue” or give a new instruction anytime.", autoDismissSeconds: 5.0)
+                showReplyCard(title: "Paused", body: "Paused. Say “continue” or give a new instruction anytime.", autoDismissSeconds: 5.0)
             }
             return
         }
@@ -800,12 +806,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 do {
                     let staleFlag = StaleObservationFlag()
                     let activeOverlaysNow = overlay.activeAnnotations()
+                    let activeDrawingsNow = overlay.activeDrawings()
                     let decideTask = Task {
                         try await self.brain.decideNextStep(
                             harnessContext: turnCtx,
                             axSnapshot: curAX,
                             appProfileSummary: curAppProfile,
                             activeOverlays: activeOverlaysNow,
+                            activeDrawings: activeDrawingsNow,
                             freshFrame: curFrame,
                             onThinkingUpdate: { snippet in
                                 Task { @MainActor in
@@ -883,7 +891,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             session.stepCount -= 1
                             DiagnosticsLog.log("STALE_FRAME_ABORT step=\(step) retry=\(staleRestartsForCurrentState)/2 (\(staleFlag.reason)) -> settling & re-observing fresh screen!")
                             RunRecorder.shared.recordEvent(type: "stale_frame_abort", step: step, detail: staleFlag.reason)
-                            telemetry.statusMessage = "\(stepPrefix)Screen updated — looking again…"
+                            telemetry.statusMessage = "\(stepPrefix)Screen updated, looking again…"
                             overlay.updateTelemetry(telemetry)
                             let settleRegion = staleFlag.idChanged ? curAX.windowFrame : thinkRegion
                             let settleBaseSig = (settleRegion == thinkRegion) ? thinkBaseSig : nil
@@ -1196,8 +1204,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     telemetry.statusMessage = "\(stepPrefix)\(actionSummary)"
                     overlay.updateTelemetry(telemetry)
 
-                    let isDoneFlag = decision.done ?? (decision.action == .point || decision.action == .hover)
-                    let isTerminalAction = decision.action == .done || decision.action == .annotate || decision.action == .dismissOverlays || isDoneFlag
+                    let isDoneFlag = decision.done ?? (decision.action == .point || decision.action == .hover || decision.action == .draw || decision.action == .clearDrawings)
+                    let isTerminalAction = decision.action == .done || decision.action == .annotate || decision.action == .dismissOverlays || decision.action == .clearDrawings || isDoneFlag
 
                     let recPt: CGPoint? = {
                         if let mx = decision.x, let my = decision.y, (mx > 0 || my > 0) {
@@ -1231,6 +1239,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         axInspector: axInspector,
                         appRegistry: appRegistry,
                         overlay: overlay,
+                        screenWatcher: screenWatcher,
                         sourceBundleID: curBundleID,
                         dryRun: telemetry.dryRunMode
                     )
@@ -1242,7 +1251,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         clearRegionAfterThisStep = false
                     }
 
-                    if decision.action == .annotate {
+                    if decision.action == .annotate || (decision.action == .draw && overlay.hasAnnotations) {
                         runLayoutSolve(forceRefreshAX: true)
                     }
 
@@ -1272,7 +1281,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             userMessage: turnUserMessageJoined,
                             assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
-                            resultSummary: "Completed (\(actionSummary)).",
+                            resultSummary: "Completed (\(execReport)).",
                             hadVisualChange: nil
                         )
                         let elapsed = CFAbsoluteTimeGetCurrent() - cmdStart
@@ -1281,7 +1290,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         telemetry.statusMessage = String(format: "✓ %@ (%.1fs)", actionSummary, elapsed)
                         overlay.updateTelemetry(telemetry)
                         // Silent visual reply via non-occluding annotation card (unless the model already placed an `annotate` card or dismissed overlays)
-                        if decision.action != .annotate && decision.action != .dismissOverlays,
+                        if decision.action != .annotate && decision.action != .dismissOverlays && decision.action != .clearDrawings,
                            let replyText = (decision.text?.isEmpty == false ? decision.text : decision.speak)?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !replyText.isEmpty {
                             showReplyCard(
@@ -1292,8 +1301,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 autoDismissSeconds: 9.0
                             )
                         }
-                        scheduleCursorAutoHide()
+                        if decision.action == .draw {
+                            overlay.hideCursor()
+                        } else {
+                            scheduleCursorAutoHide()
+                        }
                         return
+                    }
+
+                    // Overlay-only steps (`draw` with `done: false`) don't alter target app pixels (Helldive is excluded from capture),
+                    // so advance immediately without wasting a settle window or logging a false no-change observation.
+                    if decision.action == .draw {
+                        session.appendTurn(
+                            stepNumber: step,
+                            observationHeader: stepObsHeader,
+                            frameBase64: curFrame.jpegBase64,
+                            userMessage: turnUserMessageJoined,
+                            assistantThinking: stepThinking,
+                            assistantJSON: stepRawJSON,
+                            resultSummary: "Executed \(execReport).",
+                            hadVisualChange: nil
+                        )
+                        continue
                     }
 
                     // Layer 1 — Reactive Visual Settling (pure perception hygiene: wait for real paint/animations to settle;
@@ -1471,7 +1500,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.hideCursor()
         if mode == .aborted {
             harness.clearAllSessions()
-            overlay.clearAnnotations()
+            overlay.clearAllOverlays()
             telemetry.mode = mode
             telemetry.statusMessage = message
         } else if mode == .humanOverride, let paused = harness.pauseActiveSession() {
@@ -1576,7 +1605,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func clearOverlays() {
-        overlay.clearAnnotations()
+        overlay.clearAllOverlays()
         overlay.hideCursor()
         telemetry.mode = .idle
         telemetry.statusMessage = "Cleared · ⌥Space to command"
@@ -1614,7 +1643,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 anchorQuartzPoint: CGPoint(x: b.origin.x + b.width * 0.38, y: b.origin.y + b.height * 0.42),
                 highlightQuartzRect: CGRect(x: b.origin.x + b.width * 0.35, y: b.origin.y + b.height * 0.40, width: 180, height: 42),
                 title: "Non-Occluding Card A",
-                body: "Move your mouse near me or type in an editor — I dodge OCR text blocks, your caret, and your cursor automatically."
+                body: "Move your mouse near me or type in an editor. I dodge OCR text blocks, your caret, and your cursor automatically."
             ),
             OverlayAnnotation(
                 anchorQuartzPoint: CGPoint(x: b.origin.x + b.width * 0.62, y: b.origin.y + b.height * 0.56),
@@ -1626,6 +1655,117 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.setAnnotations(sample)
         runLayoutSolve(forceRefreshAX: true)
         telemetry.statusMessage = String(format: "Placed 2 sample cards (layout %.2f ms)", telemetry.lastLayoutMs)
+        overlay.updateTelemetry(telemetry)
+    }
+
+    @objc private func dropSampleDrawings() {
+        let display = screenWatcher.currentDisplayGeometry()
+        let b = display.quartzBounds
+        let now = CFAbsoluteTimeGetCurrent()
+        let cx = b.origin.x + b.width * 0.50
+        let cy = b.origin.y + b.height * 0.50
+
+        let circleCenter = CGPoint(x: cx - 190, y: cy - 70)
+        let samples: [OverlayDrawing] = [
+            // 1. Signal Orange circle around a target
+            OverlayDrawing(
+                tag: "sample_circle",
+                kind: .circle,
+                centerQuartz: circleCenter,
+                radiusX: 48,
+                radiusY: 48,
+                colorName: "orange",
+                strokeWidth: 2.8,
+                label: "TARGET 01",
+                createdAt: now,
+                duration: 14.0
+            ),
+            // 2. Drafting arrow pointing cleanly at the circle
+            OverlayDrawing(
+                tag: "sample_arrow",
+                kind: .arrow,
+                startQuartz: CGPoint(x: circleCenter.x - 140, y: circleCenter.y - 105),
+                endQuartz: CGPoint(x: circleCenter.x - 42, y: circleCenter.y - 32),
+                colorName: "orange",
+                strokeWidth: 2.8,
+                label: "START HERE",
+                createdAt: now,
+                duration: 14.0
+            ),
+            // 3. Rounded rectangle frame
+            OverlayDrawing(
+                tag: "sample_rect",
+                kind: .rect,
+                quartzRect: CGRect(x: cx - 40, y: cy - 115, width: 220, height: 74),
+                colorName: "orange",
+                strokeWidth: 2.5,
+                cornerRadius: 8.0,
+                label: "PANEL REGION",
+                createdAt: now,
+                duration: 14.0
+            ),
+            // 4. Translucent highlighter band over text/UI line
+            OverlayDrawing(
+                tag: "sample_highlight",
+                kind: .highlight,
+                quartzRect: CGRect(x: cx - 40, y: cy - 6, width: 250, height: 26),
+                colorName: "orange",
+                label: "HIGHLIGHT",
+                createdAt: now,
+                duration: 14.0
+            ),
+            // 5. Dashed warm charcoal drafting guide line
+            OverlayDrawing(
+                tag: "sample_line",
+                kind: .line,
+                startQuartz: CGPoint(x: cx - 240, y: cy + 68),
+                endQuartz: CGPoint(x: cx - 40, y: cy + 68),
+                colorName: "charcoal",
+                strokeWidth: 2.2,
+                dashed: true,
+                label: "ALIGN",
+                createdAt: now,
+                duration: 14.0
+            ),
+            // 6. Soft filled amber ellipse
+            OverlayDrawing(
+                tag: "sample_ellipse",
+                kind: .ellipse,
+                centerQuartz: CGPoint(x: cx + 275, y: cy - 68),
+                radiusX: 74,
+                radiusY: 40,
+                colorName: "amber",
+                strokeWidth: 2.6,
+                filled: true,
+                label: "ZONE B",
+                createdAt: now,
+                duration: 14.0
+            ),
+            // 7. Smooth freehand pen stroke (Catmull/quadratic smoothed path)
+            OverlayDrawing(
+                tag: "sample_path",
+                kind: .path,
+                pointsQuartz: [
+                    CGPoint(x: cx + 24, y: cy + 72),
+                    CGPoint(x: cx + 76, y: cy + 50),
+                    CGPoint(x: cx + 132, y: cy + 92),
+                    CGPoint(x: cx + 194, y: cy + 56),
+                    CGPoint(x: cx + 252, y: cy + 84),
+                    CGPoint(x: cx + 306, y: cy + 62),
+                ],
+                colorName: "orange",
+                strokeWidth: 3.0,
+                label: "FREEHAND PEN",
+                createdAt: now,
+                duration: 14.0
+            ),
+        ]
+
+        overlay.addDrawings(samples, replaceExisting: true)
+        if overlay.hasAnnotations {
+            runLayoutSolve(forceRefreshAX: true)
+        }
+        telemetry.statusMessage = "Dropped 7 sample drawings (auto-fades in 14s · Esc×2 or CLR to clear)"
         overlay.updateTelemetry(telemetry)
     }
 

@@ -20,6 +20,10 @@ public final class OverlayPanelController {
         panels.contains { $0.canvas.hasAnnotations }
     }
 
+    public var hasDrawings: Bool {
+        panels.contains { $0.canvas.hasDrawings }
+    }
+
     public var isDebugMaskVisible: Bool { debugMaskVisible }
 
     public init() {
@@ -147,6 +151,66 @@ public final class OverlayPanelController {
         panels.flatMap { $0.canvas.currentAnnotations() }
     }
 
+    public func activeDrawings() -> [OverlayDrawing] {
+        var seen = Set<UUID>()
+        var result: [OverlayDrawing] = []
+        for sp in panels {
+            for d in sp.canvas.currentDrawings() where seen.insert(d.id).inserted {
+                result.append(d)
+            }
+        }
+        return result
+    }
+
+    public func activeDrawingBounds(forDisplay displayID: CGDirectDisplayID) -> [CGRect] {
+        panels.first(where: { $0.displayID == displayID })?.canvas.currentDrawingBoundsQuartz() ?? []
+    }
+
+    public func addDrawings(_ drawings: [OverlayDrawing], replaceExisting: Bool = false) {
+        if replaceExisting {
+            for sp in panels {
+                sp.canvas.clearDrawings()
+            }
+        }
+        guard !drawings.isEmpty else { return }
+        for sp in panels {
+            let matching = drawings.filter { d in
+                let b = d.boundingQuartzRect
+                if b.width > 1 && b.height > 1 {
+                    return sp.quartzBounds.intersects(b)
+                }
+                if let c = d.centerQuartz {
+                    return sp.quartzBounds.contains(c)
+                }
+                return false
+            }
+            if !matching.isEmpty {
+                sp.canvas.addDrawings(matching, replaceExisting: false)
+            }
+        }
+    }
+
+    public func dismissDrawings(tags: [String], fadeOut: Bool = false) {
+        for sp in panels {
+            sp.canvas.dismissDrawings(tags: tags, fadeOut: fadeOut)
+        }
+    }
+
+    public func clearDrawings() {
+        for sp in panels {
+            sp.canvas.clearDrawings()
+        }
+    }
+
+    @discardableResult
+    public func pruneStaleDrawingsForActiveApp(bundleID: String) -> Int {
+        var total = 0
+        for sp in panels {
+            total += sp.canvas.pruneDrawingsNotMatching(bundleID: bundleID)
+        }
+        return total
+    }
+
     public func dismissAnnotations(tags: [String]) {
         for sp in panels {
             sp.canvas.dismissAnnotations(tags: tags)
@@ -165,6 +229,13 @@ public final class OverlayPanelController {
     public func clearAnnotations() {
         for sp in panels {
             sp.canvas.clearAnnotations()
+        }
+    }
+
+    public func clearAllOverlays() {
+        for sp in panels {
+            sp.canvas.clearAnnotations()
+            sp.canvas.clearDrawings()
         }
     }
 }

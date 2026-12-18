@@ -17,6 +17,39 @@ private enum TEPalette {
     static let dropShadow = NSColor(calibratedRed: 0.110, green: 0.110, blue: 0.094, alpha: 0.19)
     static let bevelHighlight = NSColor.white.withAlphaComponent(0.86)
     static let hairline = NSColor(calibratedRed: 0.110, green: 0.110, blue: 0.094, alpha: 0.13)
+
+    static func resolveDrawingColor(_ name: String) -> (accent: NSColor, halo: NSColor) {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        switch key {
+        case "", "orange", "signal", "signal_orange", "accent":
+            return (signalOrange, chassisLight)
+        case "red", "crimson", "record":
+            return (ledRecord, chassisLight)
+        case "amber", "yellow", "ochre", "gold", "caution":
+            return (ledCaution, chassisLight)
+        case "green", "live", "emerald":
+            return (ledLive, chassisLight)
+        case "charcoal", "ink", "black", "dark":
+            return (inkPrimary, chassisLight)
+        case "gray", "grey", "warm_gray", "muted":
+            return (inkMuted, chassisLight)
+        case "white", "offwhite", "off_white", "chalk", "light":
+            return (chassisLight, inkPrimary)
+        default:
+            if key.hasPrefix("#"), key.count == 7,
+               let hex = UInt32(key.dropFirst(), radix: 16) {
+                let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+                let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+                let b = CGFloat(hex & 0xFF) / 255.0
+                let col = NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                return (col, luma > 0.72 ? inkPrimary : chassisLight)
+            }
+            return (signalOrange, chassisLight)
+        }
+    }
 }
 
 /// 60 Hz active-only flipped CoreGraphics canvas rendering Helldive's Teenage Engineering x Neumorphism HUD:
@@ -55,6 +88,12 @@ public final class OverlayCanvasView: NSView {
     private var highlightRect: CGRect?
     private var highlightExpiry: CFAbsoluteTime = 0
     private var highlightClearTimer: Timer?
+
+    // Programmatic vector drawings (circles, ellipses, rects, highlights, arrows, lines, freehand paths)
+    private var drawings: [OverlayDrawing] = []
+    private var drawingWakeTimer: Timer?
+    private static let drawingRevealSeconds: CFAbsoluteTime = 0.28
+    private static let drawingFadeOutSeconds: CFAbsoluteTime = 0.75
 
     // Spring-animated non-occluding spec cards
     private struct AnimatedCard {
@@ -116,18 +155,126 @@ public final class OverlayCanvasView: NSView {
     // MARK: - Public Controls
 
     public var hasAnnotations: Bool { !cards.isEmpty }
+    public var hasDrawings: Bool { !drawings.isEmpty }
 
     public func currentAnnotations() -> [OverlayAnnotation] {
         cards.map(\.annotation)
     }
 
-    public func dismissAnnotations(tags: [String]) {
-        if tags.contains(where: { $0.lowercased() == "all" || $0 == "*" }) {
-            clearAnnotations()
+    public func currentDrawings() -> [OverlayDrawing] {
+        drawings
+    }
+
+    public func currentDrawingBoundsQuartz() -> [CGRect] {
+        drawings.map(\.boundingQuartzRect).filter { $0.width > 1 && $0.height > 1 }
+    }
+
+    public func addDrawings(_ items: [OverlayDrawing], replaceExisting: Bool = false) {
+        if replaceExisting {
+            drawings.removeAll()
+        } else {
+            let explicitTags = Set(items.map { $0.tag.lowercased() }.filter { !$0.hasPrefix("d") || $0.count > 4 })
+            if !explicitTags.isEmpty {
+                drawings.removeAll { explicitTags.contains($0.tag.lowercased()) }
+            }
+        }
+        drawings.append(contentsOf: items)
+        if drawings.count > 48 {
+            drawings.removeFirst(drawings.count - 48)
+        }
+        needsDisplay = true
+        if !drawings.isEmpty {
+            ensureAnimating()
+        }
+    }
+
+    public func dismissDrawings(tags: [String], fadeOut: Bool = false) {
+        let lowered = Set(tags.map { $0.lowercased() })
+        let clearAll = lowered.isEmpty || lowered.contains("all") || lowered.contains("*") || lowered.contains("drawings")
+        if !fadeOut {
+            if clearAll {
+                clearDrawings()
+            } else {
+                drawings.removeAll { lowered.contains($0.tag.lowercased()) }
+                scheduleNextDrawingWake(now: CFAbsoluteTimeGetCurrent())
+                needsDisplay = true
+            }
             return
         }
+        let now = CFAbsoluteTimeGetCurrent()
+        var changed = false
+        drawings = drawings.map { d in
+            guard clearAll || lowered.contains(d.tag.lowercased()) else { return d }
+            changed = true
+            let elapsed = max(0, now - d.createdAt)
+            return OverlayDrawing(
+                id: d.id,
+                tag: d.tag,
+                kind: d.kind,
+                quartzRect: d.quartzRect,
+                centerQuartz: d.centerQuartz,
+                radiusX: d.radiusX,
+                radiusY: d.radiusY,
+                startQuartz: d.startQuartz,
+                endQuartz: d.endQuartz,
+                pointsQuartz: d.pointsQuartz,
+                colorName: d.colorName,
+                strokeWidth: d.strokeWidth,
+                cornerRadius: d.cornerRadius,
+                filled: d.filled,
+                dashed: d.dashed,
+                closed: d.closed,
+                brackets: d.brackets,
+                label: d.label,
+                sourceBundleID: d.sourceBundleID,
+                createdAt: d.createdAt,
+                duration: elapsed + 0.35
+            )
+        }
+        if changed {
+            ensureAnimating()
+        }
+    }
+
+    public func clearDrawings() {
+        drawingWakeTimer?.invalidate()
+        drawingWakeTimer = nil
+        if !drawings.isEmpty {
+            drawings.removeAll()
+            needsDisplay = true
+        }
+    }
+
+    public func pruneDrawingsNotMatching(bundleID: String) -> Int {
+        let before = drawings.count
+        drawings.removeAll { d in
+            guard let src = d.sourceBundleID, !src.isEmpty else { return false }
+            return src != bundleID
+        }
+        let removed = before - drawings.count
+        if removed > 0 {
+            scheduleNextDrawingWake(now: CFAbsoluteTimeGetCurrent())
+            needsDisplay = true
+        }
+        return removed
+    }
+
+    public func dismissAnnotations(tags: [String]) {
         let tagSet = Set(tags.map { $0.lowercased() })
+        if tagSet.contains("all") || tagSet.contains("*") {
+            clearAnnotations()
+            clearDrawings()
+            return
+        }
+        if tagSet.contains("drawings") {
+            clearDrawings()
+        }
         cards.removeAll { tagSet.contains($0.annotation.tag.lowercased()) }
+        let beforeDrawings = drawings.count
+        drawings.removeAll { tagSet.contains($0.tag.lowercased()) }
+        if drawings.count != beforeDrawings {
+            scheduleNextDrawingWake(now: CFAbsoluteTimeGetCurrent())
+        }
         if cards.isEmpty {
             highlightRect = nil
         }
@@ -432,13 +579,45 @@ public final class OverlayCanvasView: NSView {
         ripples.removeAll { now - $0.startTime > 0.32 }
         if !ripples.isEmpty { stillNeedsAnim = true }
 
+        // 4. Programmatic drawings draw-in and smooth fade-out lifecycle
+        var drawingsAnimating = false
+        if !drawings.isEmpty {
+            let beforeCount = drawings.count
+            drawings.removeAll { d in
+                guard let dur = d.duration else { return false }
+                return (now - d.createdAt) >= dur
+            }
+            if drawings.count != beforeCount {
+                drawingsAnimating = true
+            }
+            for d in drawings {
+                let age = now - d.createdAt
+                if age < Self.drawingRevealSeconds + 0.04 {
+                    drawingsAnimating = true
+                    if age < Self.drawingRevealSeconds {
+                        stillNeedsAnim = true
+                    }
+                    break
+                }
+                if let dur = d.duration {
+                    let fadeLen = min(Self.drawingFadeOutSeconds, dur * 0.35)
+                    let remaining = dur - age
+                    if remaining <= fadeLen + 0.04 {
+                        drawingsAnimating = true
+                        stillNeedsAnim = true
+                        break
+                    }
+                }
+            }
+        }
+
         if highlightRect != nil && now > highlightExpiry {
             let expired = highlightRect!
             highlightRect = nil
             setNeedsDisplay(expired.insetBy(dx: -28, dy: -28))
         }
 
-        if !cards.isEmpty || showDebugMask {
+        if !cards.isEmpty || showDebugMask || drawingsAnimating {
             needsDisplay = true
         } else {
             var dirty = CGRect(x: cursorPos.x - 80, y: cursorPos.y - 50, width: 320, height: 120)
@@ -456,6 +635,34 @@ public final class OverlayCanvasView: NSView {
         if !stillNeedsAnim {
             animTimer?.invalidate()
             animTimer = nil
+            scheduleNextDrawingWake(now: now)
+        }
+    }
+
+    /// Schedules a single zero-idle-CPU one-shot wake timer right when the earliest active drawing begins fading out.
+    private func scheduleNextDrawingWake(now: CFAbsoluteTime) {
+        drawingWakeTimer?.invalidate()
+        drawingWakeTimer = nil
+
+        var earliestWake: CFAbsoluteTime?
+        for d in drawings {
+            guard let dur = d.duration else { continue }
+            let fadeLen = min(Self.drawingFadeOutSeconds, dur * 0.35)
+            let wakeAt = d.createdAt + max(0, dur - fadeLen)
+            if earliestWake == nil || wakeAt < earliestWake! {
+                earliestWake = wakeAt
+            }
+        }
+        guard let wake = earliestWake else { return }
+        let delay = max(0.02, wake - now)
+        drawingWakeTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.drawingWakeTimer = nil
+                if !self.drawings.isEmpty {
+                    self.ensureAnimating()
+                }
+            }
         }
     }
 
@@ -468,6 +675,9 @@ public final class OverlayCanvasView: NSView {
 
         if showDebugMask, let dg = debugGrid {
             drawDebugMask(dg, in: ctx)
+        }
+        if !drawings.isEmpty {
+            drawDrawings(in: ctx, now: now)
         }
         if highlightRect != nil {
             drawHighlight(in: ctx, now: now)
@@ -585,6 +795,573 @@ public final class OverlayCanvasView: NSView {
         let remaining = max(0, highlightExpiry - now)
         let alpha = CGFloat(min(1.0, remaining * 2.5))
         drawViewfinderBrackets(around: rect, color: TEPalette.signalOrange, alpha: alpha, in: ctx)
+    }
+
+    // MARK: - Programmatic Screen Drawing Primitives (Teenage Engineering Drafting Style)
+
+    private func toLocalRect(_ quartzRect: CGRect) -> CGRect {
+        CGRect(
+            x: quartzRect.origin.x - screenQuartzOrigin.x,
+            y: quartzRect.origin.y - screenQuartzOrigin.y,
+            width: quartzRect.width,
+            height: quartzRect.height
+        )
+    }
+
+    private func drawDrawings(in ctx: CGContext, now: CFAbsoluteTime) {
+        for d in drawings {
+            let age = max(0.0, now - d.createdAt)
+            let rawReveal = CGFloat(min(age / Self.drawingRevealSeconds, 1.0))
+            let reveal = 1.0 - pow(1.0 - rawReveal, 3.0)
+            let enterAlpha = CGFloat(min(age / 0.09, 1.0))
+
+            var fadeAlpha: CGFloat = 1.0
+            if let dur = d.duration {
+                let remaining = dur - age
+                guard remaining > 0 else { continue }
+                let fadeLen = min(Self.drawingFadeOutSeconds, dur * 0.35)
+                if remaining < fadeLen {
+                    let t = CGFloat(max(0, remaining / max(fadeLen, 0.001)))
+                    fadeAlpha = t * t * (3.0 - 2.0 * t)
+                }
+            }
+            let alpha = enterAlpha * fadeAlpha
+            guard alpha > 0.01 else { continue }
+
+            let (accent, halo) = TEPalette.resolveDrawingColor(d.colorName)
+            let lineW = max(1.2, min(d.strokeWidth, 14.0))
+
+            switch d.kind {
+            case .circle, .ellipse:
+                drawEllipsePrimitive(d, accent: accent, halo: halo, lineW: lineW, reveal: reveal, alpha: alpha, in: ctx)
+            case .rect:
+                drawRectPrimitive(d, accent: accent, halo: halo, lineW: lineW, reveal: reveal, alpha: alpha, in: ctx)
+            case .highlight:
+                drawHighlightPrimitive(d, accent: accent, halo: halo, reveal: reveal, alpha: alpha, in: ctx)
+            case .arrow:
+                drawArrowPrimitive(d, accent: accent, halo: halo, lineW: lineW, reveal: reveal, alpha: alpha, in: ctx)
+            case .line:
+                drawLinePrimitive(d, accent: accent, halo: halo, lineW: lineW, reveal: reveal, alpha: alpha, in: ctx)
+            case .path:
+                drawFreehandPathPrimitive(d, accent: accent, halo: halo, lineW: lineW, reveal: reveal, alpha: alpha, in: ctx)
+            }
+        }
+    }
+
+    private func drawEllipsePrimitive(
+        _ d: OverlayDrawing,
+        accent: NSColor,
+        halo: NSColor,
+        lineW: CGFloat,
+        reveal: CGFloat,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        let localRect: CGRect
+        if let qr = d.quartzRect, qr.width > 2, qr.height > 2 {
+            localRect = toLocalRect(qr)
+        } else if let c = d.centerQuartz {
+            let lc = toLocal(c)
+            let rx = max(d.radiusX, 6.0)
+            let ry = max(d.radiusY > 0 ? d.radiusY : d.radiusX, 6.0)
+            localRect = CGRect(x: lc.x - rx, y: lc.y - ry, width: rx * 2, height: ry * 2)
+        } else {
+            return
+        }
+
+        ctx.saveGState()
+
+        // Subtle translucent tint wash
+        let fillOpacity: CGFloat = d.filled ? 0.17 : 0.06
+        ctx.setFillColor(accent.withAlphaComponent(fillOpacity * alpha * reveal).cgColor)
+        ctx.fillEllipse(in: localRect)
+
+        // Progressive clockwise radial sweep starting at 12 o'clock (-pi/2)
+        let cx = localRect.midX
+        let cy = localRect.midY
+        let rx = max(localRect.width * 0.5, 1.0)
+        let ry = max(localRect.height * 0.5, 1.0)
+        let sweep = CGFloat.pi * 2.0 * min(max(reveal, 0.02), 1.0)
+        let steps = max(24, Int(ceil(72.0 * reveal)))
+
+        let path = CGMutablePath()
+        for i in 0...steps {
+            let frac = CGFloat(i) / CGFloat(steps)
+            let theta = -CGFloat.pi * 0.5 + sweep * frac
+            let pt = CGPoint(x: cx + cos(theta) * rx, y: cy + sin(theta) * ry)
+            if i == 0 {
+                path.move(to: pt)
+            } else {
+                path.addLine(to: pt)
+            }
+        }
+        if reveal >= 0.999 {
+            path.closeSubpath()
+        }
+
+        strokeWithIndustrialHalo(path: path, accent: accent, halo: halo, lineW: lineW, dashed: d.dashed, alpha: alpha, in: ctx)
+        ctx.restoreGState()
+
+        if let label = d.label, !label.isEmpty {
+            drawDrawingLabel(label, aboveRect: localRect, accent: accent, alpha: alpha * reveal, in: ctx)
+        }
+    }
+
+    private func drawRectPrimitive(
+        _ d: OverlayDrawing,
+        accent: NSColor,
+        halo: NSColor,
+        lineW: CGFloat,
+        reveal: CGFloat,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        guard let qr = d.quartzRect, qr.width > 2, qr.height > 2 else { return }
+        let localRect = toLocalRect(qr)
+
+        if d.brackets {
+            drawViewfinderBrackets(around: localRect, color: accent, alpha: alpha * reveal, in: ctx)
+            if let label = d.label, !label.isEmpty {
+                drawDrawingLabel(label, aboveRect: localRect.insetBy(dx: -4, dy: -4), accent: accent, alpha: alpha * reveal, in: ctx)
+            }
+            return
+        }
+
+        // Subtle crisp settle-in scale from 1.025 -> 1.0
+        let scale = 1.0 + (1.0 - reveal) * 0.025
+        let w = localRect.width * scale
+        let h = localRect.height * scale
+        let animRect = CGRect(x: localRect.midX - w * 0.5, y: localRect.midY - h * 0.5, width: w, height: h)
+        let cr = min(max(0, d.cornerRadius), min(animRect.width, animRect.height) * 0.45)
+        let rectPath = CGPath(roundedRect: animRect, cornerWidth: cr, cornerHeight: cr, transform: nil)
+
+        ctx.saveGState()
+        let fillOpacity: CGFloat = d.filled ? 0.17 : 0.055
+        ctx.addPath(rectPath)
+        ctx.setFillColor(accent.withAlphaComponent(fillOpacity * alpha * reveal).cgColor)
+        ctx.fillPath()
+
+        strokeWithIndustrialHalo(path: rectPath, accent: accent, halo: halo, lineW: lineW, dashed: d.dashed, alpha: alpha * reveal, in: ctx)
+        ctx.restoreGState()
+
+        if let label = d.label, !label.isEmpty {
+            drawDrawingLabel(label, aboveRect: animRect, accent: accent, alpha: alpha * reveal, in: ctx)
+        }
+    }
+
+    private func drawHighlightPrimitive(
+        _ d: OverlayDrawing,
+        accent: NSColor,
+        halo: NSColor,
+        reveal: CGFloat,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        guard let qr = d.quartzRect, qr.width > 2, qr.height > 2 else { return }
+        let padded = toLocalRect(qr).insetBy(dx: -3.0, dy: -2.0)
+        let cr = min(4.5, min(padded.width, padded.height) * 0.35)
+
+        ctx.saveGState()
+        // Smooth left-to-right highlighter wipe-in
+        let wipeW = max(2.0, padded.width * reveal)
+        let clipRect = CGRect(x: padded.minX - 2, y: padded.minY - 3, width: wipeW + 4, height: padded.height + 8)
+        ctx.clip(to: clipRect)
+
+        let bandPath = CGPath(roundedRect: padded, cornerWidth: cr, cornerHeight: cr, transform: nil)
+        let fillOpacity: CGFloat = d.filled ? 0.30 : 0.22
+        ctx.addPath(bandPath)
+        ctx.setFillColor(accent.withAlphaComponent(fillOpacity * alpha).cgColor)
+        ctx.fillPath()
+
+        // Delicate perimeter frame so highlight remains clear on white & dark surfaces
+        ctx.addPath(bandPath)
+        ctx.setStrokeColor(accent.withAlphaComponent(0.34 * alpha).cgColor)
+        ctx.setLineWidth(0.95)
+        ctx.strokePath()
+
+        // Crisp drafting marker underline along the bottom edge
+        let ulY = padded.maxY + 0.5
+        let ulPath = CGMutablePath()
+        ulPath.move(to: CGPoint(x: padded.minX + 1.5, y: ulY))
+        ulPath.addLine(to: CGPoint(x: padded.maxX - 1.5, y: ulY))
+
+        ctx.addPath(ulPath)
+        ctx.setStrokeColor(halo.withAlphaComponent(0.68 * alpha).cgColor)
+        ctx.setLineWidth(3.6)
+        ctx.setLineCap(.round)
+        ctx.strokePath()
+
+        ctx.addPath(ulPath)
+        ctx.setStrokeColor(accent.withAlphaComponent(0.96 * alpha).cgColor)
+        ctx.setLineWidth(1.9)
+        ctx.setLineCap(.round)
+        ctx.strokePath()
+
+        ctx.restoreGState()
+
+        if let label = d.label, !label.isEmpty {
+            drawDrawingLabel(label, aboveRect: padded, accent: accent, alpha: alpha * reveal, in: ctx)
+        }
+    }
+
+    private func drawArrowPrimitive(
+        _ d: OverlayDrawing,
+        accent: NSColor,
+        halo: NSColor,
+        lineW: CGFloat,
+        reveal: CGFloat,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        let localPts: [CGPoint]
+        if d.pointsQuartz.count >= 2 {
+            localPts = d.pointsQuartz.map(toLocal)
+        } else if let s = d.startQuartz, let e = d.endQuartz {
+            localPts = [toLocal(s), toLocal(e)]
+        } else {
+            return
+        }
+        guard localPts.count >= 2 else { return }
+
+        let sampled = localPts.count >= 3 ? Self.sampleSmoothedPolyline(localPts, closed: false) : localPts
+        let trimmed = Self.trimPolyline(sampled, fraction: reveal)
+        guard trimmed.count >= 2, let startPt = trimmed.first, let tipPt = trimmed.last else { return }
+
+        // Compute final tangent angle over last few points
+        let prevPt = trimmed[trimmed.count - 2]
+        let vx = tipPt.x - prevPt.x
+        let vy = tipPt.y - prevPt.y
+        let segLen = hypot(vx, vy)
+        guard segLen > 0.5 else { return }
+        let angle = atan2(vy, vx)
+
+        let headLen = max(12.0, lineW * 4.4)
+        let headHalfAngle: CGFloat = 0.44 // ~25 deg crisp geometric chevron
+        let notchLen = headLen * 0.72
+
+        // Shorten shaft slightly before tip so line cap doesn't poke through sharp arrowhead
+        let ux = cos(angle)
+        let uy = sin(angle)
+        var shaftPts = trimmed
+        let pullBack = min(notchLen * 0.85, segLen * 0.65)
+        shaftPts[shaftPts.count - 1] = CGPoint(x: tipPt.x - ux * pullBack, y: tipPt.y - uy * pullBack)
+
+        let shaftPath = CGMutablePath()
+        shaftPath.move(to: shaftPts[0])
+        for p in shaftPts.dropFirst() {
+            shaftPath.addLine(to: p)
+        }
+
+        // Geometric drafting chevron arrowhead
+        let leftWing = CGPoint(
+            x: tipPt.x - headLen * cos(angle - headHalfAngle),
+            y: tipPt.y - headLen * sin(angle - headHalfAngle)
+        )
+        let rightWing = CGPoint(
+            x: tipPt.x - headLen * cos(angle + headHalfAngle),
+            y: tipPt.y - headLen * sin(angle + headHalfAngle)
+        )
+        let notchPt = CGPoint(
+            x: tipPt.x - notchLen * ux,
+            y: tipPt.y - notchLen * uy
+        )
+        let headPath = CGMutablePath()
+        headPath.move(to: tipPt)
+        headPath.addLine(to: leftWing)
+        headPath.addLine(to: notchPt)
+        headPath.addLine(to: rightWing)
+        headPath.closeSubpath()
+
+        ctx.saveGState()
+        strokeWithIndustrialHalo(path: shaftPath, accent: accent, halo: halo, lineW: lineW, dashed: d.dashed, alpha: alpha, in: ctx)
+
+        // Arrowhead halo + crisp fill
+        ctx.addPath(headPath)
+        ctx.setStrokeColor(halo.withAlphaComponent(0.76 * alpha).cgColor)
+        ctx.setLineWidth(2.6)
+        ctx.setLineJoin(.round)
+        ctx.strokePath()
+
+        ctx.addPath(headPath)
+        ctx.setFillColor(accent.withAlphaComponent(0.98 * alpha).cgColor)
+        ctx.fillPath()
+
+        // Machined origin anchor pin at tail (matching TE spec card pins)
+        let pinOuter = CGRect(x: startPt.x - 4.4, y: startPt.y - 4.4, width: 8.8, height: 8.8)
+        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.96 * alpha).cgColor)
+        ctx.fillEllipse(in: pinOuter)
+        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.72 * alpha).cgColor)
+        ctx.setLineWidth(1.15)
+        ctx.strokeEllipse(in: pinOuter)
+        ctx.setFillColor(accent.withAlphaComponent(0.98 * alpha).cgColor)
+        ctx.fillEllipse(in: CGRect(x: startPt.x - 2.0, y: startPt.y - 2.0, width: 4.0, height: 4.0))
+
+        ctx.restoreGState()
+
+        if let label = d.label, !label.isEmpty {
+            let tailBox = CGRect(x: startPt.x - 6, y: startPt.y - 6, width: 12, height: 12)
+            drawDrawingLabel(label, aboveRect: tailBox, accent: accent, alpha: alpha * reveal, in: ctx)
+        }
+    }
+
+    private func drawLinePrimitive(
+        _ d: OverlayDrawing,
+        accent: NSColor,
+        halo: NSColor,
+        lineW: CGFloat,
+        reveal: CGFloat,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        let localPts: [CGPoint]
+        if d.pointsQuartz.count >= 2 {
+            localPts = d.pointsQuartz.map(toLocal)
+        } else if let s = d.startQuartz, let e = d.endQuartz {
+            localPts = [toLocal(s), toLocal(e)]
+        } else {
+            return
+        }
+        let trimmed = Self.trimPolyline(localPts, fraction: reveal)
+        guard trimmed.count >= 2 else { return }
+
+        let path = CGMutablePath()
+        path.move(to: trimmed[0])
+        for p in trimmed.dropFirst() {
+            path.addLine(to: p)
+        }
+
+        ctx.saveGState()
+        strokeWithIndustrialHalo(path: path, accent: accent, halo: halo, lineW: lineW, dashed: d.dashed, alpha: alpha, in: ctx)
+
+        // Subtle crisp endpoint pins
+        for endPt in [trimmed.first!, trimmed.last!] {
+            let r: CGFloat = max(2.8, lineW * 1.05)
+            ctx.setFillColor(halo.withAlphaComponent(0.85 * alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: endPt.x - r - 1.1, y: endPt.y - r - 1.1, width: (r + 1.1) * 2, height: (r + 1.1) * 2))
+            ctx.setFillColor(accent.withAlphaComponent(0.96 * alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: endPt.x - r, y: endPt.y - r, width: r * 2, height: r * 2))
+        }
+        ctx.restoreGState()
+
+        if let label = d.label, !label.isEmpty, let first = localPts.first, let last = localPts.last {
+            let midRect = CGRect(x: (first.x + last.x) * 0.5 - 6, y: min(first.y, last.y) - 4, width: 12, height: 12)
+            drawDrawingLabel(label, aboveRect: midRect, accent: accent, alpha: alpha * reveal, in: ctx)
+        }
+    }
+
+    private func drawFreehandPathPrimitive(
+        _ d: OverlayDrawing,
+        accent: NSColor,
+        halo: NSColor,
+        lineW: CGFloat,
+        reveal: CGFloat,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        let localPts = d.pointsQuartz.map(toLocal)
+        guard localPts.count >= 2 else { return }
+
+        let smoothed = Self.sampleSmoothedPolyline(localPts, closed: d.closed)
+        let trimmed = Self.trimPolyline(smoothed, fraction: reveal)
+        guard trimmed.count >= 2 else { return }
+
+        let path = CGMutablePath()
+        path.move(to: trimmed[0])
+        for p in trimmed.dropFirst() {
+            path.addLine(to: p)
+        }
+        if d.closed && reveal >= 0.999 {
+            path.closeSubpath()
+        }
+
+        ctx.saveGState()
+        if d.closed && d.filled {
+            ctx.addPath(path)
+            ctx.setFillColor(accent.withAlphaComponent(0.14 * alpha * reveal).cgColor)
+            ctx.fillPath()
+        }
+        strokeWithIndustrialHalo(path: path, accent: accent, halo: halo, lineW: lineW, dashed: d.dashed, alpha: alpha, in: ctx)
+        ctx.restoreGState()
+
+        if let label = d.label, !label.isEmpty, let first = localPts.first {
+            var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+            for p in localPts.dropFirst() {
+                minX = min(minX, p.x); maxX = max(maxX, p.x)
+                minY = min(minY, p.y); maxY = max(maxY, p.y)
+            }
+            let exactRect = CGRect(x: minX, y: minY, width: max(maxX - minX, 8), height: max(maxY - minY, 8))
+            drawDrawingLabel(label, aboveRect: exactRect, accent: accent, alpha: alpha * reveal, in: ctx)
+        }
+    }
+
+    /// Dual-contrast industrial drafting stroke: subtle grounded shadow + matte halo + crisp accent ink (zero neon glow).
+    private func strokeWithIndustrialHalo(
+        path: CGPath,
+        accent: NSColor,
+        halo: NSColor,
+        lineW: CGFloat,
+        dashed: Bool,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        ctx.saveGState()
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        if dashed {
+            ctx.setLineDash(phase: 0, lengths: [max(6, lineW * 2.6), max(4, lineW * 1.9)])
+        }
+
+        // Crisp matte under-halo with soft physical shadow (readable on both light and dark apps)
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -1.5),
+            blur: 3.5,
+            color: NSColor(calibratedRed: 0.08, green: 0.08, blue: 0.07, alpha: 0.16 * alpha).cgColor
+        )
+        ctx.addPath(path)
+        ctx.setStrokeColor(halo.withAlphaComponent(0.72 * alpha).cgColor)
+        ctx.setLineWidth(lineW + 2.5)
+        ctx.strokePath()
+
+        // Crisp foreground stroke
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+        ctx.addPath(path)
+        ctx.setStrokeColor(accent.withAlphaComponent(0.97 * alpha).cgColor)
+        ctx.setLineWidth(lineW)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    /// Compact Teenage Engineering machined monospace pill tag attached cleanly beside a drawn primitive.
+    private func drawDrawingLabel(_ text: String, aboveRect rect: CGRect, accent: NSColor, alpha: CGFloat, in ctx: CGContext) {
+        let clean = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(34)).uppercased()
+        guard !clean.isEmpty else { return }
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold),
+            .foregroundColor: TEPalette.inkPrimary.withAlphaComponent(0.94 * alpha),
+            .kern: 0.45,
+        ]
+        let nsStr = clean as NSString
+        let sz = nsStr.size(withAttributes: attrs)
+        let tagW = sz.width + 22.0
+        let tagH = sz.height + 7.5
+
+        var tagX = min(max(rect.midX - tagW * 0.5, 16.0), max(16.0, bounds.width - tagW - 16.0))
+        var tagY = rect.minY - tagH - 8.0
+        if tagY < 82.0 {
+            tagY = min(rect.maxY + 8.0, bounds.height - tagH - 16.0)
+        }
+        if tagX + tagW > bounds.width - 12.0 {
+            tagX = max(12.0, bounds.width - tagW - 12.0)
+        }
+
+        let tagRect = CGRect(x: tagX, y: tagY, width: tagW, height: tagH)
+        let tagPath = CGPath(roundedRect: tagRect, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
+
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -2.5),
+            blur: 8.0,
+            color: TEPalette.dropShadow.withAlphaComponent(0.24 * alpha).cgColor
+        )
+        ctx.addPath(tagPath)
+        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.97 * alpha).cgColor)
+        ctx.fillPath()
+
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+        let bevelPath = CGPath(roundedRect: tagRect.insetBy(dx: 0.75, dy: 0.75), cornerWidth: 4.8, cornerHeight: 4.8, transform: nil)
+        ctx.addPath(bevelPath)
+        ctx.setStrokeColor(TEPalette.bevelHighlight.withAlphaComponent(0.80 * alpha).cgColor)
+        ctx.setLineWidth(0.9)
+        ctx.strokePath()
+
+        ctx.addPath(tagPath)
+        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.16 * alpha).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+
+        let pipRect = CGRect(x: tagRect.minX + 6.5, y: tagRect.midY - 2.25, width: 4.5, height: 4.5)
+        ctx.setFillColor(accent.withAlphaComponent(0.96 * alpha).cgColor)
+        ctx.fillEllipse(in: pipRect)
+
+        nsStr.draw(at: CGPoint(x: tagRect.minX + 14.5, y: tagRect.minY + 3.4), withAttributes: attrs)
+        ctx.restoreGState()
+    }
+
+    /// Quadratic-midpoint Bezier smoothing so even sparse model-emitted paths read as fluid hand-drawn pen strokes.
+    private static func sampleSmoothedPolyline(_ pts: [CGPoint], closed: Bool) -> [CGPoint] {
+        guard pts.count >= 3 else { return pts }
+        var out: [CGPoint] = []
+        let subSteps = 8
+
+        func appendQuad(from p0: CGPoint, control c: CGPoint, to p1: CGPoint) {
+            for s in 1...subSteps {
+                let t = CGFloat(s) / CGFloat(subSteps)
+                let mt = 1.0 - t
+                let x = mt * mt * p0.x + 2.0 * mt * t * c.x + t * t * p1.x
+                let y = mt * mt * p0.y + 2.0 * mt * t * c.y + t * t * p1.y
+                out.append(CGPoint(x: x, y: y))
+            }
+        }
+
+        if closed {
+            let firstMid = CGPoint(x: (pts.last!.x + pts[0].x) * 0.5, y: (pts.last!.y + pts[0].y) * 0.5)
+            out.append(firstMid)
+            var prevMid = firstMid
+            for i in 0..<pts.count {
+                let curr = pts[i]
+                let next = pts[(i + 1) % pts.count]
+                let nextMid = CGPoint(x: (curr.x + next.x) * 0.5, y: (curr.y + next.y) * 0.5)
+                appendQuad(from: prevMid, control: curr, to: nextMid)
+                prevMid = nextMid
+            }
+        } else {
+            out.append(pts[0])
+            var prev = pts[0]
+            for i in 1..<(pts.count - 1) {
+                let curr = pts[i]
+                let next = pts[i + 1]
+                let mid = CGPoint(x: (curr.x + next.x) * 0.5, y: (curr.y + next.y) * 0.5)
+                appendQuad(from: prev, control: curr, to: mid)
+                prev = mid
+            }
+            out.append(pts.last!)
+        }
+        return out
+    }
+
+    /// Arclength-parameterized polyline prefix trim for silky progressive stroke draw-in animations.
+    private static func trimPolyline(_ pts: [CGPoint], fraction: CGFloat) -> [CGPoint] {
+        guard pts.count >= 2 else { return pts }
+        if fraction >= 0.999 { return pts }
+        let clamped = max(0.02, min(fraction, 1.0))
+
+        var totalLen: CGFloat = 0
+        var segLens: [CGFloat] = []
+        segLens.reserveCapacity(pts.count - 1)
+        for i in 0..<(pts.count - 1) {
+            let d = hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+            segLens.append(d)
+            totalLen += d
+        }
+        guard totalLen > 0.5 else { return pts }
+
+        let targetLen = totalLen * clamped
+        var accum: CGFloat = 0
+        var result: [CGPoint] = [pts[0]]
+        for i in 0..<segLens.count {
+            let seg = segLens[i]
+            if accum + seg >= targetLen {
+                let t = seg > 0.0001 ? (targetLen - accum) / seg : 1.0
+                let p0 = pts[i]
+                let p1 = pts[i + 1]
+                result.append(CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t))
+                break
+            }
+            accum += seg
+            result.append(pts[i + 1])
+        }
+        return result
     }
 
     /// Tactile mechanical click reticle: crisp expanding ring + 4 micro tick marks (no neon blur).
