@@ -161,11 +161,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         cmdItem.target = self
         menu.addItem(cmdItem)
 
-        let voiceItem = NSMenuItem(title: "Continuous Voice Mode (⌥⇧V)", action: #selector(toggleVoiceModeMenu), keyEquivalent: "")
+        let voiceItem = NSMenuItem(title: "Toggle Voice / Mute Mic (⌥⇧V)", action: #selector(toggleVoiceModeMenu), keyEquivalent: "")
         voiceItem.target = self
         voiceItem.state = .off
         voiceModeMenuItem = voiceItem
         menu.addItem(voiceItem)
+
+        let pauseItem = NSMenuItem(title: "Pause / Resume Actions (⌥⇧P)", action: #selector(togglePauseMenu), keyEquivalent: "")
+        pauseItem.target = self
+        menu.addItem(pauseItem)
 
         let resetSessionItem = NSMenuItem(title: "Reset Conversation Context", action: #selector(resetConversationContext), keyEquivalent: "")
         resetSessionItem.target = self
@@ -315,6 +319,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        cursorDriver.onTogglePause = { [weak self] in
+            Task { @MainActor in
+                self?.handleTogglePauseHotkey()
+            }
+        }
+
         overlay.onClearAllRequested = { [weak self] in
             self?.clearOverlays()
         }
@@ -335,8 +345,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.telemetry.voiceActive = false
                 self.telemetry.voiceListening = false
                 self.telemetry.voiceTranscript = ""
-                if self.telemetry.mode == .idle {
-                    self.telemetry.statusMessage = "Voice off · ⌥Space type · ⌥⇧V voice"
+                if self.telemetry.mode == .idle && !self.telemetry.statusMessage.hasPrefix("Mic muted · finishing") {
+                    self.telemetry.statusMessage = "Mic muted · ⌥Space type · ⌥⇧V voice"
                 }
             case .loadingModels:
                 self.commandBar.setVoiceActive(true)
@@ -638,8 +648,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleVoiceMode() {
         if voiceEngine.isActiveOrStarting || isVoiceModeEnabled {
-            speechRouter.reset()
-            voiceEngine.stop()
+            let wasSpeaking = telemetry.voiceListening
+            // Commit-on-mute: flush any speech spoken right before pressing ⌥⇧V while keeping any running task going!
+            voiceEngine.stop(flushPendingSpeech: true)
             isVoiceModeEnabled = false
             voiceModeMenuItem?.state = .off
             commandBar.setVoiceActive(false)
@@ -647,7 +658,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             telemetry.voiceListening = false
             telemetry.voiceTranscript = ""
             if telemetry.mode == .idle {
-                telemetry.statusMessage = "Voice off · ⌥Space type · ⌥⇧V voice"
+                telemetry.statusMessage = wasSpeaking
+                    ? "Mic muted · finishing speech…"
+                    : "Mic muted · ⌥Space type · ⌥⇧V voice"
             }
             overlay.updateTelemetry(telemetry)
         } else {
@@ -655,12 +668,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             voiceModeMenuItem?.state = .on
             commandBar.setVoiceActive(true)
             telemetry.voiceActive = true
-            telemetry.statusMessage = "Starting silent continuous listening (ANE)…"
+            if telemetry.mode == .idle {
+                telemetry.statusMessage = "Listening · press ⌥⇧V to mute"
+            }
             overlay.updateTelemetry(telemetry)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.voiceEngine.start()
             }
+        }
+    }
+
+    private func handleTogglePauseHotkey() {
+        if activeCommandTask != nil || activeDeepTask != nil {
+            let step = harness.activeSession?.stepCount ?? 0
+            DiagnosticsLog.log("PAUSE_HOTKEY action=pause step=\(step)")
+            let msg = step > 0
+                ? "Paused at step \(step) · ⌥⇧P resume · ⌥Space steer"
+                : "Paused (⌥⇧P) · press ⌥⇧P to resume"
+            handleInterrupt(mode: .humanOverride, message: msg, preferCustomMessage: true)
+            return
+        }
+        if let paused = harness.activeSession, paused.isPaused {
+            DiagnosticsLog.log("PAUSE_HOTKEY action=resume step=\(paused.stepCount)")
+            handleUserCommand("continue", fromVoice: true)
+            return
+        }
+        if telemetry.mode == .idle {
+            telemetry.statusMessage = "Nothing running to pause · ⌥⇧V voice · ⌥Space type"
+            overlay.updateTelemetry(telemetry)
         }
     }
 
@@ -1789,7 +1825,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             telemetry.mode = .paused
             telemetry.statusMessage = preferCustomMessage
                 ? message
-                : "Paused at step \(paused.stepCount) · ⌥Space “resume” or “steer …”"
+                : "Paused at step \(paused.stepCount) · ⌥⇧P resume or ⌥Space steer"
         } else {
             telemetry.mode = mode
             telemetry.statusMessage = message
@@ -1879,6 +1915,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleVoiceModeMenu() {
         toggleVoiceMode()
+    }
+
+    @objc private func togglePauseMenu() {
+        handleTogglePauseHotkey()
     }
 
     @objc private func resetConversationContext() {

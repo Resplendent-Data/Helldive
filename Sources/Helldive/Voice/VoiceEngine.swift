@@ -44,11 +44,19 @@ public final class VoiceEngine: @unchecked Sendable {
         "um", "uh", "hmm", "hm", "mm", "mhm", "ah", "oh", "eh", "er", "you", "yeah", "uh huh",
     ]
 
+    private final class StreamFlushFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flush = false
+        func set(_ v: Bool) { lock.withLock { flush = v } }
+        func get() -> Bool { lock.withLock { flush } }
+    }
+
     private let stateLock = NSLock()
     private var _isRunning: Bool = false
     private var _isStarting: Bool = false
     private var _isAgentBusy: Bool = false
     private var _lifecycleGen: UInt64 = 0
+    private var _utteranceCounter: UInt64 = 0
     private var _modelsLoaded: Bool = false
     private var _modelLoadTask: Task<(VadManager, AsrManager), Error>?
 
@@ -58,6 +66,8 @@ public final class VoiceEngine: @unchecked Sendable {
     private var asrManager: AsrManager?
     private var processingTask: Task<Void, Never>?
     private var chunkContinuation: AsyncStream<[Float]>.Continuation?
+    private var currentFlushFlag: StreamFlushFlag?
+    private var drainPendingTapSamples: (() -> [Float])?
 
     public init() {}
 
@@ -138,36 +148,71 @@ public final class VoiceEngine: @unchecked Sendable {
         }
     }
 
-    public func stop() {
+    /// Mutes the microphone immediately. When `flushPendingSpeech == true` (default for `⌥⇧V` mute toggle),
+    /// any speech already spoken right before muting is flushed through ANE Parakeet (~50 ms) and delivered
+    /// cleanly so nothing spoken right before pressing `⌥⇧V` is dropped while any active task keeps running.
+    public func stop(flushPendingSpeech: Bool = false) {
         stateLock.withLock {
             _lifecycleGen &+= 1
             _isRunning = false
             _isStarting = false
         }
 
-        tearDownAudioPipeline()
-        DiagnosticsLog.log("VOICE_STOPPED")
-        emitState(.off, "Voice off")
+        tearDownAudioPipeline(flushPendingSpeech: flushPendingSpeech)
+        DiagnosticsLog.log("VOICE_STOPPED flush=\(flushPendingSpeech)")
+        emitState(.off, flushPendingSpeech ? "Mic muted" : "Voice off")
+    }
+
+    private func nextUtteranceID() -> UInt64 {
+        stateLock.withLock {
+            _utteranceCounter &+= 1
+            return _utteranceCounter
+        }
     }
 
     private func isCurrentGeneration(_ gen: UInt64) -> Bool {
         stateLock.withLock { _lifecycleGen == gen }
     }
 
-    private func tearDownAudioPipeline() {
+    private func tearDownAudioPipeline(flushPendingSpeech: Bool = false) {
         if let obs = configChangeObserver {
             NotificationCenter.default.removeObserver(obs)
             configChangeObserver = nil
         }
-        processingTask?.cancel()
-        processingTask = nil
-        chunkContinuation?.finish()
-        chunkContinuation = nil
 
         if let engine = audioEngine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
             audioEngine = nil
+        }
+
+        let tailSamples = drainPendingTapSamples?() ?? []
+        drainPendingTapSamples = nil
+        let flag = currentFlushFlag
+        currentFlushFlag = nil
+
+        if flushPendingSpeech {
+            flag?.set(true)
+            if !tailSamples.isEmpty, let cont = chunkContinuation {
+                // Zero-pad final <256ms audio tail to exact VadManager chunk size so the last syllable is never clipped!
+                var padded = tailSamples
+                if padded.count < Self.vadChunkSamples {
+                    padded.append(contentsOf: repeatElement(Float(0), count: Self.vadChunkSamples - padded.count))
+                } else if padded.count > Self.vadChunkSamples {
+                    padded = Array(padded.prefix(Self.vadChunkSamples))
+                }
+                cont.yield(padded)
+            }
+            // Finish stream cleanly WITHOUT cancelling `processingTask` so buffered speech finishes transcribing (~50ms)
+            chunkContinuation?.finish()
+            chunkContinuation = nil
+            processingTask = nil
+        } else {
+            flag?.set(false)
+            processingTask?.cancel()
+            processingTask = nil
+            chunkContinuation?.finish()
+            chunkContinuation = nil
         }
     }
 
@@ -279,7 +324,7 @@ public final class VoiceEngine: @unchecked Sendable {
     // MARK: - Silent AVAudioEngine Capture + 16 kHz Resampling
 
     private func startAudioPipeline() throws {
-        tearDownAudioPipeline()
+        tearDownAudioPipeline(flushPendingSpeech: false)
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -320,6 +365,14 @@ public final class VoiceEngine: @unchecked Sendable {
         pendingSamples.reserveCapacity(Self.vadChunkSamples * 3)
         let ratio = Self.targetSampleRate / hwFormat.sampleRate
         let chunkSize = Self.vadChunkSamples
+
+        self.drainPendingTapSamples = {
+            pendingLock.lock()
+            let tail = pendingSamples
+            pendingSamples.removeAll(keepingCapacity: false)
+            pendingLock.unlock()
+            return tail
+        }
 
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { buffer, _ in
             let frameCount = Int(buffer.frameLength)
@@ -395,14 +448,16 @@ public final class VoiceEngine: @unchecked Sendable {
             }
         }
 
+        let flushFlag = StreamFlushFlag()
+        self.currentFlushFlag = flushFlag
         self.processingTask = Task.detached(priority: .userInitiated) { [weak self] in
-            await self?.runVadAsrLoop(chunkStream: stream)
+            await self?.runVadAsrLoop(chunkStream: stream, flushFlag: flushFlag)
         }
     }
 
     // MARK: - Streaming Silero VAD + Hesitation-Aware Endpointing + Parakeet ANE Loop
 
-    private func runVadAsrLoop(chunkStream: AsyncStream<[Float]>) async {
+    private func runVadAsrLoop(chunkStream: AsyncStream<[Float]>, flushFlag: StreamFlushFlag) async {
         let models: (VadManager, AsrManager)? = stateLock.withLock {
             guard let v = vadManager, let a = asrManager else { return nil }
             return (v, a)
@@ -456,7 +511,7 @@ public final class VoiceEngine: @unchecked Sendable {
 
                 if (prob >= startThreshold || vadRes.event?.isStart == true), rms >= minStartRMS {
                     isSpeechActive = true
-                    currentUtteranceID &+= 1
+                    currentUtteranceID = self.nextUtteranceID()
                     let startedID = currentUtteranceID
                     utteranceSamples = preRoll
                     voicedChunkCount = 1
@@ -558,6 +613,33 @@ public final class VoiceEngine: @unchecked Sendable {
                         await MainActor.run { cb(finishedID, cleaned, asrMs) }
                     }
                 }
+            }
+        }
+
+        // Commit-on-mute flush: if the user pressed ⌥⇧V to mute mid-speech, immediately transcribe and deliver
+        // whatever they just finished speaking instead of discarding it!
+        if flushFlag.get() && !Task.isCancelled && isSpeechActive {
+            let finishedID = currentUtteranceID
+            let finalSamples = utteranceSamples
+            let hadEnoughVoice = voicedChunkCount >= 1 && finalSamples.count >= 6_400
+            if hadEnoughVoice {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let text = await transcribeSamples(finalSamples, asr: asr, reuse: reuseContext) ?? ""
+                let asrMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                let cleaned = Self.cleanTranscript(text)
+                if !cleaned.isEmpty {
+                    DiagnosticsLog.log(String(
+                        format: "VOICE_MUTE_FLUSH id=%llu (%.0fms ANE, %.1fs audio) \"%@\"",
+                        finishedID, asrMs, Double(finalSamples.count) / Self.targetSampleRate, cleaned
+                    ))
+                    if let cb = onFinalUtterance {
+                        await MainActor.run { cb(finishedID, cleaned, asrMs) }
+                    }
+                    return
+                }
+            }
+            if let cb = onUtteranceEndedEmpty {
+                await MainActor.run { cb(finishedID) }
             }
         }
     }

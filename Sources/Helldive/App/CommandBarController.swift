@@ -574,10 +574,11 @@ private struct CommandBarView: View {
 
                     Spacer()
 
-                    HStack(spacing: 10) {
-                        ResplendentKeycapLegend(key: "⌥⇧V", label: "voice")
+                    HStack(spacing: 8) {
+                        ResplendentKeycapLegend(key: "⌥⇧V", label: "mic")
+                        ResplendentKeycapLegend(key: "⌥⇧P", label: "pause")
                         ResplendentKeycapLegend(key: "⌥⇧X", label: "clear")
-                        ResplendentKeycapLegend(key: "ESC×2", label: "stop")
+                        ResplendentKeycapLegend(key: "ESC×2", label: "abort")
                     }
                 }
                 .padding(.horizontal, 16)
@@ -594,7 +595,7 @@ private struct CommandBarView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(ResplendentTheme.ink.opacity(0.16), lineWidth: 1.0)
         )
-        .frame(width: 660, height: 132)
+        .frame(width: 710, height: 132)
     }
 }
 
@@ -614,7 +615,7 @@ public final class CommandBarController: NSObject, NSWindowDelegate {
     public var isVisible: Bool { panel.isVisible }
 
     public override init() {
-        let width: CGFloat = 660
+        let width: CGFloat = 710
         let height: CGFloat = 132
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(

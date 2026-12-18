@@ -2639,6 +2639,7 @@ public final class OverlayCanvasView: NSView {
                 || rawStatus.hasPrefix("Ready")
                 || rawStatus.hasPrefix("Watching screen")
                 || rawStatus.hasPrefix("Voice off")
+                || rawStatus.hasPrefix("Mic muted · ⌥")
                 || rawStatus.hasPrefix("Listening ·")
                 || rawStatus.hasPrefix("Cleared")
                 || rawStatus.hasPrefix("Context cleared")

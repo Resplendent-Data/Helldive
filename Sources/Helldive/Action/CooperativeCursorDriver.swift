@@ -17,6 +17,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
     public var onToggleCommandBar: (@Sendable () -> Void)?
     public var onToggleVoiceMode: (@Sendable () -> Void)?
     public var onClearOverlays: (@Sendable () -> Void)?
+    public var onTogglePause: (@Sendable () -> Void)?
 
     private let stateLock = NSLock()
     private var _isCommandSessionActive: Bool = false
@@ -32,6 +33,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
     private var hotKeyRef: EventHotKeyRef?
     private var voiceHotKeyRef: EventHotKeyRef?
     private var clearHotKeyRef: EventHotKeyRef?
+    private var pauseHotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
 
     public init() {}
@@ -128,7 +130,9 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
 
     /// Register Carbon global hotkeys:
     /// - Option+Space (`id=1`): toggle text Command Bar
-    /// - Option+Shift+V (`id=2`): toggle Continuous Full-Duplex Voice Mode
+    /// - Option+Shift+V (`id=2`): toggle Voice / Mute Mic (commits in-progress speech on mute while task keeps running)
+    /// - Option+Shift+X (`id=3`): clear Overlays & Drawings
+    /// - Option+Shift+P (`id=4`): instant Pause / Resume Actions (<1ms synchronous abort when running)
     public func registerGlobalHotkey() {
         if hotKeyRef != nil { return }
         var eventSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -152,6 +156,16 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                     driver.onToggleVoiceMode?()
                 } else if status == noErr && hkID.id == 3 {
                     driver.onClearOverlays?()
+                } else if status == noErr && hkID.id == 4 {
+                    // Synchronously halt any in-flight cursor glide or click before MainActor even ticks (<1ms!)
+                    driver.stateLock.lock()
+                    if driver._isCommandSessionActive || driver._isAIActing {
+                        driver._abortRequested = true
+                        driver._isCommandSessionActive = false
+                        driver._isAIActing = false
+                    }
+                    driver.stateLock.unlock()
+                    driver.onTogglePause?()
                 } else {
                     driver.onToggleCommandBar?()
                 }
@@ -189,6 +203,15 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             0,
             &clearHotKeyRef
         )
+        let pauseHotKeyID = EventHotKeyID(signature: OSType(0x48445645), id: 4) // 'HDVE' #4
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_P),
+            UInt32(optionKey | shiftKey),
+            pauseHotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &pauseHotKeyRef
+        )
     }
 
     public func stopWatchdog() {
@@ -203,6 +226,10 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         if let chk = clearHotKeyRef {
             UnregisterEventHotKey(chk)
             clearHotKeyRef = nil
+        }
+        if let phk = pauseHotKeyRef {
+            UnregisterEventHotKey(phk)
+            pauseHotKeyRef = nil
         }
         if let handler = hotKeyHandlerRef {
             RemoveEventHandler(handler)
