@@ -330,3 +330,24 @@ struct SpeechActionRouterTests {
         #expect(finals[0].2 == false)
     }
 }
+
+@Suite("API URL Normalization")
+struct BrainBackendURLTests {
+    @Test("Normalizes root, /v1, /api/v1, and full /chat/completions API URLs cleanly")
+    func normalizesChatCompletionsURLs() {
+        let root = BrainBackendConfig.chatCompletionsURL(from: URL(string: "https://ollama.com")!)
+        #expect(root.absoluteString == "https://ollama.com/v1/chat/completions")
+
+        let withV1 = BrainBackendConfig.chatCompletionsURL(from: URL(string: "https://api.openai.com/v1")!)
+        #expect(withV1.absoluteString == "https://api.openai.com/v1/chat/completions")
+
+        let openRouter = BrainBackendConfig.chatCompletionsURL(from: URL(string: "https://openrouter.ai/api/v1/")!)
+        #expect(openRouter.absoluteString == "https://openrouter.ai/api/v1/chat/completions")
+
+        let alreadyFull = BrainBackendConfig.chatCompletionsURL(from: URL(string: "https://custom.host/v1/chat/completions")!)
+        #expect(alreadyFull.absoluteString == "https://custom.host/v1/chat/completions")
+
+        #expect(BrainBackendConfig.normalizedBaseURLString("  https://api.openai.com/v1/chat/completions/ ") == "https://api.openai.com/v1")
+        #expect(BrainBackendConfig.normalizedBaseURLString("https://ollama.com///") == "https://ollama.com")
+    }
+}

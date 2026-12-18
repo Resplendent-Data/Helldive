@@ -15,6 +15,8 @@ public final class OverlayPanelController {
     }
 
     public var onClearAllRequested: (() -> Void)?
+    public var onOpenSettingsRequested: (() -> Void)?
+    public var onQuitRequested: (() -> Void)?
 
     private nonisolated static let closeHoverLock = OSAllocatedUnfairLock(initialState: false)
     public nonisolated static var isPointerOverCloseButton: Bool {
@@ -95,15 +97,22 @@ public final class OverlayPanelController {
                     self?.clearAllOverlays()
                 }
             }
+            canvas.onOpenSettingsRequested = { [weak self] in
+                self?.onOpenSettingsRequested?()
+            }
+            canvas.onQuitRequested = { [weak self] in
+                self?.onQuitRequested?()
+            }
             panel.contentView = canvas
             panel.orderFrontRegardless()
 
             panels.append(ScreenPanel(displayID: displayID, quartzBounds: quartzBounds, panel: panel, canvas: canvas))
         }
+        syncMouseMonitoring()
     }
 
     private func syncMouseMonitoring() {
-        if hasAnnotations {
+        if hasAnnotations || hudVisible {
             startMouseMonitoring()
             updatePointerHoverState()
         } else {
@@ -154,7 +163,7 @@ public final class OverlayPanelController {
     }
 
     private func updatePointerHoverState() {
-        guard hasAnnotations else {
+        guard hasAnnotations || hudVisible else {
             stopMouseMonitoring()
             return
         }
@@ -185,6 +194,7 @@ public final class OverlayPanelController {
             sp.canvas.showHUD = visible && (sp.displayID == mainID)
             sp.canvas.needsDisplay = true
         }
+        syncMouseMonitoring()
     }
 
     public func setDebugMaskVisible(_ visible: Bool) {

@@ -106,6 +106,8 @@ public final class OverlayCanvasView: NSView {
     }
     public var onAnnotationsChanged: (() -> Void)?
     public var onClearAllRequested: (() -> Void)?
+    public var onOpenSettingsRequested: (() -> Void)?
+    public var onQuitRequested: (() -> Void)?
 
     // AI Cursor spring state (local view coordinates)
     private var cursorVisible: Bool = false
@@ -169,6 +171,11 @@ public final class OverlayCanvasView: NSView {
     private var cards: [AnimatedCard] = []
     private var hoveredCardID: UUID?
     private var hoveredCloseCardID: UUID?
+    private enum HUDControl: Equatable {
+        case settings
+        case quit
+    }
+    private var hoveredHUDControl: HUDControl?
     private var cardCountdownTimer: Timer?
     private var lastCountdownTick: CFAbsoluteTime = 0
 
@@ -514,6 +521,20 @@ public final class OverlayCanvasView: NSView {
 
     public override func mouseDown(with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
+        if showHUD {
+            if hudSettingsButtonRect().insetBy(dx: -3, dy: -5).contains(local) {
+                hoveredHUDControl = nil
+                setNeedsDisplay(hudDirtyRect)
+                onOpenSettingsRequested?()
+                return
+            }
+            if hudQuitButtonRect().insetBy(dx: -3, dy: -5).contains(local) {
+                hoveredHUDControl = nil
+                setNeedsDisplay(hudDirtyRect)
+                onQuitRequested?()
+                return
+            }
+        }
         for i in cards.indices.reversed() {
             let card = cards[i]
             guard !card.isDismissing else { continue }
@@ -535,42 +556,78 @@ public final class OverlayCanvasView: NSView {
         super.mouseDown(with: event)
     }
 
-    /// Updates card hover state from global Quartz mouse coordinates.
-    /// Returns `true` ONLY when the pointer sits directly over a card's `×` close button so the panel
-    /// stays 100% click-through everywhere else while making `×` clickable on first click.
+    /// Updates HUD control and card hover state from global Quartz mouse coordinates.
+    /// Returns `true` ONLY when the pointer sits directly over a clickable overlay control (top pill `⚙`/`×`
+    /// or an annotation card's `×` close button) so the panel stays 100% click-through everywhere else.
     @discardableResult
     public func updatePointer(quartzPoint: CGPoint?) -> Bool {
-        guard !cards.isEmpty, let qPt = quartzPoint else {
-            let changed = (hoveredCardID != nil || hoveredCloseCardID != nil)
+        guard let qPt = quartzPoint else {
+            let hudChanged = hoveredHUDControl != nil
+            let cardChanged = (hoveredCardID != nil || hoveredCloseCardID != nil)
+            hoveredHUDControl = nil
             hoveredCardID = nil
             hoveredCloseCardID = nil
-            if changed { needsDisplay = true }
+            if hudChanged { setNeedsDisplay(hudDirtyRect) }
+            if cardChanged { needsDisplay = true }
             return false
         }
-        let local = toLocal(qPt)
-        var newHoveredCard: UUID?
-        var newHoveredClose: UUID?
 
-        for card in cards.reversed() where !card.isDismissing && card.alpha > 0.1 {
-            let cardRect = CGRect(origin: card.currentOrigin, size: card.size)
-            let closeHit = closeButtonRect(for: card).insetBy(dx: -6, dy: -6)
-            if closeHit.contains(local) {
-                newHoveredCard = card.annotation.id
-                newHoveredClose = card.annotation.id
-                break
-            }
-            if cardRect.contains(local) {
-                newHoveredCard = card.annotation.id
-                break
+        let local = toLocal(qPt)
+        var newHoveredHUD: HUDControl?
+        if showHUD {
+            if hudSettingsButtonRect().insetBy(dx: -2, dy: -4).contains(local) {
+                newHoveredHUD = .settings
+            } else if hudQuitButtonRect().insetBy(dx: -2, dy: -4).contains(local) {
+                newHoveredHUD = .quit
             }
         }
 
+        var newHoveredCard: UUID?
+        var newHoveredClose: UUID?
+        if newHoveredHUD == nil && !cards.isEmpty {
+            for card in cards.reversed() where !card.isDismissing && card.alpha > 0.1 {
+                let cardRect = CGRect(origin: card.currentOrigin, size: card.size)
+                let closeHit = closeButtonRect(for: card).insetBy(dx: -6, dy: -6)
+                if closeHit.contains(local) {
+                    newHoveredCard = card.annotation.id
+                    newHoveredClose = card.annotation.id
+                    break
+                }
+                if cardRect.contains(local) {
+                    newHoveredCard = card.annotation.id
+                    break
+                }
+            }
+        }
+
+        if newHoveredHUD != hoveredHUDControl {
+            hoveredHUDControl = newHoveredHUD
+            setNeedsDisplay(hudDirtyRect)
+        }
         if newHoveredCard != hoveredCardID || newHoveredClose != hoveredCloseCardID {
             hoveredCardID = newHoveredCard
             hoveredCloseCardID = newHoveredClose
             needsDisplay = true
         }
-        return newHoveredClose != nil
+        return newHoveredHUD != nil || newHoveredClose != nil
+    }
+
+    private func hudPillRect() -> CGRect {
+        let pillW: CGFloat = 208.0
+        let pillH: CGFloat = 36.0
+        return CGRect(x: (bounds.width - pillW) * 0.5, y: 30.0, width: pillW, height: pillH)
+    }
+
+    private func hudSettingsButtonRect() -> CGRect {
+        let pill = hudPillRect()
+        let btnSize: CGFloat = 22.0
+        return CGRect(x: pill.maxX - 52.0, y: pill.midY - btnSize * 0.5, width: btnSize, height: btnSize)
+    }
+
+    private func hudQuitButtonRect() -> CGRect {
+        let pill = hudPillRect()
+        let btnSize: CGFloat = 22.0
+        return CGRect(x: pill.maxX - 27.0, y: pill.midY - btnSize * 0.5, width: btnSize, height: btnSize)
     }
 
     private func closeButtonRect(for card: AnimatedCard) -> CGRect {
@@ -2451,10 +2508,8 @@ public final class OverlayCanvasView: NSView {
             }
         }
 
-        // MARK: 1. Top Fixed-Size Floating Helldive Tactile Pill (ALWAYS 152 x 36 pt, never resizes)
-        let pillW: CGFloat = 152.0
-        let pillH: CGFloat = 36.0
-        let pillRect = CGRect(x: (bounds.width - pillW) * 0.5, y: 30.0, width: pillW, height: pillH)
+        // MARK: 1. Top Fixed-Size Floating Helldive Tactile Pill (ALWAYS 208 x 36 pt, never resizes)
+        let pillRect = hudPillRect()
         let pillRadius: CGFloat = 11.0
 
         ctx.saveGState()
@@ -2511,7 +2566,7 @@ public final class OverlayCanvasView: NSView {
         nsBrand.draw(at: CGPoint(x: brandX, y: brandY + 0.85), withAttributes: brandEngravedAttrs)
         nsBrand.draw(at: CGPoint(x: brandX, y: brandY), withAttributes: brandAttrs)
 
-        // Vertical engraved tactile seam (indigo groove + white lit lip)
+        // Vertical engraved tactile seam #1 (brand -> status code)
         let divX = pillRect.minX + 109.5
         ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.14).cgColor)
         ctx.setLineWidth(1.0)
@@ -2527,7 +2582,23 @@ public final class OverlayCanvasView: NSView {
         ctx.addLine(to: CGPoint(x: divX + 1.0, y: pillRect.maxY - 8.5))
         ctx.strokePath()
 
-        // Fixed 3-character uppercase monospace status code centered symmetrically in the right bay
+        // Vertical engraved tactile seam #2 (status code -> Settings + Quit micro-keys)
+        let div2X = pillRect.minX + 150.5
+        ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.14).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: div2X, y: pillRect.minY + 8.5))
+        ctx.addLine(to: CGPoint(x: div2X, y: pillRect.maxY - 8.5))
+        ctx.strokePath()
+
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.90).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: div2X + 1.0, y: pillRect.minY + 8.5))
+        ctx.addLine(to: CGPoint(x: div2X + 1.0, y: pillRect.maxY - 8.5))
+        ctx.strokePath()
+
+        // Fixed 3-character uppercase monospace status code centered symmetrically between seams
         let modeAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 9.4, weight: .bold),
             .foregroundColor: modeTextColor,
@@ -2535,11 +2606,30 @@ public final class OverlayCanvasView: NSView {
         ]
         let nsMode = modeCode as NSString
         let modeSize = nsMode.size(withAttributes: modeAttrs)
-        let rightBayMidX = (divX + 1.5 + pillRect.maxX) * 0.5
+        let statusBayMidX = (divX + 1.5 + div2X) * 0.5
         nsMode.draw(
-            at: CGPoint(x: rightBayMidX - modeSize.width * 0.5, y: pillRect.midY - modeSize.height * 0.5 + 0.2),
+            at: CGPoint(x: statusBayMidX - modeSize.width * 0.5, y: pillRect.midY - modeSize.height * 0.5 + 0.2),
             withAttributes: modeAttrs
         )
+
+        // Tactile Settings (gear) and Quit (X) micro-keys on the right bay of the fixed pill
+        drawHUDMicroKey(
+            rect: hudSettingsButtonRect(),
+            isHovered: hoveredHUDControl == .settings,
+            hoverAccent: ResplendentPalette.violet,
+            in: ctx
+        ) { iconRect, iconColor, c in
+            drawSettingsGearIcon(in: iconRect, color: iconColor, in: c)
+        }
+
+        drawHUDMicroKey(
+            rect: hudQuitButtonRect(),
+            isHovered: hoveredHUDControl == .quit,
+            hoverAccent: ResplendentPalette.statusDanger,
+            in: ctx
+        ) { iconRect, iconColor, c in
+            drawQuitCrossIcon(in: iconRect, color: iconColor, in: c)
+        }
 
         ctx.restoreGState()
 
@@ -2634,6 +2724,95 @@ public final class OverlayCanvasView: NSView {
     }
 
     // MARK: - Resplendent Tactile Hardware Primitives & 5x5 Voxel Matrix Renderer
+
+    /// Compact tactile micro-keycap for the top HUD pill's Settings (gear) and Quit (X) controls.
+    private func drawHUDMicroKey(
+        rect: CGRect,
+        isHovered: Bool,
+        hoverAccent: NSColor,
+        in ctx: CGContext,
+        drawIcon: (CGRect, NSColor, CGContext) -> Void
+    ) {
+        let radius: CGFloat = 6.0
+        ctx.saveGState()
+        if isHovered {
+            drawStandingKeyRect(
+                rect.offsetBy(dx: 0, dy: -0.5),
+                radius: radius,
+                faceColor: ResplendentPalette.surfaceKey,
+                wallColor: ResplendentPalette.keyWallNeutral,
+                wallHeight: 1.6,
+                borderColor: hoverAccent.withAlphaComponent(0.55),
+                alpha: 1.0,
+                shadowBlur: 5.0,
+                in: ctx
+            )
+            drawIcon(rect.offsetBy(dx: 0, dy: -0.5), hoverAccent, ctx)
+        } else {
+            let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+            ctx.addPath(path)
+            ctx.setFillColor(ResplendentPalette.sunkWell.withAlphaComponent(0.70).cgColor)
+            ctx.fillPath()
+            ctx.addPath(path)
+            ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.08).cgColor)
+            ctx.setLineWidth(0.8)
+            ctx.strokePath()
+            drawIcon(rect, ResplendentPalette.inkMuted, ctx)
+        }
+        ctx.restoreGState()
+    }
+
+    /// Crisp 8-tooth hardware gear vector icon for the HUD Settings button.
+    private func drawSettingsGearIcon(in rect: CGRect, color: NSColor, in ctx: CGContext) {
+        let cx = rect.midX
+        let cy = rect.midY
+        let outerR: CGFloat = 5.4
+        let ringR: CGFloat = 3.7
+        let boreR: CGFloat = 1.65
+
+        ctx.saveGState()
+        ctx.setStrokeColor(color.cgColor)
+        ctx.setLineCap(.round)
+
+        // 8 radial teeth
+        ctx.setLineWidth(1.55)
+        for i in 0..<8 {
+            let angle = CGFloat(i) * (.pi / 4.0)
+            let x1 = cx + cos(angle) * (ringR - 0.3)
+            let y1 = cy + sin(angle) * (ringR - 0.3)
+            let x2 = cx + cos(angle) * outerR
+            let y2 = cy + sin(angle) * outerR
+            ctx.move(to: CGPoint(x: x1, y: y1))
+            ctx.addLine(to: CGPoint(x: x2, y: y2))
+        }
+        ctx.strokePath()
+
+        // Main gear body ring
+        ctx.setLineWidth(1.65)
+        ctx.strokeEllipse(in: CGRect(x: cx - ringR, y: cy - ringR, width: ringR * 2, height: ringR * 2))
+
+        // Clear center bore dot
+        ctx.setFillColor(ResplendentPalette.surfaceKey.withAlphaComponent(0.92).cgColor)
+        ctx.fillEllipse(in: CGRect(x: cx - boreR, y: cy - boreR, width: boreR * 2, height: boreR * 2))
+        ctx.restoreGState()
+    }
+
+    /// Crisp rounded-cap X vector icon for the HUD Quit button.
+    private func drawQuitCrossIcon(in rect: CGRect, color: NSColor, in ctx: CGContext) {
+        let cx = rect.midX
+        let cy = rect.midY
+        let half: CGFloat = 3.8
+        ctx.saveGState()
+        ctx.setStrokeColor(color.cgColor)
+        ctx.setLineWidth(1.65)
+        ctx.setLineCap(.round)
+        ctx.move(to: CGPoint(x: cx - half, y: cy - half))
+        ctx.addLine(to: CGPoint(x: cx + half, y: cy + half))
+        ctx.move(to: CGPoint(x: cx + half, y: cy - half))
+        ctx.addLine(to: CGPoint(x: cx - half, y: cy + half))
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
 
     /// Standing Resplendent tactile key/card (`@mixin key`): physical bottom wall + indigo shadow + white top sheen.
     private func drawStandingKeyRect(

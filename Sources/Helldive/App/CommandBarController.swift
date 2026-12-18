@@ -344,6 +344,7 @@ private struct CommandBarView: View {
     let onToggleDryRun: (Bool) -> Void
     let onToggleMask: (Bool) -> Void
     let onClearOverlays: () -> Void
+    let onOpenSettings: () -> Void
 
     private var hasInput: Bool {
         !model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -545,6 +546,32 @@ private struct CommandBarView: View {
                     }
                     .buttonStyle(.plain)
 
+                    // Momentary standing white settings key
+                    Button(action: onOpenSettings) {
+                        Text("CFG")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .tracking(0.6)
+                            .foregroundStyle(ResplendentTheme.inkSecondary)
+                            .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 0.8)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(ResplendentTheme.keyWall)
+                                        .offset(y: 2.0)
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(ResplendentTheme.surfaceKey)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .strokeBorder(ResplendentTheme.ink.opacity(0.12), lineWidth: 0.95)
+                                        )
+                                }
+                            )
+                            .shadow(color: ResplendentTheme.ink.opacity(0.13), radius: 2.5, x: 0, y: 2.0)
+                    }
+                    .buttonStyle(.plain)
+
                     Spacer()
 
                     HStack(spacing: 10) {
@@ -579,6 +606,7 @@ public final class CommandBarController: NSObject, NSWindowDelegate {
     public var onToggleDryRun: ((Bool) -> Void)?
     public var onToggleMask: ((Bool) -> Void)?
     public var onClearOverlays: (() -> Void)?
+    public var onOpenSettings: (() -> Void)?
 
     private let panel: KeyablePanel
     private let model = CommandBarModel()
@@ -623,7 +651,11 @@ public final class CommandBarController: NSObject, NSWindowDelegate {
             onToggleVoice: { [weak self] in self?.onToggleVoiceMode?() },
             onToggleDryRun: { [weak self] enabled in self?.onToggleDryRun?(enabled) },
             onToggleMask: { [weak self] enabled in self?.onToggleMask?(enabled) },
-            onClearOverlays: { [weak self] in self?.onClearOverlays?() }
+            onClearOverlays: { [weak self] in self?.onClearOverlays?() },
+            onOpenSettings: { [weak self] in
+                self?.hide()
+                self?.onOpenSettings?()
+            }
         )
         let hosting = NSHostingView(rootView: rootView)
         hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)

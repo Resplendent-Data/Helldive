@@ -23,6 +23,39 @@ public struct BrainBackendConfig: Codable, Sendable {
         (model?.lowercased().contains("gemini") == true)
     }
 
+    /// Normalizes a user-supplied OpenAI-compatible API base URL (trims whitespace, trailing slashes,
+    /// and any accidental trailing `/chat/completions` suffix) while preserving versioned paths like `/api/v1`.
+    public static func normalizedBaseURLString(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") {
+            s.removeLast()
+        }
+        let lower = s.lowercased()
+        if lower.hasSuffix("/chat/completions") {
+            s = String(s.dropLast("/chat/completions".count))
+            while s.hasSuffix("/") { s.removeLast() }
+        }
+        return s
+    }
+
+    /// Builds the exact OpenAI-compatible `/chat/completions` endpoint from any base URL format:
+    /// - `https://ollama.com` -> `https://ollama.com/v1/chat/completions`
+    /// - `https://api.openai.com/v1` -> `https://api.openai.com/v1/chat/completions`
+    /// - `https://openrouter.ai/api/v1` -> `https://openrouter.ai/api/v1/chat/completions`
+    /// - `https://example.com/v1/chat/completions` -> `https://example.com/v1/chat/completions`
+    public static func chatCompletionsURL(from baseURL: URL) -> URL {
+        var path = baseURL.path
+        while path.hasSuffix("/") { path.removeLast() }
+        let lower = path.lowercased()
+        if lower.hasSuffix("/chat/completions") {
+            return baseURL
+        }
+        if lower.hasSuffix("/v1") || lower.hasSuffix("/v1beta/openai") {
+            return baseURL.appendingPathComponent("chat/completions")
+        }
+        return baseURL.appendingPathComponent("v1/chat/completions")
+    }
+
     /// Effective context window / compaction threshold in tokens.
     /// Defaults to at least 400,000 tokens for Cloud and Gemini models, and 8,000 tokens for local oMLX.
     public var effectiveContextWindowTokens: Int {
@@ -774,7 +807,7 @@ public actor QwenOllamaClient {
         maxThinkingChars: Int = 0,
         onThinkingUpdate: (@Sendable (String) -> Void)? = nil
     ) async throws -> StreamResult {
-        let url = baseURL.appendingPathComponent("v1/chat/completions")
+        let url = BrainBackendConfig.chatCompletionsURL(from: baseURL)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

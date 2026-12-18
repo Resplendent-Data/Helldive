@@ -6,6 +6,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private let overlay = OverlayPanelController()
     private let commandBar = CommandBarController()
+    private let settingsWindow = SettingsWindowController()
     private let screenWatcher = ScreenWatcher()
     private let axInspector = AccessibilityInspector()
     private let appRegistry = AppFrecencyRegistry()
@@ -232,6 +233,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         brainModeMenuItem = brainItem
         menu.addItem(brainItem)
 
+        let settingsItem = NSMenuItem(title: "Settings (API URL & Key)...", action: #selector(openSettingsMenu), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
         menu.addItem(.separator())
 
         let srPermItem = NSMenuItem(title: "Open Screen Recording Settings...", action: #selector(openScreenRecordingSettings), keyEquivalent: "")
@@ -274,6 +279,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         commandBar.onClearOverlays = { [weak self] in
             self?.clearOverlays()
         }
+        commandBar.onOpenSettings = { [weak self] in
+            self?.openSettingsWindow()
+        }
+
+        settingsWindow.onSaveConfig = { [weak self] updated in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.applyBrainBackendConfig(updated)
+                if updated.isCloud {
+                    self.telemetry.statusMessage = "Saved API settings · \(updated.model ?? "cloud")"
+                } else {
+                    self.telemetry.statusMessage = "Saved settings · Local oMLX"
+                }
+                self.overlay.updateTelemetry(self.telemetry)
+            }
+        }
 
         cursorDriver.onToggleCommandBar = { [weak self] in
             Task { @MainActor in
@@ -295,6 +317,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         overlay.onClearAllRequested = { [weak self] in
             self?.clearOverlays()
+        }
+        overlay.onOpenSettingsRequested = { [weak self] in
+            self?.openSettingsWindow()
+        }
+        overlay.onQuitRequested = { [weak self] in
+            self?.quitApp()
         }
 
         voiceEngine.onStateChanged = { [weak self] state, message in
@@ -2081,6 +2109,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    private func openSettingsWindow() {
+        let latest = BrainBackendConfig.load()
+        brainConfig = latest
+        settingsWindow.show(config: latest)
+    }
+
+    @objc private func openSettingsMenu() {
+        openSettingsWindow()
     }
 
     @objc private func quitApp() {

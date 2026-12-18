@@ -448,7 +448,7 @@ public final class SpeechActionRouter {
         liveTail: String,
         agentBusy: Bool
     ) async -> GateResponse? {
-        let url = baseURL.appendingPathComponent("v1/chat/completions")
+        let url = BrainBackendConfig.chatCompletionsURL(from: baseURL)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
