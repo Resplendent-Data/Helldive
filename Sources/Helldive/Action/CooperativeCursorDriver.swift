@@ -16,6 +16,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
     public var onEmergencyStop: (@Sendable () -> Void)?
     public var onToggleCommandBar: (@Sendable () -> Void)?
     public var onToggleVoiceMode: (@Sendable () -> Void)?
+    public var onClearOverlays: (@Sendable () -> Void)?
 
     private let stateLock = NSLock()
     private var _isCommandSessionActive: Bool = false
@@ -30,6 +31,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
     private var runLoopSource: CFRunLoopSource?
     private var hotKeyRef: EventHotKeyRef?
     private var voiceHotKeyRef: EventHotKeyRef?
+    private var clearHotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
 
     public init() {}
@@ -148,6 +150,8 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                 )
                 if status == noErr && hkID.id == 2 {
                     driver.onToggleVoiceMode?()
+                } else if status == noErr && hkID.id == 3 {
+                    driver.onClearOverlays?()
                 } else {
                     driver.onToggleCommandBar?()
                 }
@@ -176,6 +180,15 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             0,
             &voiceHotKeyRef
         )
+        let clearHotKeyID = EventHotKeyID(signature: OSType(0x48445645), id: 3) // 'HDVE' #3
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_X),
+            UInt32(optionKey | shiftKey),
+            clearHotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &clearHotKeyRef
+        )
     }
 
     public func stopWatchdog() {
@@ -186,6 +199,10 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         if let vhk = voiceHotKeyRef {
             UnregisterEventHotKey(vhk)
             voiceHotKeyRef = nil
+        }
+        if let chk = clearHotKeyRef {
+            UnregisterEventHotKey(chk)
+            clearHotKeyRef = nil
         }
         if let handler = hotKeyHandlerRef {
             RemoveEventHandler(handler)
@@ -250,6 +267,10 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         if acting || sessionActive {
             switch type {
             case .leftMouseDown, .rightMouseDown:
+                // Never treat clicking Helldive's own annotation X close button as a human takeover abort
+                if type == .leftMouseDown && OverlayPanelController.isPointerOverCloseButton {
+                    break
+                }
                 _abortRequested = true
                 _isCommandSessionActive = false
                 _isAIActing = false
@@ -588,16 +609,20 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         case .annotate:
             let pt = targetPoint ?? CGPoint(x: display.quartzBounds.midX, y: display.quartzBounds.midY)
             overlay.moveCursor(toQuartz: pt, badge: "Note")
+            let body = decision.text ?? decision.speak ?? ""
+            let dur = OverlayAnnotation.resolvedDuration(for: body, explicitDurationSeconds: decision.durationSeconds)
             let note = OverlayAnnotation(
                 tag: "n1",
                 anchorQuartzPoint: pt,
                 highlightQuartzRect: targetRect,
                 title: "Helldive",
-                body: decision.text ?? decision.speak ?? "",
-                sourceBundleID: sourceBundleID
+                body: body,
+                sourceBundleID: sourceBundleID,
+                duration: dur
             )
             overlay.setAnnotations([note])
-            return "Placed callout at (\(Int(pt.x)), \(Int(pt.y)))"
+            let mp = display.modelPoint(fromQuartz: pt)
+            return "Placed callout at (\(mp.x), \(mp.y)) px"
 
         case .done:
             overlay.hideCursor()

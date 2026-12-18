@@ -1,8 +1,10 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 
 /// Manages borderless, click-through, non-activating full-screen NSPanels across connected displays.
+/// Panels remain 100% click-through except when the mouse hovers directly over an annotation card's `×` close button.
 @MainActor
 public final class OverlayPanelController {
     private struct ScreenPanel {
@@ -12,9 +14,19 @@ public final class OverlayPanelController {
         let canvas: OverlayCanvasView
     }
 
+    public var onClearAllRequested: (() -> Void)?
+
+    private nonisolated static let closeHoverLock = OSAllocatedUnfairLock(initialState: false)
+    public nonisolated static var isPointerOverCloseButton: Bool {
+        closeHoverLock.withLock { $0 }
+    }
+
     private var panels: [ScreenPanel] = []
     private var hudVisible: Bool = true
     private var debugMaskVisible: Bool = false
+    private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
+    private var wasShowingHandCursor: Bool = false
 
     public var hasAnnotations: Bool {
         panels.contains { $0.canvas.hasAnnotations }
@@ -40,6 +52,7 @@ public final class OverlayPanelController {
     }
 
     public func rebuildPanels() {
+        stopMouseMonitoring()
         for sp in panels {
             sp.panel.orderOut(nil)
         }
@@ -72,10 +85,96 @@ public final class OverlayPanelController {
             canvas.screenQuartzOrigin = quartzBounds.origin
             canvas.showHUD = hudVisible && (displayID == mainDisplayID)
             canvas.showDebugMask = debugMaskVisible
+            canvas.onAnnotationsChanged = { [weak self] in
+                self?.syncMouseMonitoring()
+            }
+            canvas.onClearAllRequested = { [weak self] in
+                if let cb = self?.onClearAllRequested {
+                    cb()
+                } else {
+                    self?.clearAllOverlays()
+                }
+            }
             panel.contentView = canvas
             panel.orderFrontRegardless()
 
             panels.append(ScreenPanel(displayID: displayID, quartzBounds: quartzBounds, panel: panel, canvas: canvas))
+        }
+    }
+
+    private func syncMouseMonitoring() {
+        if hasAnnotations {
+            startMouseMonitoring()
+            updatePointerHoverState()
+        } else {
+            stopMouseMonitoring()
+        }
+    }
+
+    private func startMouseMonitoring() {
+        if globalMouseMonitor == nil {
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.updatePointerHoverState()
+                }
+            }
+        }
+        if localMouseMonitor == nil {
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+                self?.updatePointerHoverState()
+                return event
+            }
+        }
+    }
+
+    private func stopMouseMonitoring() {
+        if let gm = globalMouseMonitor {
+            NSEvent.removeMonitor(gm)
+            globalMouseMonitor = nil
+        }
+        if let lm = localMouseMonitor {
+            NSEvent.removeMonitor(lm)
+            localMouseMonitor = nil
+        }
+        Self.closeHoverLock.withLock { $0 = false }
+        for sp in panels {
+            sp.panel.ignoresMouseEvents = true
+            _ = sp.canvas.updatePointer(quartzPoint: nil)
+        }
+        if wasShowingHandCursor {
+            wasShowingHandCursor = false
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func currentQuartzMousePoint() -> CGPoint {
+        let loc = NSEvent.mouseLocation
+        let mainH = CGDisplayBounds(CGMainDisplayID()).height
+        return CGPoint(x: loc.x, y: mainH - loc.y)
+    }
+
+    private func updatePointerHoverState() {
+        guard hasAnnotations else {
+            stopMouseMonitoring()
+            return
+        }
+        let qPt = currentQuartzMousePoint()
+        var anyWantsClick = false
+        for sp in panels {
+            let wantsClick = sp.quartzBounds.contains(qPt) && sp.canvas.updatePointer(quartzPoint: qPt)
+            sp.panel.ignoresMouseEvents = !wantsClick
+            if wantsClick {
+                anyWantsClick = true
+            }
+        }
+        let isOverClose = anyWantsClick
+        Self.closeHoverLock.withLock { $0 = isOverClose }
+        if anyWantsClick {
+            NSCursor.pointingHand.set()
+            wasShowingHandCursor = true
+        } else if wasShowingHandCursor {
+            wasShowingHandCursor = false
+            NSCursor.arrow.set()
         }
     }
 
@@ -145,6 +244,7 @@ public final class OverlayPanelController {
             let matching = annotations.filter { sp.quartzBounds.contains($0.anchorQuartzPoint) }
             sp.canvas.setAnnotations(matching)
         }
+        syncMouseMonitoring()
     }
 
     public func activeAnnotations() -> [OverlayAnnotation] {
@@ -215,6 +315,7 @@ public final class OverlayPanelController {
         for sp in panels {
             sp.canvas.dismissAnnotations(tags: tags)
         }
+        syncMouseMonitoring()
     }
 
     @discardableResult
@@ -223,6 +324,7 @@ public final class OverlayPanelController {
         for sp in panels {
             total += sp.canvas.pruneAnnotationsNotMatching(bundleID: bundleID)
         }
+        syncMouseMonitoring()
         return total
     }
 
@@ -230,6 +332,7 @@ public final class OverlayPanelController {
         for sp in panels {
             sp.canvas.clearAnnotations()
         }
+        syncMouseMonitoring()
     }
 
     public func clearAllOverlays() {
@@ -237,5 +340,6 @@ public final class OverlayPanelController {
             sp.canvas.clearAnnotations()
             sp.canvas.clearDrawings()
         }
+        syncMouseMonitoring()
     }
 }

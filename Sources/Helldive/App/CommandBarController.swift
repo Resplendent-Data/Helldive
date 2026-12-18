@@ -547,8 +547,9 @@ private struct CommandBarView: View {
 
                     Spacer()
 
-                    HStack(spacing: 11) {
+                    HStack(spacing: 10) {
                         ResplendentKeycapLegend(key: "⌥⇧V", label: "voice")
+                        ResplendentKeycapLegend(key: "⌥⇧X", label: "clear")
                         ResplendentKeycapLegend(key: "ESC×2", label: "stop")
                     }
                 }

@@ -104,6 +104,8 @@ public final class OverlayCanvasView: NSView {
     public var showDebugMask: Bool = false {
         didSet { needsDisplay = true }
     }
+    public var onAnnotationsChanged: (() -> Void)?
+    public var onClearAllRequested: (() -> Void)?
 
     // AI Cursor spring state (local view coordinates)
     private var cursorVisible: Bool = false
@@ -148,7 +150,7 @@ public final class OverlayCanvasView: NSView {
         let paragraphSpacing: CGFloat
     }
 
-    // Spring-animated non-occluding spec cards
+    // Spring-animated non-occluding spec cards (with pause-on-hover countdown timer & interactive X close)
     private struct AnimatedCard {
         var annotation: OverlayAnnotation
         var metrics: CardMetrics
@@ -160,8 +162,15 @@ public final class OverlayCanvasView: NSView {
         var targetAlpha: CGFloat
         var isRetreating: Bool
         var hasPlacedInitial: Bool
+        var totalDuration: TimeInterval?
+        var remainingDuration: TimeInterval?
+        var isDismissing: Bool
     }
     private var cards: [AnimatedCard] = []
+    private var hoveredCardID: UUID?
+    private var hoveredCloseCardID: UUID?
+    private var cardCountdownTimer: Timer?
+    private var lastCountdownTick: CFAbsoluteTime = 0
 
     // Optional live debug grid from NonOccludingLayoutEngine
     private var debugGrid: LayoutDebugGrid?
@@ -341,6 +350,11 @@ public final class OverlayCanvasView: NSView {
         }
         if cards.isEmpty {
             highlightRect = nil
+            hoveredCardID = nil
+            hoveredCloseCardID = nil
+            stopCardCountdownTimer()
+        } else {
+            syncCardCountdownTimer()
         }
         needsDisplay = true
     }
@@ -353,7 +367,14 @@ public final class OverlayCanvasView: NSView {
         }
         let removed = before - cards.count
         if removed > 0 {
-            if cards.isEmpty { highlightRect = nil }
+            if cards.isEmpty {
+                highlightRect = nil
+                hoveredCardID = nil
+                hoveredCloseCardID = nil
+                stopCardCountdownTimer()
+            } else {
+                syncCardCountdownTimer()
+            }
             needsDisplay = true
         }
         return removed
@@ -445,9 +466,15 @@ public final class OverlayCanvasView: NSView {
 
         for item in items {
             let measured = measureCard(title: item.title, body: item.body)
+            let effDur: TimeInterval? = item.isThinkingPlaceholder ? nil : item.duration
             if var prev = existingByID[item.id] {
                 prev.annotation = item
                 prev.metrics = measured
+                prev.isDismissing = false
+                if prev.totalDuration != effDur {
+                    prev.totalDuration = effDur
+                    prev.remainingDuration = effDur
+                }
                 updated.append(prev)
             } else {
                 let anchor = toLocal(item.anchorQuartzPoint)
@@ -464,15 +491,172 @@ public final class OverlayCanvasView: NSView {
                     alpha: 0.0,
                     targetAlpha: 1.0,
                     isRetreating: false,
-                    hasPlacedInitial: false
+                    hasPlacedInitial: false,
+                    totalDuration: effDur,
+                    remainingDuration: effDur,
+                    isDismissing: false
                 ))
             }
         }
         cards = updated
-        needsDisplay = true
-        if !cards.isEmpty {
+        if cards.isEmpty {
+            hoveredCardID = nil
+            hoveredCloseCardID = nil
+            stopCardCountdownTimer()
+        } else {
             ensureAnimating()
+            syncCardCountdownTimer()
         }
+        needsDisplay = true
+    }
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    public override func mouseDown(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        for i in cards.indices.reversed() {
+            let card = cards[i]
+            guard !card.isDismissing else { continue }
+            let closeHit = closeButtonRect(for: card).insetBy(dx: -8, dy: -8)
+            if closeHit.contains(local) {
+                if event.modifierFlags.contains(.option) {
+                    onClearAllRequested?()
+                } else {
+                    cards[i].isDismissing = true
+                    cards[i].targetAlpha = 0.0
+                    if hoveredCloseCardID == card.annotation.id { hoveredCloseCardID = nil }
+                    if hoveredCardID == card.annotation.id { hoveredCardID = nil }
+                    onAnnotationsChanged?()
+                    ensureAnimating()
+                }
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
+
+    /// Updates card hover state from global Quartz mouse coordinates.
+    /// Returns `true` ONLY when the pointer sits directly over a card's `×` close button so the panel
+    /// stays 100% click-through everywhere else while making `×` clickable on first click.
+    @discardableResult
+    public func updatePointer(quartzPoint: CGPoint?) -> Bool {
+        guard !cards.isEmpty, let qPt = quartzPoint else {
+            let changed = (hoveredCardID != nil || hoveredCloseCardID != nil)
+            hoveredCardID = nil
+            hoveredCloseCardID = nil
+            if changed { needsDisplay = true }
+            return false
+        }
+        let local = toLocal(qPt)
+        var newHoveredCard: UUID?
+        var newHoveredClose: UUID?
+
+        for card in cards.reversed() where !card.isDismissing && card.alpha > 0.1 {
+            let cardRect = CGRect(origin: card.currentOrigin, size: card.size)
+            let closeHit = closeButtonRect(for: card).insetBy(dx: -6, dy: -6)
+            if closeHit.contains(local) {
+                newHoveredCard = card.annotation.id
+                newHoveredClose = card.annotation.id
+                break
+            }
+            if cardRect.contains(local) {
+                newHoveredCard = card.annotation.id
+                break
+            }
+        }
+
+        if newHoveredCard != hoveredCardID || newHoveredClose != hoveredCloseCardID {
+            hoveredCardID = newHoveredCard
+            hoveredCloseCardID = newHoveredClose
+            needsDisplay = true
+        }
+        return newHoveredClose != nil
+    }
+
+    private func closeButtonRect(for card: AnimatedCard) -> CGRect {
+        let cardRect = CGRect(origin: card.currentOrigin, size: card.size)
+        let m = card.metrics
+        let scaleRatio = m.headerHeight / 31.0
+        let btnSize = round(20.0 * scaleRatio)
+        let headerMidY = cardRect.minY + m.headerHeight * 0.5 + 0.5
+        return CGRect(
+            x: cardRect.maxX - m.pad - btnSize,
+            y: headerMidY - btnSize * 0.5,
+            width: btnSize,
+            height: btnSize
+        )
+    }
+
+    private func syncCardCountdownTimer() {
+        let hasTimedCard = cards.contains { !$0.isDismissing && $0.remainingDuration != nil }
+        if !hasTimedCard {
+            stopCardCountdownTimer()
+            return
+        }
+        if cardCountdownTimer != nil { return }
+        lastCountdownTick = CFAbsoluteTimeGetCurrent()
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stepCardCountdownOnly()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        cardCountdownTimer = timer
+    }
+
+    private func stopCardCountdownTimer() {
+        cardCountdownTimer?.invalidate()
+        cardCountdownTimer = nil
+    }
+
+    private func stepCardCountdownOnly() {
+        // When the 60 Hz animTimer is running, stepAnimation() already ticks card timers.
+        guard animTimer == nil else {
+            lastCountdownTick = CFAbsoluteTimeGetCurrent()
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        let dt = min(max(now - lastCountdownTick, 0.01), 0.5)
+        lastCountdownTick = now
+        let (anyTicked, anyExpired) = tickCardTimers(dt: dt)
+        if anyExpired {
+            ensureAnimating()
+        } else if anyTicked {
+            needsDisplay = true
+        }
+        if !cards.contains(where: { !$0.isDismissing && $0.remainingDuration != nil }) {
+            stopCardCountdownTimer()
+        }
+    }
+
+    /// Decrements remaining timers on unhovered timed cards; pauses automatically while the user hovers over a card.
+    @discardableResult
+    private func tickCardTimers(dt: TimeInterval) -> (anyTicked: Bool, anyExpired: Bool) {
+        var anyTicked = false
+        var anyExpired = false
+        for i in cards.indices {
+            guard !cards[i].isDismissing,
+                  !cards[i].annotation.isThinkingPlaceholder,
+                  var rem = cards[i].remainingDuration else {
+                continue
+            }
+            if hoveredCardID == cards[i].annotation.id {
+                continue
+            }
+            rem -= dt
+            anyTicked = true
+            if rem <= 0 {
+                cards[i].remainingDuration = 0
+                cards[i].isDismissing = true
+                cards[i].targetAlpha = 0.0
+                if hoveredCloseCardID == cards[i].annotation.id { hoveredCloseCardID = nil }
+                if hoveredCardID == cards[i].annotation.id { hoveredCardID = nil }
+                anyExpired = true
+            } else {
+                cards[i].remainingDuration = rem
+            }
+        }
+        return (anyTicked, anyExpired)
     }
 
     /// Build layout requests in global Quartz coordinates for NonOccludingLayoutEngine.
@@ -517,10 +701,12 @@ public final class OverlayCanvasView: NSView {
                 changed = true
             }
             cards[i].isRetreating = p.isRetreating
-            let desiredAlpha: CGFloat = p.occlusionScore > 14.0 ? 0.38 : 1.0
-            if abs(cards[i].targetAlpha - desiredAlpha) > 0.01 {
-                cards[i].targetAlpha = desiredAlpha
-                changed = true
+            if !cards[i].isDismissing {
+                let desiredAlpha: CGFloat = p.occlusionScore > 14.0 ? 0.38 : 1.0
+                if abs(cards[i].targetAlpha - desiredAlpha) > 0.01 {
+                    cards[i].targetAlpha = desiredAlpha
+                    changed = true
+                }
             }
         }
         if changed {
@@ -531,6 +717,9 @@ public final class OverlayCanvasView: NSView {
     public func clearAnnotations() {
         cards.removeAll()
         highlightRect = nil
+        hoveredCardID = nil
+        hoveredCloseCardID = nil
+        stopCardCountdownTimer()
         needsDisplay = true
     }
 
@@ -623,7 +812,8 @@ public final class OverlayCanvasView: NSView {
                 alpha: 1.0
             )
         )
-        var totalH = ceil(headerH + 2.0 + bodyGap + bodyH + pad + 4.0)
+        let bottomBarReserve = round(8.0 * scale)
+        var totalH = ceil(headerH + 2.0 + bodyGap + bodyH + pad + bottomBarReserve)
 
         // If a very long response exceeds viewport height, widen first before gently reducing font size
         if totalH > maxCardH && cardW < maxWideW {
@@ -638,7 +828,7 @@ public final class OverlayCanvasView: NSView {
                     alpha: 1.0
                 )
             )
-            totalH = ceil(headerH + 2.0 + bodyGap + bodyH + pad + 4.0)
+            totalH = ceil(headerH + 2.0 + bodyGap + bodyH + pad + bottomBarReserve)
         }
 
         let minBodyFont: CGFloat = 12.5
@@ -656,7 +846,7 @@ public final class OverlayCanvasView: NSView {
                     alpha: 1.0
                 )
             )
-            totalH = ceil(headerH + 2.0 + bodyGap + bodyH + pad + 4.0)
+            totalH = ceil(headerH + 2.0 + bodyGap + bodyH + pad + bottomBarReserve)
         }
 
         return CardMetrics(
@@ -907,10 +1097,14 @@ public final class OverlayCanvasView: NSView {
             cursorOrRippleMoved = true
         }
 
-        // 2. Callout cards spring-retreat physics
+        // 2. Callout cards spring-retreat physics + pause-on-hover auto-dismiss countdown
         let cardStiff: CGFloat = 280.0
         let cardDamp: CGFloat = 28.0
         var cardsAnimating = false
+        let (timerTicked, timerExpired) = tickCardTimers(dt: TimeInterval(dt))
+        if timerTicked || timerExpired {
+            cardsAnimating = true
+        }
         for i in cards.indices {
             let cdx = cards[i].targetOrigin.x - cards[i].currentOrigin.x
             let cdy = cards[i].targetOrigin.y - cards[i].currentOrigin.y
@@ -928,8 +1122,9 @@ public final class OverlayCanvasView: NSView {
             }
 
             let ad = cards[i].targetAlpha - cards[i].alpha
+            let fadeRate: CGFloat = cards[i].isDismissing ? 14.0 : 11.0
             if abs(ad) > 0.01 {
-                cards[i].alpha += ad * min(1.0, dt * 11.0)
+                cards[i].alpha += ad * min(1.0, dt * fadeRate)
                 stillNeedsAnim = true
                 cardsAnimating = true
             } else {
@@ -940,6 +1135,21 @@ public final class OverlayCanvasView: NSView {
                 stillNeedsAnim = true
                 cardsAnimating = true
             }
+        }
+
+        let beforeCardCount = cards.count
+        cards.removeAll { $0.isDismissing && $0.alpha <= 0.02 }
+        if cards.count != beforeCardCount {
+            cardsAnimating = true
+            if cards.isEmpty {
+                highlightRect = nil
+                hoveredCardID = nil
+                hoveredCloseCardID = nil
+                stopCardCountdownTimer()
+            } else {
+                syncCardCountdownTimer()
+            }
+            onAnnotationsChanged?()
         }
 
         // 3. Click shutter rings
@@ -1051,6 +1261,7 @@ public final class OverlayCanvasView: NSView {
             animTimer?.invalidate()
             animTimer = nil
             scheduleNextDrawingWake(now: now)
+            syncCardCountdownTimer()
         }
     }
 
@@ -2045,6 +2256,28 @@ public final class OverlayCanvasView: NSView {
                 withAttributes: badgeAttrs
             )
 
+            // Header right controls: subtle remaining seconds readout + interactive tactile X close button
+            let closeRect = closeButtonRect(for: card)
+            let isCardHovered = (hoveredCardID == item.id)
+            let isCloseHovered = (hoveredCloseCardID == item.id)
+
+            var timerLeftX = closeRect.minX
+            if let rem = card.remainingDuration, !card.isDismissing {
+                let secs = max(1, Int(ceil(rem)))
+                let timerText = "\(secs)s" as NSString
+                let timerAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedSystemFont(ofSize: m.badgeFontSize, weight: .semibold),
+                    .foregroundColor: (isCardHovered ? ResplendentPalette.violet : ResplendentPalette.inkMuted).withAlphaComponent(card.alpha),
+                    .kern: 0.3,
+                ]
+                let tSz = timerText.size(withAttributes: timerAttrs)
+                timerLeftX = closeRect.minX - tSz.width - round(8.0 * scaleRatio)
+                timerText.draw(
+                    at: CGPoint(x: timerLeftX, y: headerMidY - tSz.height * 0.5),
+                    withAttributes: timerAttrs
+                )
+            }
+
             // Uppercase monospace title
             let titlePara = NSMutableParagraphStyle()
             titlePara.lineBreakMode = .byTruncatingTail
@@ -2057,33 +2290,54 @@ public final class OverlayCanvasView: NSView {
             let upperTitle = item.title.uppercased() as NSString
             let titleLineH = ceil(("Ag" as NSString).size(withAttributes: tAttrs).height)
             let titleX = badgeRect.maxX + round(8.5 * scaleRatio)
-            let tickW = max(3.0, round(3.0 * scaleRatio))
-            let tickH = round(12.0 * scaleRatio)
-            let titleW = max(40, cardRect.maxX - titleX - pad - tickW - 10.0)
+            let titleW = max(40, timerLeftX - titleX - round(8.0 * scaleRatio))
             upperTitle.draw(
                 in: CGRect(x: titleX, y: headerMidY - titleLineH * 0.5, width: titleW, height: titleLineH),
                 withAttributes: tAttrs
             )
 
-            // Resplendent upright status tick on header right
-            let tickColor: NSColor
-            if card.isRetreating {
-                tickColor = ResplendentPalette.statusWarning
-            } else if isReplyCard {
-                tickColor = ResplendentPalette.brandGold
+            // Tactile X close button (recessed resting well -> standing white keycap on card hover -> Danger Rose on X hover)
+            let closeR = round(5.0 * scaleRatio)
+            let closePath = CGPath(roundedRect: closeRect, cornerWidth: closeR, cornerHeight: closeR, transform: nil)
+            if isCloseHovered {
+                let closeWallPath = CGPath(roundedRect: closeRect.offsetBy(dx: 0, dy: 1.3), cornerWidth: closeR, cornerHeight: closeR, transform: nil)
+                ctx.addPath(closeWallPath)
+                ctx.setFillColor(NSColor(calibratedRed: 0.78, green: 0.14, blue: 0.31, alpha: 0.95 * card.alpha).cgColor)
+                ctx.fillPath()
+                ctx.addPath(closePath)
+                ctx.setFillColor(ResplendentPalette.statusDanger.withAlphaComponent(0.98 * card.alpha).cgColor)
+                ctx.fillPath()
+            } else if isCardHovered {
+                let closeWallPath = CGPath(roundedRect: closeRect.offsetBy(dx: 0, dy: 1.2), cornerWidth: closeR, cornerHeight: closeR, transform: nil)
+                ctx.addPath(closeWallPath)
+                ctx.setFillColor(ResplendentPalette.keyWallNeutral.withAlphaComponent(card.alpha).cgColor)
+                ctx.fillPath()
+                ctx.addPath(closePath)
+                ctx.setFillColor(ResplendentPalette.surfaceKey.withAlphaComponent(0.98 * card.alpha).cgColor)
+                ctx.fillPath()
+                ctx.addPath(closePath)
+                ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.16 * card.alpha).cgColor)
+                ctx.setLineWidth(0.9)
+                ctx.strokePath()
             } else {
-                tickColor = ResplendentPalette.violet
+                ctx.addPath(closePath)
+                ctx.setFillColor(ResplendentPalette.sunkWell.withAlphaComponent(0.70 * card.alpha).cgColor)
+                ctx.fillPath()
             }
-            drawUprightStatusTick(
-                at: CGPoint(x: cardRect.maxX - pad - tickW, y: headerMidY - tickH * 0.5),
-                width: tickW,
-                height: tickH,
-                color: tickColor,
-                isWorking: item.isThinkingPlaceholder,
-                phase: CGFloat(now),
-                alpha: card.alpha,
-                in: ctx
-            )
+
+            let xInset = closeRect.width * 0.31
+            let xStrokeColor = isCloseHovered
+                ? NSColor.white.withAlphaComponent(card.alpha)
+                : (isCardHovered ? ResplendentPalette.inkPrimary.withAlphaComponent(0.90 * card.alpha) : ResplendentPalette.inkMuted.withAlphaComponent(0.85 * card.alpha))
+            ctx.setStrokeColor(xStrokeColor.cgColor)
+            ctx.setLineWidth(max(1.4, 1.55 * scaleRatio))
+            ctx.setLineCap(.round)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: closeRect.minX + xInset, y: closeRect.minY + xInset))
+            ctx.addLine(to: CGPoint(x: closeRect.maxX - xInset, y: closeRect.maxY - xInset))
+            ctx.move(to: CGPoint(x: closeRect.maxX - xInset, y: closeRect.minY + xInset))
+            ctx.addLine(to: CGPoint(x: closeRect.minX + xInset, y: closeRect.maxY - xInset))
+            ctx.strokePath()
 
             // Engraved horizontal seam under header (indigo groove + white lit lip)
             let divY = cardRect.minY + m.headerHeight + 2.0
@@ -2115,6 +2369,32 @@ public final class OverlayCanvasView: NSView {
                 height: m.bodyHeight + 6.0
             )
             NSAttributedString(string: item.body, attributes: bAttrs).draw(in: bodyRect)
+
+            // Bottom countdown progress track (smoothly shrinks as timer runs; dims softly while paused on hover)
+            if let total = card.totalDuration, total > 0, let rem = card.remainingDuration, !card.isDismissing {
+                let frac = CGFloat(min(max(rem / total, 0.0), 1.0))
+                let trackH = max(2.5, round(2.6 * scaleRatio))
+                let trackRect = CGRect(
+                    x: cardRect.minX + pad,
+                    y: cardRect.maxY - trackH - round(4.5 * scaleRatio),
+                    width: cardRect.width - pad * 2,
+                    height: trackH
+                )
+                let trackR = trackH * 0.5
+                ctx.addPath(CGPath(roundedRect: trackRect, cornerWidth: trackR, cornerHeight: trackR, transform: nil))
+                ctx.setFillColor(ResplendentPalette.sunkWell.withAlphaComponent(0.95 * card.alpha).cgColor)
+                ctx.fillPath()
+
+                if frac > 0.005 {
+                    let fillW = max(trackH, trackRect.width * frac)
+                    let fillRect = CGRect(x: trackRect.minX, y: trackRect.minY, width: fillW, height: trackH)
+                    let fillColor = isReplyCard ? ResplendentPalette.brandGold : ResplendentPalette.violet
+                    let hoverDim: CGFloat = isCardHovered ? 0.52 : 0.95
+                    ctx.addPath(CGPath(roundedRect: fillRect, cornerWidth: trackR, cornerHeight: trackR, transform: nil))
+                    ctx.setFillColor(fillColor.withAlphaComponent(hoverDim * card.alpha).cgColor)
+                    ctx.fillPath()
+                }
+            }
 
             ctx.restoreGState()
         }

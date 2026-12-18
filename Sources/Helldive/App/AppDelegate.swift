@@ -33,6 +33,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dryRunMenuItem: NSMenuItem?
     private var hudMenuItem: NSMenuItem?
     private var debugMaskMenuItem: NSMenuItem?
+    private var annotationTimerMenuItems: [AnnotationTimerPreset: NSMenuItem] = [:]
     private var brainModeMenuItem: NSMenuItem?
     private var brainConfig: BrainBackendConfig = BrainBackendConfig.load()
 
@@ -164,9 +165,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         resetSessionItem.target = self
         menu.addItem(resetSessionItem)
 
-        let clearItem = NSMenuItem(title: "Clear Overlays & Cursor", action: #selector(clearOverlays), keyEquivalent: "")
+        let clearItem = NSMenuItem(title: "Clear Overlays & Drawings (⌥⇧X)", action: #selector(clearOverlays), keyEquivalent: "")
         clearItem.target = self
         menu.addItem(clearItem)
+
+        let timerParent = NSMenuItem(title: "Annotation Timer", action: nil, keyEquivalent: "")
+        let timerSubmenu = NSMenu(title: "Annotation Timer")
+        let currentPreset = AnnotationTimerPreset.current
+        annotationTimerMenuItems.removeAll()
+        for preset in AnnotationTimerPreset.allCases {
+            let mi = NSMenuItem(title: preset.menuTitle, action: #selector(selectAnnotationTimerPreset(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = preset.rawValue
+            mi.state = (preset == currentPreset) ? .on : .off
+            timerSubmenu.addItem(mi)
+            annotationTimerMenuItems[preset] = mi
+        }
+        timerParent.submenu = timerSubmenu
+        menu.addItem(timerParent)
 
         menu.addItem(.separator())
 
@@ -264,6 +280,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 self?.toggleVoiceMode()
             }
+        }
+
+        cursorDriver.onClearOverlays = { [weak self] in
+            Task { @MainActor in
+                self?.clearOverlays()
+            }
+        }
+
+        overlay.onClearAllRequested = { [weak self] in
+            self?.clearOverlays()
         }
 
         voiceEngine.onStateChanged = { [weak self] state, message in
@@ -583,6 +609,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             return CGPoint(x: display.quartzBounds.midX, y: display.quartzBounds.minY + 140)
         }()
 
+        let resolvedDur: TimeInterval? = {
+            if AnnotationTimerPreset.current == .manual {
+                return nil
+            }
+            if autoDismissSeconds > 0, AnnotationTimerPreset.current == .auto {
+                return max(autoDismissSeconds, min(28.0, Double(cleaned.count) * 0.045))
+            }
+            return OverlayAnnotation.resolvedDuration(for: cleaned, explicitDurationSeconds: nil)
+        }()
+
         let existing = overlay.activeAnnotations().filter { $0.tag != "reply" }
         let replyNote = OverlayAnnotation(
             tag: "reply",
@@ -590,20 +626,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             highlightQuartzRect: nil,
             title: title,
             body: cleaned,
-            sourceBundleID: sourceBundleID
+            sourceBundleID: sourceBundleID,
+            duration: resolvedDur
         )
+        replyCardAutoDismissTask?.cancel()
+        replyCardAutoDismissTask = nil
         overlay.setAnnotations(existing + [replyNote])
         runLayoutSolve(forceRefreshAX: true)
-
-        replyCardAutoDismissTask?.cancel()
-        if autoDismissSeconds > 0 {
-            let readingSeconds = max(autoDismissSeconds, min(24.0, Double(cleaned.count) * 0.045))
-            replyCardAutoDismissTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(readingSeconds * 1_000_000_000))
-                guard let self, !Task.isCancelled else { return }
-                self.overlay.dismissAnnotations(tags: ["reply"])
-            }
-        }
     }
 
     private func clearReplyCard() {
@@ -1603,7 +1632,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         highlightQuartzRect: rect,
                         title: item.title,
                         body: item.body,
-                        sourceBundleID: sourceBundleID
+                        sourceBundleID: sourceBundleID,
+                        duration: OverlayAnnotation.resolvedDuration(for: item.body)
                     )
                 }
 
@@ -1739,8 +1769,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func clearOverlays() {
         overlay.clearAllOverlays()
         overlay.hideCursor()
-        telemetry.mode = .idle
-        telemetry.statusMessage = "Cleared · ⌥Space to command"
+        if telemetry.mode == .idle {
+            telemetry.statusMessage = "Cleared · ⌥Space to command"
+        }
+        overlay.updateTelemetry(telemetry)
+    }
+
+    @objc private func selectAnnotationTimerPreset(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = AnnotationTimerPreset(rawValue: raw) else {
+            return
+        }
+        AnnotationTimerPreset.current = preset
+        for (p, mi) in annotationTimerMenuItems {
+            mi.state = (p == preset) ? .on : .off
+        }
+        telemetry.statusMessage = "Annotation timer: \(preset.menuTitle)"
         overlay.updateTelemetry(telemetry)
     }
 
@@ -1770,18 +1814,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func dropSampleCards() {
         let display = screenWatcher.currentDisplayGeometry()
         let b = display.quartzBounds
+        let bodyA = "Hover over this card to pause the countdown timer, then click X in the top-right to close it (Option-click X or press ⌥⇧X to clear all)."
+        let bodyB = "Set the default timer in the HD menu under Annotation Timer (Auto, 8s, 15s, 30s, 60s, or Off). Cards stay put when you hover so you can read and dismiss easily."
         let sample = [
             OverlayAnnotation(
                 anchorQuartzPoint: CGPoint(x: b.origin.x + b.width * 0.38, y: b.origin.y + b.height * 0.42),
                 highlightQuartzRect: CGRect(x: b.origin.x + b.width * 0.35, y: b.origin.y + b.height * 0.40, width: 180, height: 42),
-                title: "Non-Occluding Card A",
-                body: "Move your mouse near me or type in an editor. I dodge OCR text blocks, your caret, and your cursor automatically."
+                title: "Timed Card A",
+                body: bodyA,
+                duration: OverlayAnnotation.resolvedDuration(for: bodyA)
             ),
             OverlayAnnotation(
                 anchorQuartzPoint: CGPoint(x: b.origin.x + b.width * 0.62, y: b.origin.y + b.height * 0.56),
                 highlightQuartzRect: CGRect(x: b.origin.x + b.width * 0.59, y: b.origin.y + b.height * 0.54, width: 170, height: 42),
-                title: "Non-Occluding Card B",
-                body: "Toggle “Mask” in the Command Bar or HD menu to see the live ANE OCR boxes, saliency heat, and mouse exclusion zone."
+                title: "Timed Card B",
+                body: bodyB,
+                duration: OverlayAnnotation.resolvedDuration(for: bodyB)
             ),
         ]
         overlay.setAnnotations(sample)

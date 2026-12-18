@@ -125,8 +125,12 @@ public final class NonOccludingLayoutEngine: @unchecked Sendable {
 
         let isDwelling = smoothedSpeed < 130.0
         let mouseRadius: CGFloat = isDwelling ? 135.0 : 95.0
-        let mouseCost: Float = isDwelling ? 32.0 : 24.0
-        addCircleCost(center: mouseQuartzPosition, radius: mouseRadius, cost: mouseCost, to: &grid, bounds: bounds)
+        // Only repel from the mouse cursor on initial card spawn so already-placed cards never flee when hovered!
+        let hasUnplacedCard = requests.contains { $0.previousQuartzRect == nil }
+        if hasUnplacedCard {
+            let mouseCost: Float = isDwelling ? 28.0 : 20.0
+            addCircleCost(center: mouseQuartzPosition, radius: mouseRadius, cost: mouseCost, to: &grid, bounds: bounds)
+        }
 
         // 5. Protect all anchor UI elements themselves and active screen drawings so cards dodge them
         for req in requests {
@@ -206,12 +210,12 @@ public final class NonOccludingLayoutEngine: @unchecked Sendable {
             var retreating = false
 
             if let prev = req.previousQuartzRect {
-                let expandedPrev = prev.insetBy(dx: -24, dy: -24)
-                let cursorIntruding = expandedPrev.contains(mouseQuartzPosition)
+                // Annotations stay put when the user moves the mouse over them (so they can read or click X),
+                // and only retreat if the active typing caret or a sibling card collides with them.
                 let caretIntruding = readingZoneRect.map { prev.intersects($0) } ?? false
                 let siblingIntruding = placedRects.contains { prev.insetBy(dx: -14, dy: -14).intersects($0) }
 
-                if cursorIntruding || caretIntruding || siblingIntruding {
+                if caretIntruding || siblingIntruding {
                     retreating = true
                     finalRect = bestRect
                     finalOcc = bestOcc

@@ -1292,6 +1292,55 @@ public struct OverlayPlanItem: Codable, Sendable {
     }
 }
 
+/// User-configurable default auto-dismiss timer for on-screen annotation cards.
+public enum AnnotationTimerPreset: String, CaseIterable, Sendable {
+    case auto = "auto"
+    case seconds8 = "8"
+    case seconds15 = "15"
+    case seconds30 = "30"
+    case seconds60 = "60"
+    case manual = "off"
+
+    private static let defaultsKey = "helldive.annotationTimerPreset"
+
+    public static var current: AnnotationTimerPreset {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+                  let val = AnnotationTimerPreset(rawValue: raw) else {
+                return .auto
+            }
+            return val
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey)
+        }
+    }
+
+    public var menuTitle: String {
+        switch self {
+        case .auto: return "Auto (Reading Time · 14–35s)"
+        case .seconds8: return "8 seconds"
+        case .seconds15: return "15 seconds"
+        case .seconds30: return "30 seconds"
+        case .seconds60: return "60 seconds"
+        case .manual: return "Off (Manual Close Only)"
+        }
+    }
+
+    public func defaultDuration(for body: String) -> TimeInterval? {
+        switch self {
+        case .auto:
+            let reading = 12.0 + Double(body.count) * 0.045
+            return min(max(reading, 14.0), 35.0)
+        case .seconds8: return 8.0
+        case .seconds15: return 15.0
+        case .seconds30: return 30.0
+        case .seconds60: return 60.0
+        case .manual: return nil
+        }
+    }
+}
+
 public struct OverlayAnnotation: Identifiable, Sendable {
     public let id: UUID
     public let tag: String
@@ -1301,6 +1350,7 @@ public struct OverlayAnnotation: Identifiable, Sendable {
     public let body: String
     public let sourceBundleID: String?
     public let createdAt: Date
+    public let duration: TimeInterval?
     public let isThinkingPlaceholder: Bool
 
     public init(
@@ -1312,6 +1362,7 @@ public struct OverlayAnnotation: Identifiable, Sendable {
         body: String,
         sourceBundleID: String? = nil,
         createdAt: Date = Date(),
+        duration: TimeInterval? = nil,
         isThinkingPlaceholder: Bool = false
     ) {
         self.id = id
@@ -1322,7 +1373,18 @@ public struct OverlayAnnotation: Identifiable, Sendable {
         self.body = body
         self.sourceBundleID = sourceBundleID
         self.createdAt = createdAt
+        self.duration = duration
         self.isThinkingPlaceholder = isThinkingPlaceholder
+    }
+
+    /// Resolves effective auto-dismiss duration: honors explicit `duration_s` (>0 sets timer, 0 keeps manual),
+    /// otherwise uses the user's configured `AnnotationTimerPreset`.
+    public static func resolvedDuration(for body: String, explicitDurationSeconds: Double? = nil) -> TimeInterval? {
+        if let explicit = explicitDurationSeconds {
+            if explicit <= 0 { return nil }
+            return min(max(explicit, 3.0), 180.0)
+        }
+        return AnnotationTimerPreset.current.defaultDuration(for: body)
     }
 }
 
