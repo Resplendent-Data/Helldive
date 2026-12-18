@@ -350,8 +350,9 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         switch decision.action {
         case .hover, .point:
             guard let pt = targetPoint else { return "No coordinates to point at" }
+            let mp = display.modelPoint(fromQuartz: pt)
             overlay.moveCursor(toQuartz: pt, badge: "\(badgePrefix)Pointing")
-            return "Pointed to (\(Int(pt.x)), \(Int(pt.y)))"
+            return "Pointed to (\(mp.x), \(mp.y)) px"
 
         case .click, .doubleClick, .rightClick, .middleClick:
             guard let pt = targetPoint else {
@@ -362,6 +363,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                 }
                 return "No coordinates to click"
             }
+            let mp = display.modelPoint(fromQuartz: pt)
             let modFlags = parseModifiers(decision.modifiers)
             overlay.moveCursor(toQuartz: pt, badge: "\(badgePrefix)\(decision.action.rawValue.replacingOccurrences(of: "_", with: " ").capitalized)")
 
@@ -371,7 +373,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
 
             overlay.triggerClickRipple(atQuartz: pt, isDryRun: dryRun)
             if dryRun {
-                return "Dry-run \(decision.action.rawValue) at (\(Int(pt.x)), \(Int(pt.y)))"
+                return "Dry-run \(decision.action.rawValue) at (\(mp.x), \(mp.y)) px"
             }
 
             // Always perform a genuine visual mouse click at the exact point where the AI cursor glided
@@ -382,9 +384,9 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                 try? await Task.sleep(nanoseconds: 90_000_000)
                 if isAbortRequested { return "Aborted by human takeover" }
                 await executeKeyChain(chain)
-                return "\(decision.action.rawValue) (\(Int(pt.x)),\(Int(pt.y))) + keys[\(chain.joined(separator: ","))]"
+                return "\(decision.action.rawValue) at (\(mp.x), \(mp.y)) px + keys[\(chain.joined(separator: ","))]"
             }
-            return "\(decision.action.rawValue) at (\(Int(pt.x)), \(Int(pt.y)))"
+            return "\(decision.action.rawValue) at (\(mp.x), \(mp.y)) px"
 
         case .drag:
             guard let startPt = targetPoint,
@@ -392,6 +394,8 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                 return "Missing start/end coordinates for drag"
             }
             let endPt = display.quartzPoint(fromModelX: ex, y: ey)
+            let mpStart = display.modelPoint(fromQuartz: startPt)
+            let mpEnd = display.modelPoint(fromQuartz: endPt)
             let btn = (decision.button ?? "left").lowercased()
             let modFlags = parseModifiers(decision.modifiers)
             overlay.moveCursor(toQuartz: startPt, badge: "\(badgePrefix)Drag (\(btn))")
@@ -403,13 +407,13 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
 
             if dryRun {
                 try? await Task.sleep(nanoseconds: 220_000_000)
-                return "Dry-run \(btn)-drag (\(Int(startPt.x)),\(Int(startPt.y))) -> (\(Int(endPt.x)),\(Int(endPt.y)))"
+                return "Dry-run \(btn)-drag (\(mpStart.x),\(mpStart.y)) -> (\(mpEnd.x),\(mpEnd.y)) px"
             }
 
             let completed = await postSmoothDrag(from: startPt, to: endPt, buttonName: btn, modifiers: modFlags)
             if !completed { return "Aborted by human takeover" }
             overlay.triggerClickRipple(atQuartz: endPt, isDryRun: false)
-            return "Dragged \(btn) (\(Int(startPt.x)),\(Int(startPt.y))) -> (\(Int(endPt.x)),\(Int(endPt.y)))"
+            return "Dragged \(btn) (\(mpStart.x),\(mpStart.y)) -> (\(mpEnd.x),\(mpEnd.y)) px"
 
         case .type:
             let text = decision.text ?? ""

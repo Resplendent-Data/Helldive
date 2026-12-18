@@ -347,7 +347,19 @@ public actor QwenOllamaClient {
                 userLines.append(turn.observationHeader)
                 let turnText = userLines.joined(separator: "\n")
 
-                if let prevB64 = turn.frameBase64 {
+                // Only include a prior turn's raw screenshot when it matches BOTH the current active app
+                // and exact image pixel dimensions (prevents cross-app / cross-resolution vertical coordinate drift!).
+                let canAttachPriorImage: Bool = {
+                    guard turn.frameBase64 != nil, let curFrame = frame, curFrame.width > 0, curFrame.height > 0 else {
+                        return false
+                    }
+                    let expectedApp = " | Active app: \(axSnapshot.appName)"
+                    let expectedImg = " | Image: \(curFrame.width)x\(curFrame.height) px"
+                    let matchesApp = turn.observationHeader.contains(expectedApp + " |") || turn.observationHeader.hasSuffix(expectedApp)
+                    return matchesApp && turn.observationHeader.contains(expectedImg)
+                }()
+
+                if canAttachPriorImage, let prevB64 = turn.frameBase64 {
                     messages.append([
                         "role": "user",
                         "content": [

@@ -1079,13 +1079,13 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
     /// Ultra-fast (~10-18ms, 0% GPU, 100% pure pixels on Apple Neural Engine) Vision OCR target lock-on
     /// inside a tight native crop around the model's rough click point.
     /// Returns the exact Quartz center + matched text ONLY when a high-confidence text match is found
-    /// within `maxShiftPt` of `quartzCenter` (otherwise returns `nil` so the model's original point is untouched!).
+    /// within strict proximity bounds of `quartzCenter` (otherwise returns `nil` so the model's original point is untouched!).
     public func locateTextTargetInCrop(
         aroundQuartz quartzCenter: CGPoint,
         target: String,
-        cropWidthPx: CGFloat = 380,
-        cropHeightPx: CGFloat = 240,
-        maxShiftPt: CGFloat = 135
+        cropWidthPx: CGFloat = 340,
+        cropHeightPx: CGFloat = 200,
+        maxShiftPt: CGFloat = 88
     ) -> (point: CGPoint, quartzRect: CGRect, matchedText: String, latencyMs: Double)? {
         let t0 = CFAbsoluteTimeGetCurrent()
         let extracted: (cgImage: CGImage, cropQuartz: CGRect)? = captureQueue.sync {
@@ -1132,6 +1132,10 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             "top", "bottom", "left", "right", "upper", "lower", "actual", "main", "unread", "selected",
             "avoiding", "switcher", "org", "organization", "account", "compose", "composer",
         ]
+        let formControlWords: Set<String> = [
+            "field", "input", "dropdown", "select", "box", "textarea",
+            "checkbox", "toggle", "switch", "slider", "composer", "picker", "combobox",
+        ]
         // Prefer quoted literal phrase inside target if the model wrote e.g. `"Local OpenAI Skydive"`
         let cleanTarget: String = {
             if let qStart = target.firstIndex(of: "\""),
@@ -1146,6 +1150,15 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             }
             return target
         }()
+
+        let rawTargetTokens = Set(
+            target.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+        )
+        let isFormControlTarget = !rawTargetTokens.isDisjoint(with: formControlWords)
+        let effectiveMaxShiftPt: CGFloat = isFormControlTarget ? 72.0 : min(maxShiftPt, 88.0)
+        let effectiveMaxShiftY: CGFloat = isFormControlTarget ? 20.0 : 65.0
 
         let targetTokens = cleanTarget
             .lowercased()
@@ -1166,11 +1179,10 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         }
         guard let observations = request.results, !observations.isEmpty else { return nil }
 
-        var bestScore: Double = 0
+        var bestCombined: Double = -Double.infinity
         var bestPoint: CGPoint?
         var bestRect: CGRect?
         var bestText: String = ""
-        var bestDist: CGFloat = .greatestFiniteMagnitude
 
         for obs in observations {
             guard let cand = obs.topCandidates(1).first else { continue }
@@ -1183,27 +1195,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             guard !candTokens.isEmpty else { continue }
             let candPhrase = candTokens.joined(separator: " ")
 
-            // Compute exact or token-overlap match score
-            let score: Double
-            if candPhrase == targetPhrase {
-                score = 1.0
-            } else if candPhrase.contains(targetPhrase) && targetPhrase.count >= 3 {
-                // Tight phrase match inside the recognized line (locate exact sub-range box if available!)
-                score = 0.94
-            } else if targetPhrase.contains(candPhrase) && candTokens.count >= 2 {
-                score = 0.88
-            } else {
-                let candSet = Set(candTokens)
-                let matchedCount = targetTokens.filter { tok in
-                    candSet.contains(tok) || candTokens.contains(where: { $0.hasPrefix(tok) || tok.hasPrefix($0) && min($0.count, tok.count) >= 4 })
-                }.count
-                let recall = Double(matchedCount) / Double(targetTokens.count)
-                let precision = Double(matchedCount) / Double(max(candTokens.count, 1))
-                score = (recall * 0.72) + (precision * 0.28)
-            }
-            guard score >= 0.72 else { continue }
-
-            // Try to tighten bounding box to the exact substring if the line contains extra text
+            // Tighten bounding box to the exact substring if the line contains extra text
             var normBox = obs.boundingBox
             if candPhrase != targetPhrase,
                let range = rawText.lowercased().range(of: targetPhrase),
@@ -1221,18 +1213,49 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 height: normBox.height * cropQuartz.height
             )
             let pt = CGPoint(x: qx, y: qy)
-            let dist = hypot(pt.x - quartzCenter.x, pt.y - quartzCenter.y)
-            guard dist <= maxShiftPt else { continue }
+            let dy = abs(pt.y - quartzCenter.y)
+            let dist = hypot(pt.x - quartzCenter.x, dy)
+            guard dist <= effectiveMaxShiftPt, dy <= effectiveMaxShiftY else { continue }
 
-            // Tie-break near-equal matches by proximity to the model's rough click point
-            let combined = score - Double(dist) * 0.0008
-            let bestCombined = bestScore - Double(bestDist) * 0.0008
+            let candSet = Set(candTokens)
+            let matchedCount = targetTokens.filter { tok in
+                candSet.contains(tok) || candTokens.contains(where: { ($0.hasPrefix(tok) || tok.hasPrefix($0)) && min($0.count, tok.count) >= 4 })
+            }.count
+            let recall = Double(matchedCount) / Double(targetTokens.count)
+            let precision = Double(matchedCount) / Double(max(candTokens.count, 1))
+            let firstTok = targetTokens[0]
+            let matchesFirstToken = candSet.contains(firstTok) || candTokens.contains(where: { ($0.hasPrefix(firstTok) || firstTok.hasPrefix($0)) && min($0.count, firstTok.count) >= 4 })
+
+            // Compute exact or proximity-aware token-overlap match score
+            let score: Double
+            if candPhrase == targetPhrase {
+                score = 1.0
+            } else if candPhrase.contains(targetPhrase) && targetPhrase.count >= 3 {
+                score = 0.95
+            } else if dist <= 28.0 && dy <= 16.0 && precision >= 0.5 && matchedCount >= 1 && matchesFirstToken {
+                // Model pointed right at a concise button label (e.g. "Manage" for "Manage Grand Avenue Software")
+                score = 0.94
+            } else if targetPhrase.contains(candPhrase) && candTokens.count >= 2 {
+                // Only allow a partial phrase jump when close OR covering most of the target tokens
+                guard dist <= 45.0 || recall >= 0.75 else { continue }
+                score = 0.86
+            } else {
+                score = (recall * 0.72) + (precision * 0.28)
+            }
+
+            let minScore: Double = dist > 45.0 ? 0.78 : 0.72
+            if dist > 45.0 && recall < 0.75 && candPhrase != targetPhrase && !candPhrase.contains(targetPhrase) {
+                continue
+            }
+            guard score >= minScore else { continue }
+
+            // Strong proximity preference so nearby buttons always beat distant card titles
+            let combined = score - Double(dist) * 0.0030
             if combined > bestCombined {
-                bestScore = score
+                bestCombined = combined
                 bestPoint = pt
                 bestRect = qRect
                 bestText = rawText
-                bestDist = dist
             }
         }
 
