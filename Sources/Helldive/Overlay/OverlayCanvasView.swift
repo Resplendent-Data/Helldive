@@ -1976,9 +1976,9 @@ public final class OverlayCanvasView: NSView {
         }
     }
 
-    /// Fixed-size floating Resplendent Helldive tactile pill at top-center (constant 166x36 pt, never resizes)
-    /// housing the recessed 5x5 3D Voxel "Eric Matrix" throbber, engraved HELLDIVE mark, 3-char mode code,
-    /// and upright 3x12 status tick, paired with a separate fixed-width (468x32 pt) readout tray underneath.
+    /// Fixed-size floating Resplendent Helldive tactile pill at top-center (constant 152x36 pt, never resizes)
+    /// housing the recessed 5x5 3D Voxel "Eric Matrix" throbber, engraved HELLDIVE mark, and 3-char status code,
+    /// paired with a separate clean fixed-width (468x32 pt) content readout tray underneath.
     private func drawTelemetryPill(in ctx: CGContext) {
         let isVoiceSpeakingNow = telemetry.voiceListening
         let rawStatus = telemetry.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1987,12 +1987,10 @@ public final class OverlayCanvasView: NSView {
         let isWaitingStatus = !isVoiceSpeakingNow && (rawStatus.contains("Waiting ") || rawStatus.contains("Watching "))
 
         let isActiveWork: Bool
-        let tickColor: NSColor
         let modeTextColor: NSColor
         let modeCode: String
 
         if isVoiceSpeakingNow {
-            tickColor = ResplendentPalette.statusDanger
             modeTextColor = ResplendentPalette.statusDanger
             modeCode = "REC"
             isActiveWork = true
@@ -2000,44 +1998,37 @@ public final class OverlayCanvasView: NSView {
             switch telemetry.mode {
             case .idle:
                 if isDoneStatus {
-                    tickColor = ResplendentPalette.brandGold
                     modeTextColor = ResplendentPalette.brandGoldDeep
                     modeCode = "DON"
                 } else if telemetry.voiceActive {
-                    tickColor = ResplendentPalette.statusSuccess
                     modeTextColor = ResplendentPalette.statusSuccessInk
                     modeCode = "MIC"
                 } else {
-                    tickColor = ResplendentPalette.hairline
                     modeTextColor = ResplendentPalette.inkMuted
                     modeCode = "RDY"
                 }
                 isActiveWork = false
             case .prewarming:
-                tickColor = ResplendentPalette.violet
                 modeTextColor = ResplendentPalette.violet
                 modeCode = "WRM"
                 isActiveWork = true
             case .thinkingFast, .acting, .thinkingDeep, .multiStep:
-                tickColor = ResplendentPalette.violet
                 modeTextColor = ResplendentPalette.violet
                 modeCode = isWaitingStatus ? "WAT" : "ACT"
                 isActiveWork = true
             case .paused, .humanOverride, .aborted:
-                tickColor = ResplendentPalette.statusWarning
                 modeTextColor = ResplendentPalette.brandGoldDeep
                 modeCode = "HLD"
                 isActiveWork = false
             case .error:
-                tickColor = ResplendentPalette.statusDanger
                 modeTextColor = ResplendentPalette.statusDanger
                 modeCode = "ERR"
                 isActiveWork = false
             }
         }
 
-        // MARK: 1. Top Fixed-Size Floating Helldive Tactile Pill (ALWAYS 166 x 36 pt, never resizes)
-        let pillW: CGFloat = 166.0
+        // MARK: 1. Top Fixed-Size Floating Helldive Tactile Pill (ALWAYS 152 x 36 pt, never resizes)
+        let pillW: CGFloat = 152.0
         let pillH: CGFloat = 36.0
         let pillRect = CGRect(x: (bounds.width - pillW) * 0.5, y: 30.0, width: pillW, height: pillH)
         let pillRadius: CGFloat = 11.0
@@ -2112,7 +2103,7 @@ public final class OverlayCanvasView: NSView {
         ctx.addLine(to: CGPoint(x: divX + 1.0, y: pillRect.maxY - 8.5))
         ctx.strokePath()
 
-        // Fixed 3-character uppercase monospace mode code
+        // Fixed 3-character uppercase monospace status code centered symmetrically in the right bay
         let modeAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 9.4, weight: .bold),
             .foregroundColor: modeTextColor,
@@ -2120,21 +2111,10 @@ public final class OverlayCanvasView: NSView {
         ]
         let nsMode = modeCode as NSString
         let modeSize = nsMode.size(withAttributes: modeAttrs)
+        let rightBayMidX = (divX + 1.5 + pillRect.maxX) * 0.5
         nsMode.draw(
-            at: CGPoint(x: divX + 10.5, y: pillRect.midY - modeSize.height * 0.5 + 0.2),
+            at: CGPoint(x: rightBayMidX - modeSize.width * 0.5, y: pillRect.midY - modeSize.height * 0.5 + 0.2),
             withAttributes: modeAttrs
-        )
-
-        // Crisp Resplendent upright 3x12 status tick on right end (animated when working)
-        drawUprightStatusTick(
-            at: CGPoint(x: pillRect.maxX - 15.0, y: pillRect.midY - 6.0),
-            width: 3.0,
-            height: 12.0,
-            color: tickColor,
-            isWorking: !matrixState.isStill,
-            phase: CGFloat(matrixClock),
-            alpha: 1.0,
-            in: ctx
         )
 
         ctx.restoreGState()
@@ -2152,15 +2132,9 @@ public final class OverlayCanvasView: NSView {
         guard !isPassiveIdleCopy else { return }
 
         var contentText: String
-        var channelTag: String
-        var channelColor: NSColor
-        var channelTickColor: NSColor
         var truncateHead = false
 
         if isVoiceSpeakingNow {
-            channelTag = "VOICE"
-            channelColor = ResplendentPalette.statusDanger
-            channelTickColor = ResplendentPalette.statusDanger
             if !telemetry.voiceTranscript.isEmpty {
                 contentText = "“\(telemetry.voiceTranscript)”"
                 truncateHead = true
@@ -2169,31 +2143,6 @@ public final class OverlayCanvasView: NSView {
             }
         } else {
             contentText = rawStatus.isEmpty ? (telemetry.voiceActive ? "Listening · just talk" : "Ready") : rawStatus
-            if contentText.contains("Waiting ") || contentText.contains("Watching ") {
-                channelTag = "WAIT"
-                channelColor = ResplendentPalette.violet
-                channelTickColor = ResplendentPalette.violet
-            } else if contentText.hasPrefix("✓") {
-                channelTag = "DONE"
-                channelColor = ResplendentPalette.brandGoldDeep
-                channelTickColor = ResplendentPalette.brandGold
-            } else if telemetry.mode == .error {
-                channelTag = "ERR"
-                channelColor = ResplendentPalette.statusDanger
-                channelTickColor = ResplendentPalette.statusDanger
-            } else if telemetry.mode == .paused || telemetry.mode == .humanOverride || telemetry.mode == .aborted {
-                channelTag = "HOLD"
-                channelColor = ResplendentPalette.brandGoldDeep
-                channelTickColor = ResplendentPalette.statusWarning
-            } else if isActiveWork {
-                channelTag = "LIVE"
-                channelColor = ResplendentPalette.violet
-                channelTickColor = ResplendentPalette.violet
-            } else {
-                channelTag = "INFO"
-                channelColor = ResplendentPalette.inkMuted
-                channelTickColor = ResplendentPalette.hairline
-            }
         }
 
         if telemetry.dryRunMode {
@@ -2228,39 +2177,14 @@ public final class OverlayCanvasView: NSView {
             in: ctx
         )
 
-        // Left upright 3x12 status tick + fixed-width channel label slot
-        drawUprightStatusTick(
-            at: CGPoint(x: trayRect.minX + 9.5, y: trayRect.midY - 6.0),
-            width: 3.0,
-            height: 12.0,
-            color: channelTickColor,
-            isWorking: !matrixState.isStill && (channelTag == "LIVE" || channelTag == "WAIT" || channelTag == "VOICE"),
-            phase: CGFloat(matrixClock),
-            alpha: 1.0,
-            in: ctx
-        )
-
-        let chAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 8.8, weight: .bold),
-            .foregroundColor: channelColor,
-            .kern: 0.65,
-        ]
-        let nsCh = channelTag as NSString
-        let chSize = nsCh.size(withAttributes: chAttrs)
-        let chSlotEnd = trayRect.minX + 61.0
-        nsCh.draw(
-            at: CGPoint(x: trayRect.minX + 18.0, y: trayRect.midY - chSize.height * 0.5 + 0.3),
-            withAttributes: chAttrs
-        )
-
-        // Resplendent recessed sunk well (#ECECF6) with inset top shadow + crisp lit white bottom lip
+        // Full-width recessed sunk well (#ECECF6) with inset top shadow + lit white bottom lip (no duplicate status badges)
         let wellRect = CGRect(
-            x: chSlotEnd,
+            x: trayRect.minX + 4.5,
             y: trayRect.minY + 4.0,
-            width: max(40.0, trayRect.maxX - chSlotEnd - 5.5),
+            width: max(40.0, trayRect.width - 9.0),
             height: trayRect.height - 8.0
         )
-        drawSunkWellRect(wellRect, radius: 5.8, fillColor: ResplendentPalette.sunkWell, alpha: 1.0, in: ctx)
+        drawSunkWellRect(wellRect, radius: 5.5, fillColor: ResplendentPalette.sunkWell, alpha: 1.0, in: ctx)
 
         // Single-line clipped text with clean ellipsis (head-truncate for live voice, tail-truncate for status/thoughts)
         let para = NSMutableParagraphStyle()
@@ -2274,9 +2198,9 @@ public final class OverlayCanvasView: NSView {
         ]
         let singleLineH = ceil(("Ag" as NSString).size(withAttributes: contentAttrs).height)
         let textInsetRect = CGRect(
-            x: wellRect.minX + 9.0,
+            x: wellRect.minX + 10.0,
             y: wellRect.midY - singleLineH * 0.5,
-            width: max(20.0, wellRect.width - 18.0),
+            width: max(20.0, wellRect.width - 20.0),
             height: singleLineH
         )
         ctx.clip(to: wellRect.insetBy(dx: 4.0, dy: 1.0))
