@@ -35,6 +35,11 @@ let package = Package(
                 .linkedFramework("Vision"),
                 .linkedFramework("Carbon"),
             ]
-        )
+        ),
+        .testTarget(
+            name: "HelldiveTests",
+            dependencies: ["Helldive"],
+            path: "Tests/HelldiveTests"
+        ),
     ]
 )

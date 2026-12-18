@@ -16,10 +16,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let brain = QwenOllamaClient()
     private let harness = AgentHarness()
     private let voiceEngine = VoiceEngine()
+    private let speechRouter = SpeechActionRouter()
 
     private var telemetry = TelemetryState()
     private var activeCommandTask: Task<Void, Never>?
+    private var activeCommandGeneration: UInt64 = 0
     private var activeDeepTask: Task<Void, Never>?
+    private var activeDeepGeneration: UInt64 = 0
     private var cursorAutoHideTask: Task<Void, Never>?
     private var replyCardAutoDismissTask: Task<Void, Never>?
     private var activeStepUserInterruptHandler: (() -> Void)?
@@ -54,6 +57,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applyBrainBackendConfig(_ cfg: BrainBackendConfig) async {
         brainConfig = cfg
+        speechRouter.updateBrainConfig(cfg)
         if cfg.isCloud, let urlStr = cfg.baseURL, let url = URL(string: urlStr), let key = cfg.apiKey, let model = cfg.model {
             await omlxServer.stop()
             await brain.configure(
@@ -116,6 +120,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        speechRouter.reset()
         voiceEngine.stop()
         cursorDriver.stopWatchdog()
         activeCommandTask?.cancel()
@@ -342,26 +347,68 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self.overlay.updateTelemetry(self.telemetry)
         }
 
-        voiceEngine.onSpeechStarted = { [weak self] in
+        speechRouter.isAgentBusyProvider = { [weak self] in
+            guard let self else { return false }
+            return self.activeCommandTask != nil || self.activeDeepTask != nil
+        }
+
+        speechRouter.onImmediateBargeIn = { [weak self] abort, reason in
             guard let self else { return }
+            self.handleVoiceBargeIn(abort: abort, reason: reason)
+        }
+
+        speechRouter.onProactiveActionChunk = { [weak self] chunk, isContinuation in
+            guard let self else { return }
+            self.handleVoiceActionChunk(
+                chunk,
+                asrMs: 0,
+                isProactive: true,
+                isSameUtteranceContinuation: isContinuation,
+                isCorrection: false
+            )
+        }
+
+        speechRouter.onFinalActionChunk = { [weak self] chunk, asrMs, isContinuation, isCorrection in
+            guard let self else { return }
+            self.handleVoiceActionChunk(
+                chunk,
+                asrMs: asrMs,
+                isProactive: false,
+                isSameUtteranceContinuation: isContinuation,
+                isCorrection: isCorrection
+            )
+        }
+
+        voiceEngine.onSpeechStarted = { [weak self] utteranceID in
+            guard let self else { return }
+            self.speechRouter.beginUtterance(id: utteranceID)
             self.telemetry.voiceListening = true
             self.telemetry.voiceTranscript = ""
             self.overlay.updateTelemetry(self.telemetry)
         }
 
-        voiceEngine.onPartialTranscript = { [weak self] partial in
+        voiceEngine.onPartialTranscript = { [weak self] utteranceID, partial in
             guard let self else { return }
             self.telemetry.voiceListening = true
             self.telemetry.voiceTranscript = partial
             self.overlay.updateTelemetry(self.telemetry)
+            self.speechRouter.handlePartial(utteranceID: utteranceID, transcript: partial)
         }
 
-        voiceEngine.onFinalUtterance = { [weak self] utterance, asrMs in
+        voiceEngine.onFinalUtterance = { [weak self] utteranceID, utterance, asrMs in
             guard let self else { return }
             self.telemetry.voiceListening = false
             self.telemetry.voiceTranscript = ""
             self.overlay.updateTelemetry(self.telemetry)
-            self.handleVoiceUtterance(utterance, asrMs: asrMs)
+            self.speechRouter.handleFinal(utteranceID: utteranceID, transcript: utterance, asrMs: asrMs)
+        }
+
+        voiceEngine.onUtteranceEndedEmpty = { [weak self] utteranceID in
+            guard let self else { return }
+            self.speechRouter.cancelUtterance(id: utteranceID)
+            self.telemetry.voiceListening = false
+            self.telemetry.voiceTranscript = ""
+            self.overlay.updateTelemetry(self.telemetry)
         }
 
         cursorDriver.onHumanTakeover = { [weak self] in
@@ -563,6 +610,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleVoiceMode() {
         if voiceEngine.isActiveOrStarting || isVoiceModeEnabled {
+            speechRouter.reset()
             voiceEngine.stop()
             isVoiceModeEnabled = false
             voiceModeMenuItem?.state = .off
@@ -641,27 +689,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.dismissAnnotations(tags: ["reply"])
     }
 
-    private func handleVoiceUtterance(_ utterance: String, asrMs: Double) {
-        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let normalized = trimmed
-            .lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+    private func syncVoiceAgentBusy() {
+        let busy = (activeCommandTask != nil || activeDeepTask != nil)
+        voiceEngine.setAgentBusy(busy)
+    }
 
-        DiagnosticsLog.log(String(format: "VOICE_DISPATCH (asr=%.0fms, running=%@) \"%@\"", asrMs, activeCommandTask != nil ? "true" : "false", trimmed))
-
-        // 1. Instant voice stop / pause commands (silent — visual pill + optional card only)
-        let pausePhrases: Set<String> = [
-            "stop", "stop it", "stop that", "hold on", "pause", "freeze", "wait a second", "wait", "hang on",
-        ]
-        let abortPhrases: Set<String> = [
-            "cancel", "cancel that", "never mind", "nevermind", "abort", "forget it",
-        ]
-        if abortPhrases.contains(normalized) {
-            if activeCommandTask != nil || activeDeepTask != nil {
-                handleInterrupt(mode: .aborted, message: "Stopped")
+    private func handleVoiceBargeIn(abort: Bool, reason: String) {
+        let isBusy = (activeCommandTask != nil || activeDeepTask != nil)
+        if abort {
+            if isBusy {
+                handleInterrupt(mode: .aborted, message: "Cancelled (\(reason))")
             } else {
                 harness.clearAllSessions()
                 clearReplyCard()
@@ -670,35 +707,68 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        if pausePhrases.contains(normalized) {
-            if activeCommandTask != nil || activeDeepTask != nil {
-                handleInterrupt(mode: .humanOverride, message: "Paused")
+
+        if isBusy {
+            let statusMsg = telemetry.voiceListening ? "Stopped · listening…" : "Paused"
+            handleInterrupt(mode: .humanOverride, message: statusMsg, preferCustomMessage: telemetry.voiceListening)
+            if !telemetry.voiceListening {
                 showReplyCard(title: "Paused", body: "Paused. Say “continue” or give a new instruction anytime.", autoDismissSeconds: 5.0)
+            }
+        }
+    }
+
+    private func handleVoiceActionChunk(
+        _ utterance: String,
+        asrMs: Double,
+        isProactive: Bool,
+        isSameUtteranceContinuation: Bool,
+        isCorrection: Bool
+    ) {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        DiagnosticsLog.log(String(
+            format: "VOICE_DISPATCH proactive=%@ cont=%@ corr=%@ asr=%.0fms running=%@ \"%@\"",
+            isProactive ? "true" : "false",
+            isSameUtteranceContinuation ? "true" : "false",
+            isCorrection ? "true" : "false",
+            asrMs,
+            activeCommandTask != nil ? "true" : "false",
+            trimmed
+        ))
+
+        // Live mid-flight steering / proactive chaining while Helldive is actively working:
+        // - Additive same-utterance continuations (e.g. "email Kaira..." right after proactive "Open Gmail")
+        //   enqueue cleanly WITHOUT cancelling the in-flight "Open Gmail" step so zero proactive speedup is lost!
+        // - Brand-new utterances or explicit corrections pivot the in-flight think/wait step immediately!
+        if activeCommandTask != nil, let activeSession = harness.activeSession {
+            activeSession.enqueueUserMessage(trimmed)
+            let shouldPivotNow = !isSameUtteranceContinuation || isCorrection
+            let eventType = shouldPivotNow ? "voice_steer" : "voice_proactive_queue"
+            DiagnosticsLog.log("VOICE_MIDFLIGHT_\(shouldPivotNow ? "PIVOT" : "QUEUE") step=\(activeSession.stepCount) msg=\"\(trimmed)\"")
+            RunRecorder.shared.recordEvent(type: eventType, step: activeSession.stepCount, detail: trimmed)
+            telemetry.statusMessage = shouldPivotNow
+                ? "Adapting: “\(trimmed.prefix(48))”"
+                : "Queued next: “\(trimmed.prefix(44))”"
+            overlay.updateTelemetry(telemetry)
+            if shouldPivotNow {
+                activeStepUserInterruptHandler?()
             }
             return
         }
 
-        // 2. LIVE MID-FLIGHT STEERING: Helldive is actively working right now — inject into the live session
-        // and immediately pivot the in-flight think/wait step WITHOUT wiping session history or scratchpad!
-        if activeCommandTask != nil, let activeSession = harness.activeSession {
-            activeSession.enqueueUserMessage(trimmed)
-            DiagnosticsLog.log("VOICE_MIDFLIGHT_STEER step=\(activeSession.stepCount) msg=\"\(trimmed)\"")
-            RunRecorder.shared.recordEvent(type: "voice_steer", step: activeSession.stepCount, detail: trimmed)
-            telemetry.statusMessage = "Adapting: “\(trimmed.prefix(48))”"
-            overlay.updateTelemetry(telemetry)
-            activeStepUserInterruptHandler?()
-            return
-        }
-
-        // 3. Idle or paused: run continuously, preserving recent session context automatically
+        // Idle or paused: start or resume immediately, preserving recent session context automatically
         handleUserCommand(trimmed, fromVoice: true)
     }
 
     // MARK: - Unified App-Agnostic Continuous Observe -> Act -> Verify Loop
 
     private func handleUserCommand(_ command: String, fromVoice: Bool = false) {
+        activeCommandGeneration &+= 1
+        let myCmdGen = activeCommandGeneration
         activeCommandTask?.cancel()
         activeDeepTask?.cancel()
+        activeDeepTask = nil
         cursorAutoHideTask?.cancel()
         clearReplyCard()
         activeStepUserInterruptHandler = nil
@@ -709,10 +779,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             cursorDriver.clearAbort()
             await brain.beginCommandSession()
             defer {
-                self.activeStepUserInterruptHandler = nil
-                self.activeCommandTask = nil
-                self.cursorDriver.endCommandSession()
-                Task { await self.brain.endCommandSession() }
+                if self.activeCommandGeneration == myCmdGen {
+                    self.activeStepUserInterruptHandler = nil
+                    self.activeCommandTask = nil
+                    self.syncVoiceAgentBusy()
+                    self.cursorDriver.endCommandSession()
+                    Task { await self.brain.endCommandSession() }
+                }
             }
             DiagnosticsLog.log("CMD_START source=\(fromVoice ? "voice" : "text") “\(command)”")
             // When launched from the Command Bar, return focus to the previously active target app first.
@@ -786,11 +859,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 session.useFullScreenNextStep = false
 
                 let captureMaxW: CGFloat? = brainConfig.isCloud ? 1680.0 : nil
+                let captureMaxH: CGFloat? = brainConfig.isCloud ? 1000.0 : nil
                 let captureAlign: CGFloat? = brainConfig.isCloud ? 2.0 : nil
                 guard let curFrame = screenWatcher.captureActiveWindowSnapshot(
                     windowFrame: captureWindowFrame,
                     overrideRegionQuartz: captureRegion,
                     maxWidthOverride: captureMaxW,
+                    maxHeightOverride: captureMaxH,
                     patchAlignOverride: captureAlign
                 ) else {
                     DiagnosticsLog.log("BLOCKED cmd=\(command) — no screen frame available (Screen Recording permission missing)")
@@ -1309,8 +1384,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         telemetry.mode = .idle
                         telemetry.statusMessage = String(format: "✓ %@ (%.1fs)", actionSummary, elapsed)
                         overlay.updateTelemetry(telemetry)
-                        // Silent visual reply via non-occluding annotation card (unless the model already placed an `annotate` card or dismissed overlays)
-                        if decision.action != .annotate && decision.action != .dismissOverlays && decision.action != .clearDrawings,
+                        // Silent visual reply via non-occluding annotation card (unless the model already placed an `annotate` card,
+                        // dismissed overlays, or the user is actively mid-sentence streaming the next clause!)
+                        if !telemetry.voiceListening && decision.action != .annotate && decision.action != .dismissOverlays && decision.action != .clearDrawings,
                            let replyText = (decision.text?.isEmpty == false ? decision.text : decision.speak)?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !replyText.isEmpty {
                             showReplyCard(
@@ -1442,6 +1518,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             showReplyCard(title: "Paused", body: "Paused at step \(session.stepCount). Say “continue” or press ⌥Space whenever you're ready.", autoDismissSeconds: 8.0)
             scheduleCursorAutoHide()
         }
+        syncVoiceAgentBusy()
     }
 
     /// Executes a passive 0%-GPU wake-up timer (`wait`) or visual-change wait (`wait_for_change`),
@@ -1592,8 +1669,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         sourceBundleID: String?,
         fallbackFrame: ScreenFrameSnapshot?
     ) {
+        activeDeepGeneration &+= 1
+        let myDeepGen = activeDeepGeneration
         activeDeepTask?.cancel()
         activeDeepTask = Task { @MainActor in
+            defer {
+                if self.activeDeepGeneration == myDeepGen {
+                    self.activeDeepTask = nil
+                    self.syncVoiceAgentBusy()
+                }
+            }
             do {
                 let (items, metrics, usedDisplay) = try await brain.planOverlayDeep(
                     prompt: prompt,
@@ -1652,11 +1737,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 overlay.updateTelemetry(telemetry)
             }
         }
+        syncVoiceAgentBusy()
     }
 
-    private func handleInterrupt(mode: AgentMode, message: String) {
+    private func handleInterrupt(mode: AgentMode, message: String, preferCustomMessage: Bool = false) {
+        activeCommandGeneration &+= 1
+        activeDeepGeneration &+= 1
         activeCommandTask?.cancel()
+        activeCommandTask = nil
         activeDeepTask?.cancel()
+        activeDeepTask = nil
+        activeStepUserInterruptHandler = nil
+        syncVoiceAgentBusy()
         cursorDriver.requestAbort()
         Task { await brain.cancelActiveRequests() }
         overlay.hideCursor()
@@ -1667,7 +1759,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             telemetry.statusMessage = message
         } else if mode == .humanOverride, let paused = harness.pauseActiveSession() {
             telemetry.mode = .paused
-            telemetry.statusMessage = "Paused at step \(paused.stepCount) · ⌥Space “resume” or “steer …”"
+            telemetry.statusMessage = preferCustomMessage
+                ? message
+                : "Paused at step \(paused.stepCount) · ⌥Space “resume” or “steer …”"
         } else {
             telemetry.mode = mode
             telemetry.statusMessage = message

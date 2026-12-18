@@ -452,6 +452,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         windowFrame: CGRect?,
         overrideRegionQuartz: CGRect? = nil,
         maxWidthOverride: CGFloat? = nil,
+        maxHeightOverride: CGFloat? = nil,
         patchAlignOverride: CGFloat? = nil
     ) -> ScreenFrameSnapshot? {
         captureQueue.sync {
@@ -531,16 +532,17 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 ]
 
                 // Compute target dimensions:
-                // - Cloud VLMs use exact aspect-preserving even dimensions up to `maxWidthOverride` (e.g. 1680px) so tiny
-                //   form inputs and vertical browser tabs stay crisp with ZERO vertical squash!
-                // - Zoomed crops (`inspect_region`) cap BOTH width AND height to `<= 1040px` so tall narrow sidebars
-                //   (e.g. 248x812) never blow up to 446x1462!
+                // - Cloud VLMs use exact aspect-preserving even dimensions up to `maxWidthOverride` (e.g. 1680px)
+                //   AND `maxHeightOverride` (e.g. 1000px so DeepSeek v4.1 Flash never clamps vertical Y to <=1000!).
+                // - Zoomed crops (`inspect_region`) cap BOTH width AND height to `<= min(1040, maxHeightOverride)` so tall
+                //   narrow sidebars never exceed the model's vertical coordinate ceiling.
                 // - Local Inkling-2-Mini keeps 40px-aligned 1280px targets for zero black padding in Inkling2ImageProcessor.
                 let align = max(2.0, patchAlignOverride ?? patchAlign)
                 let baseMaxW = maxWidthOverride ?? activeWindowLLMMaxWidth
+                let baseMaxH = maxHeightOverride ?? .greatestFiniteMagnitude
                 let rawScale: CGFloat = {
                     if isZoomedRegion {
-                        let maxZoomDim: CGFloat = 1040.0
+                        let maxZoomDim: CGFloat = min(1040.0, baseMaxH)
                         let longest = max(pxW, pxH, 1.0)
                         if longest > maxZoomDim {
                             return maxZoomDim / longest
@@ -550,13 +552,26 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                         }
                         return 1.0
                     }
+                    var scale: CGFloat = 1.0
                     if pxW > baseMaxW {
-                        return baseMaxW / pxW
+                        scale = min(scale, baseMaxW / pxW)
                     }
-                    return 1.0
+                    if pxH > baseMaxH {
+                        scale = min(scale, baseMaxH / pxH)
+                    }
+                    return scale
                 }()
-                let llmW = max(Int(align), Int(((pxW * rawScale) / align).rounded()) * Int(align))
-                let llmH = max(Int(align), Int(((pxH * rawScale) / align).rounded()) * Int(align))
+                let alignInt = Int(align)
+                var llmW = max(alignInt, Int(((pxW * rawScale) / align).rounded()) * alignInt)
+                var llmH = max(alignInt, Int(((pxH * rawScale) / align).rounded()) * alignInt)
+                if let maxW = maxWidthOverride {
+                    let capW = max(alignInt, Int((maxW / align).rounded(.down)) * alignInt)
+                    llmW = min(llmW, capW)
+                }
+                if let maxH = maxHeightOverride {
+                    let capH = max(alignInt, Int((maxH / align).rounded(.down)) * alignInt)
+                    llmH = min(llmH, capH)
+                }
                 let sx = CGFloat(llmW) / pxW
                 let sy = CGFloat(llmH) / pxH
                 let llmCI = croppedCI
@@ -605,14 +620,23 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 return snap
             }
 
-            // Full-screen fallback (uses crisp `maxWidthOverride` on Cloud, 1280x720 40-aligned on Local!)
+            // Full-screen fallback (uses crisp `maxWidthOverride` + `maxHeightOverride` on Cloud, 1280x720 40-aligned on Local!)
             if let maxW = maxWidthOverride, maxW > 1280 {
                 let t0 = CFAbsoluteTimeGetCurrent()
                 let fullCI = CIImage(cvPixelBuffer: pb)
                 let align = max(2.0, patchAlignOverride ?? 2.0)
-                let scale = min(1.0, maxW / max(fullW, 1.0))
-                let llmW = max(Int(align), Int(((fullW * scale) / align).rounded()) * Int(align))
-                let llmH = max(Int(align), Int(((fullH * scale) / align).rounded()) * Int(align))
+                let alignInt = Int(align)
+                let scaleW = maxW / max(fullW, 1.0)
+                let scaleH = maxHeightOverride.map { $0 / max(fullH, 1.0) } ?? 1.0
+                let scale = min(1.0, min(scaleW, scaleH))
+                var llmW = max(alignInt, Int(((fullW * scale) / align).rounded()) * alignInt)
+                var llmH = max(alignInt, Int(((fullH * scale) / align).rounded()) * alignInt)
+                let capW = max(alignInt, Int((maxW / align).rounded(.down)) * alignInt)
+                llmW = min(llmW, capW)
+                if let maxH = maxHeightOverride {
+                    let capH = max(alignInt, Int((maxH / align).rounded(.down)) * alignInt)
+                    llmH = min(llmH, capH)
+                }
                 let sx = CGFloat(llmW) / fullW
                 let sy = CGFloat(llmH) / fullH
                 let scaledCI = fullCI
@@ -1077,6 +1101,232 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Candidate OCR box inside a local crop, expressed in Quartz screen coordinates (used by `selectBestTextTargetMatch`).
+    public struct OCRTargetCandidate: Sendable {
+        public let text: String
+        public let quartzRect: CGRect
+        public init(text: String, quartzRect: CGRect) {
+            self.text = text
+            self.quartzRect = quartzRect
+        }
+    }
+
+    // Strictly non-label UI grammar/descriptor words (always safe to drop from descriptive targets)
+    private static let ocrHardFillerWords: Set<String> = [
+        "the", "a", "an", "in", "on", "at", "of", "to", "for", "from", "with", "and", "or",
+        "button", "btn", "icon", "link", "tab", "box", "field", "input", "bar", "menu", "item",
+        "option", "entry", "row", "panel", "dialog", "modal", "window", "sidebar", "list",
+        "area", "text", "label", "card", "dropdown", "selector", "popover", "tooltip", "popup",
+        "widget", "pill", "chip", "badge", "checkmark", "placeholder",
+        "blue", "green", "red", "purple", "gray", "grey", "white", "black", "orange", "dark", "light",
+        "top", "bottom", "left", "right", "upper", "lower", "actual", "main", "unread", "selected",
+        "avoiding", "switcher", "org", "organization", "account", "compose", "composer",
+        "hubspot", "clickup", "chrome", "safari", "gmail",
+    ]
+    // Context nouns that act as descriptors when stronger literal tokens exist (e.g. "COMPLETE status option"),
+    // but are preserved when they ARE the sole target (e.g. "Status dropdown" or "Reply button").
+    private static let ocrSoftContextWords: Set<String> = [
+        "status", "task", "description", "section", "header", "title", "body",
+        "chat", "conversation", "message", "form", "page", "view", "group",
+        "column", "cell", "tag", "email", "reply", "draft",
+    ]
+    private static let ocrLocationContainerWords: Set<String> = [
+        "dropdown", "menu", "sidebar", "list", "panel", "dialog", "modal", "window",
+        "section", "header", "footer", "bar", "column", "row", "table", "card",
+        "form", "page", "view", "description", "popover", "tooltip", "popup",
+        "status", "task", "top", "bottom", "left", "right", "upper", "lower",
+        "chrome", "safari", "gmail", "clickup", "hubspot",
+    ]
+
+    private static func parseOCRTargetQuery(_ target: String) -> (cleanTarget: String, tokens: [String], phrase: String, hasQuotedLiteral: Bool) {
+        // 1. Prefer quoted literal phrase inside target if the model wrote e.g. `"Local OpenAI Skydive"`
+        var hasQuotedLiteral = false
+        var cleanTarget: String = {
+            if let qStart = target.firstIndex(of: "\""),
+               let qEnd = target[target.index(after: qStart)...].firstIndex(of: "\"") {
+                let inner = String(target[target.index(after: qStart)..<qEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if inner.count >= 2 {
+                    hasQuotedLiteral = true
+                    return inner
+                }
+            }
+            if let qStart = target.firstIndex(of: "'"),
+               let qEnd = target[target.index(after: qStart)...].firstIndex(of: "'") {
+                let inner = String(target[target.index(after: qStart)..<qEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if inner.count >= 2 {
+                    hasQuotedLiteral = true
+                    return inner
+                }
+            }
+            return target
+        }()
+
+        // 2. For unquoted descriptive targets, strip trailing UI location phrases like
+        //    `"COMPLETE option in the status dropdown"` -> `"COMPLETE option"` or
+        //    `"invoice INV-101652 link in the task description"` -> `"invoice INV-101652 link"`.
+        if !hasQuotedLiteral {
+            let locationSeparators = [
+                " in the ", " on the ", " inside the ", " under the ", " below the ",
+                " above the ", " near the ", " next to the ", " next to ", " at the ",
+                " from the ", " within the ", " inside ", " in ", " on ",
+            ]
+            let lowerClean = cleanTarget.lowercased()
+            for sep in locationSeparators {
+                if let sepRange = lowerClean.range(of: sep) {
+                    let prefixStr = String(cleanTarget[..<sepRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let suffixStr = String(cleanTarget[sepRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let prefixMeaningful = prefixStr
+                        .lowercased()
+                        .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                        .filter { $0.count >= 2 && !ocrHardFillerWords.contains($0) }
+                    let suffixWords = Set(
+                        suffixStr
+                            .lowercased()
+                            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                            .filter { !$0.isEmpty }
+                    )
+                    if !prefixMeaningful.isEmpty && !suffixWords.isDisjoint(with: ocrLocationContainerWords) {
+                        cleanTarget = prefixStr
+                        break
+                    }
+                }
+            }
+        }
+
+        let hardStrippedTokens = cleanTarget
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 && !ocrHardFillerWords.contains($0) }
+        let softStrippedTokens = hardStrippedTokens.filter { !ocrSoftContextWords.contains($0) }
+        let targetTokens = softStrippedTokens.isEmpty ? hardStrippedTokens : softStrippedTokens
+        return (cleanTarget, targetTokens, targetTokens.joined(separator: " "), hasQuotedLiteral)
+    }
+
+    public static func normalizedTargetPhrase(for target: String) -> String {
+        parseOCRTargetQuery(target).phrase
+    }
+
+    /// Pure, deterministic target-matching scorer for `VISION_TEXT_LOCK` (separated from Vision I/O for fast unit testing).
+    /// Handles verbose prepositional target descriptions (e.g. `"COMPLETE option in the status dropdown"`,
+    /// `"invoice INV-101652 link in the task description"`), two-tier filler stripping, and prevents form-control clicks
+    /// from snapping upward onto external field labels above an input box (e.g. `"Security code"` above the CVC input).
+    public static func selectBestTextTargetMatch(
+        target: String,
+        quartzCenter: CGPoint,
+        candidates: [OCRTargetCandidate],
+        maxShiftPt: CGFloat = 88
+    ) -> (point: CGPoint, quartzRect: CGRect, matchedText: String)? {
+        let formControlWords: Set<String> = [
+            "field", "input", "dropdown", "select", "box", "textarea",
+            "checkbox", "toggle", "switch", "slider", "composer", "picker", "combobox",
+        ]
+        let insideInputPlaceholderWords: Set<String> = [
+            "search", "filter", "type", "ask", "enter", "write", "cvc", "cvv",
+            "mm", "yy", "zip", "postal", "placeholder", "message", "comment",
+            "find", "http", "https", "www", "url", "example",
+        ]
+
+        let parsed = parseOCRTargetQuery(target)
+        let targetTokens = parsed.tokens
+        let targetPhrase = parsed.phrase
+        let hasQuotedLiteral = parsed.hasQuotedLiteral
+        guard !targetTokens.isEmpty else { return nil }
+
+        // Classify form controls from `cleanTarget` (AFTER stripping location suffixes like `"in the status dropdown"`)
+        // so menu items inside a dropdown aren't falsely restricted to a 20pt vertical lock window!
+        let cleanTargetTokens = Set(
+            parsed.cleanTarget.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+        )
+        let isFormControlTarget = !cleanTargetTokens.isDisjoint(with: formControlWords)
+        let effectiveMaxShiftPt: CGFloat = isFormControlTarget ? 72.0 : min(maxShiftPt, 88.0)
+        let effectiveMaxShiftY: CGFloat = isFormControlTarget ? 20.0 : 65.0
+
+        var bestCombined: Double = -Double.infinity
+        var bestPoint: CGPoint?
+        var bestRect: CGRect?
+        var bestText: String = ""
+
+        for cand in candidates {
+            let rawText = cand.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawText.isEmpty else { continue }
+            let candTokens = rawText
+                .lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 2 }
+            guard !candTokens.isEmpty else { continue }
+            let candPhrase = candTokens.joined(separator: " ")
+
+            let qRect = cand.quartzRect
+            let pt = CGPoint(x: qRect.midX, y: qRect.midY)
+            let signedShiftY = pt.y - quartzCenter.y
+            let dy = abs(signedShiftY)
+            let dist = hypot(pt.x - quartzCenter.x, dy)
+            guard dist <= effectiveMaxShiftPt, dy <= effectiveMaxShiftY else { continue }
+
+            // Guard against snapping UPWARD out of an input box onto an external field label positioned above it
+            // (e.g. clicking inside the CVC box with target="Security code CVC field" and snapping -8pt up to "Security code").
+            if isFormControlTarget && !hasQuotedLiteral && signedShiftY < -4.0 {
+                let candWordSet = Set(candTokens)
+                let looksLikePlaceholder = !candWordSet.isDisjoint(with: insideInputPlaceholderWords)
+                    || rawText.contains("@")
+                    || rawText.contains("...")
+                    || rawText.contains("/")
+                if !looksLikePlaceholder {
+                    continue
+                }
+            }
+
+            let candSet = Set(candTokens)
+            let matchedCount = targetTokens.filter { tok in
+                candSet.contains(tok) || candTokens.contains(where: { ($0.hasPrefix(tok) || tok.hasPrefix($0)) && min($0.count, tok.count) >= 4 })
+            }.count
+            let recall = Double(matchedCount) / Double(targetTokens.count)
+            let precision = Double(matchedCount) / Double(max(candTokens.count, 1))
+            let firstTok = targetTokens[0]
+            let matchesFirstToken = candSet.contains(firstTok) || candTokens.contains(where: { ($0.hasPrefix(firstTok) || firstTok.hasPrefix($0)) && min($0.count, firstTok.count) >= 4 })
+
+            // Compute exact or proximity-aware token-overlap match score
+            let score: Double
+            if candPhrase == targetPhrase {
+                score = 1.0
+            } else if candPhrase.contains(targetPhrase) && targetPhrase.count >= 3 {
+                score = 0.95
+            } else if dist <= 28.0 && dy <= 16.0 && precision >= 0.5 && matchedCount >= 1 && matchesFirstToken {
+                // Model pointed right at a concise button label (e.g. "Manage" for "Manage Grand Avenue Software")
+                score = 0.94
+            } else if dist <= 40.0 && dy <= 34.0 && precision >= 0.75 && matchedCount >= 1 && matchesFirstToken {
+                // Model aimed close to an exact-prefix option/button (e.g. "COMPLETE" with minor vertical offset)
+                score = 0.90
+            } else if targetPhrase.contains(candPhrase) && candTokens.count >= 2 {
+                // Only allow a partial phrase jump when close OR covering most of the target tokens
+                guard dist <= 45.0 || recall >= 0.75 else { continue }
+                score = 0.86
+            } else {
+                score = (recall * 0.72) + (precision * 0.28)
+            }
+
+            let minScore: Double = dist > 45.0 ? 0.78 : 0.72
+            if dist > 45.0 && recall < 0.75 && candPhrase != targetPhrase && !candPhrase.contains(targetPhrase) {
+                continue
+            }
+            guard score >= minScore else { continue }
+
+            // Strong proximity preference so nearby buttons always beat distant card titles
+            let combined = score - Double(dist) * 0.0030
+            if combined > bestCombined {
+                bestCombined = combined
+                bestPoint = pt
+                bestRect = qRect
+                bestText = rawText
+            }
+        }
+
+        guard let finalPt = bestPoint, let finalRect = bestRect else { return nil }
+        return (finalPt, finalRect, bestText)
+    }
+
     /// Ultra-fast (~10-18ms, 0% GPU, 100% pure pixels on Apple Neural Engine) Vision OCR target lock-on
     /// inside a tight native crop around the model's rough click point.
     /// Returns the exact Quartz center + matched text ONLY when a high-confidence text match is found
@@ -1123,51 +1373,6 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         }
         guard let (cgImage, cropQuartz) = extracted else { return nil }
 
-        // Extract meaningful literal target tokens (strip UI descriptor filler words like "blue", "button", "icon")
-        let fillerWords: Set<String> = [
-            "the", "a", "an", "in", "on", "at", "of", "to", "for", "from", "with", "and", "or",
-            "button", "btn", "icon", "link", "tab", "box", "field", "input", "bar", "menu", "item",
-            "option", "entry", "row", "panel", "dialog", "modal", "window", "sidebar", "list",
-            "area", "text", "label", "chat", "conversation", "message", "card", "dropdown", "selector",
-            "blue", "green", "red", "purple", "gray", "grey", "white", "black", "orange", "dark", "light",
-            "top", "bottom", "left", "right", "upper", "lower", "actual", "main", "unread", "selected",
-            "avoiding", "switcher", "org", "organization", "account", "compose", "composer",
-        ]
-        let formControlWords: Set<String> = [
-            "field", "input", "dropdown", "select", "box", "textarea",
-            "checkbox", "toggle", "switch", "slider", "composer", "picker", "combobox",
-        ]
-        // Prefer quoted literal phrase inside target if the model wrote e.g. `"Local OpenAI Skydive"`
-        let cleanTarget: String = {
-            if let qStart = target.firstIndex(of: "\""),
-               let qEnd = target[target.index(after: qStart)...].firstIndex(of: "\"") {
-                let inner = String(target[target.index(after: qStart)..<qEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if inner.count >= 2 { return inner }
-            }
-            if let qStart = target.firstIndex(of: "'"),
-               let qEnd = target[target.index(after: qStart)...].firstIndex(of: "'") {
-                let inner = String(target[target.index(after: qStart)..<qEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if inner.count >= 2 { return inner }
-            }
-            return target
-        }()
-
-        let rawTargetTokens = Set(
-            target.lowercased()
-                .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                .filter { !$0.isEmpty }
-        )
-        let isFormControlTarget = !rawTargetTokens.isDisjoint(with: formControlWords)
-        let effectiveMaxShiftPt: CGFloat = isFormControlTarget ? 72.0 : min(maxShiftPt, 88.0)
-        let effectiveMaxShiftY: CGFloat = isFormControlTarget ? 20.0 : 65.0
-
-        let targetTokens = cleanTarget
-            .lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { $0.count >= 2 && !fillerWords.contains($0) }
-        guard !targetTokens.isEmpty else { return nil }
-        let targetPhrase = targetTokens.joined(separator: " ")
-
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
@@ -1180,89 +1385,43 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         }
         guard let observations = request.results, !observations.isEmpty else { return nil }
 
-        var bestCombined: Double = -Double.infinity
-        var bestPoint: CGPoint?
-        var bestRect: CGRect?
-        var bestText: String = ""
-
+        // Extract clean target phrase for sub-box tightening when an OCR line contains multiple labels
+        let cleanQuery = Self.normalizedTargetPhrase(for: target)
+        var candidates: [OCRTargetCandidate] = []
+        candidates.reserveCapacity(observations.count)
         for obs in observations {
             guard let cand = obs.topCandidates(1).first else { continue }
             let rawText = cand.string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawText.isEmpty else { continue }
-            let candTokens = rawText
-                .lowercased()
-                .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                .filter { $0.count >= 2 }
-            guard !candTokens.isEmpty else { continue }
-            let candPhrase = candTokens.joined(separator: " ")
 
-            // Tighten bounding box to the exact substring if the line contains extra text
             var normBox = obs.boundingBox
-            if candPhrase != targetPhrase,
-               let range = rawText.lowercased().range(of: targetPhrase),
+            if cleanQuery.count >= 3,
+               rawText.lowercased() != cleanQuery,
+               let range = rawText.lowercased().range(of: cleanQuery),
                let subBox = try? cand.boundingBox(for: range)?.boundingBox {
                 normBox = subBox
             }
 
             // Vision normalized coordinates have bottom-left origin; convert to Quartz top-left
-            let qx = cropQuartz.origin.x + normBox.midX * cropQuartz.width
-            let qy = cropQuartz.origin.y + (1.0 - normBox.midY) * cropQuartz.height
             let qRect = CGRect(
                 x: cropQuartz.origin.x + normBox.minX * cropQuartz.width,
                 y: cropQuartz.origin.y + (1.0 - normBox.maxY) * cropQuartz.height,
                 width: normBox.width * cropQuartz.width,
                 height: normBox.height * cropQuartz.height
             )
-            let pt = CGPoint(x: qx, y: qy)
-            let dy = abs(pt.y - quartzCenter.y)
-            let dist = hypot(pt.x - quartzCenter.x, dy)
-            guard dist <= effectiveMaxShiftPt, dy <= effectiveMaxShiftY else { continue }
-
-            let candSet = Set(candTokens)
-            let matchedCount = targetTokens.filter { tok in
-                candSet.contains(tok) || candTokens.contains(where: { ($0.hasPrefix(tok) || tok.hasPrefix($0)) && min($0.count, tok.count) >= 4 })
-            }.count
-            let recall = Double(matchedCount) / Double(targetTokens.count)
-            let precision = Double(matchedCount) / Double(max(candTokens.count, 1))
-            let firstTok = targetTokens[0]
-            let matchesFirstToken = candSet.contains(firstTok) || candTokens.contains(where: { ($0.hasPrefix(firstTok) || firstTok.hasPrefix($0)) && min($0.count, firstTok.count) >= 4 })
-
-            // Compute exact or proximity-aware token-overlap match score
-            let score: Double
-            if candPhrase == targetPhrase {
-                score = 1.0
-            } else if candPhrase.contains(targetPhrase) && targetPhrase.count >= 3 {
-                score = 0.95
-            } else if dist <= 28.0 && dy <= 16.0 && precision >= 0.5 && matchedCount >= 1 && matchesFirstToken {
-                // Model pointed right at a concise button label (e.g. "Manage" for "Manage Grand Avenue Software")
-                score = 0.94
-            } else if targetPhrase.contains(candPhrase) && candTokens.count >= 2 {
-                // Only allow a partial phrase jump when close OR covering most of the target tokens
-                guard dist <= 45.0 || recall >= 0.75 else { continue }
-                score = 0.86
-            } else {
-                score = (recall * 0.72) + (precision * 0.28)
-            }
-
-            let minScore: Double = dist > 45.0 ? 0.78 : 0.72
-            if dist > 45.0 && recall < 0.75 && candPhrase != targetPhrase && !candPhrase.contains(targetPhrase) {
-                continue
-            }
-            guard score >= minScore else { continue }
-
-            // Strong proximity preference so nearby buttons always beat distant card titles
-            let combined = score - Double(dist) * 0.0030
-            if combined > bestCombined {
-                bestCombined = combined
-                bestPoint = pt
-                bestRect = qRect
-                bestText = rawText
-            }
+            candidates.append(OCRTargetCandidate(text: rawText, quartzRect: qRect))
         }
 
-        guard let finalPt = bestPoint, let finalRect = bestRect else { return nil }
+        guard let match = Self.selectBestTextTargetMatch(
+            target: target,
+            quartzCenter: quartzCenter,
+            candidates: candidates,
+            maxShiftPt: maxShiftPt
+        ) else {
+            return nil
+        }
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        return (finalPt, finalRect, bestText, ms)
+        return (match.point, match.quartzRect, match.matchedText, ms)
     }
 
     // MARK: - Private (captureQueue only)

@@ -19,11 +19,12 @@ public final class VoiceEngine: @unchecked Sendable {
         case error
     }
 
-    // Callbacks (always dispatched onto MainActor)
+    // Callbacks (always dispatched onto MainActor) with monotonic utteranceID for streaming deduplication
     public var onStateChanged: (@MainActor @Sendable (State, String) -> Void)?
-    public var onSpeechStarted: (@MainActor @Sendable () -> Void)?
-    public var onPartialTranscript: (@MainActor @Sendable (String) -> Void)?
-    public var onFinalUtterance: (@MainActor @Sendable (String, Double) -> Void)?
+    public var onSpeechStarted: (@MainActor @Sendable (UInt64) -> Void)?
+    public var onPartialTranscript: (@MainActor @Sendable (UInt64, String) -> Void)?
+    public var onFinalUtterance: (@MainActor @Sendable (UInt64, String, Double) -> Void)?
+    public var onUtteranceEndedEmpty: (@MainActor @Sendable (UInt64) -> Void)?
 
     private static let targetSampleRate: Double = 16_000
     private static let vadChunkSamples: Int = VadManager.chunkSize // 4096 samples = 256 ms @ 16 kHz
@@ -46,6 +47,7 @@ public final class VoiceEngine: @unchecked Sendable {
     private let stateLock = NSLock()
     private var _isRunning: Bool = false
     private var _isStarting: Bool = false
+    private var _isAgentBusy: Bool = false
     private var _lifecycleGen: UInt64 = 0
     private var _modelsLoaded: Bool = false
     private var _modelLoadTask: Task<(VadManager, AsrManager), Error>?
@@ -65,6 +67,16 @@ public final class VoiceEngine: @unchecked Sendable {
 
     public var isActiveOrStarting: Bool {
         stateLock.withLock { _isRunning || _isStarting }
+    }
+
+    /// Tells VoiceEngine whether Helldive is actively executing/thinking so partial ANE transcription
+    /// shifts into ultra-responsive 256 ms fast barge-in cadence (detecting "Stop, stop, stop!" with zero silence).
+    public func setAgentBusy(_ busy: Bool) {
+        stateLock.withLock { _isAgentBusy = busy }
+    }
+
+    public var isAgentBusy: Bool {
+        stateLock.withLock { _isAgentBusy }
     }
 
     // MARK: - Public Lifecycle (Single-Flight, Generation-Guarded)
@@ -92,7 +104,7 @@ public final class VoiceEngine: @unchecked Sendable {
         guard isCurrentGeneration(myGen) else { return }
         guard granted else {
             DiagnosticsLog.log("VOICE_ERROR Microphone permission denied")
-            emitState(.error, "Microphone permission denied — enable Helldive in Privacy → Microphone")
+            emitState(.error, "Microphone permission denied: enable Helldive in Privacy -> Microphone")
             return
         }
 
@@ -410,6 +422,7 @@ public final class VoiceEngine: @unchecked Sendable {
         preRoll.reserveCapacity(Self.preRollMaxSamples + Self.vadChunkSamples)
 
         var isSpeechActive = false
+        var currentUtteranceID: UInt64 = 0
         var utteranceSamples: [Float] = []
         utteranceSamples.reserveCapacity(16_000 * 10)
         var voicedChunkCount = 0
@@ -443,6 +456,8 @@ public final class VoiceEngine: @unchecked Sendable {
 
                 if (prob >= startThreshold || vadRes.event?.isStart == true), rms >= minStartRMS {
                     isSpeechActive = true
+                    currentUtteranceID &+= 1
+                    let startedID = currentUtteranceID
                     utteranceSamples = preRoll
                     voicedChunkCount = 1
                     consecutiveSilenceChunks = 0
@@ -453,7 +468,7 @@ public final class VoiceEngine: @unchecked Sendable {
 
                     emitState(.listening, "Listening…")
                     if let cb = onSpeechStarted {
-                        await MainActor.run { cb() }
+                        await MainActor.run { cb(startedID) }
                     }
                 }
             } else {
@@ -466,19 +481,6 @@ public final class VoiceEngine: @unchecked Sendable {
                     consecutiveSilenceChunks += 1
                 }
 
-                // Live partial transcription every ~768 ms once >= 0.9s recorded (~50ms on ANE)
-                chunksSinceLastPartial += 1
-                if chunksSinceLastPartial >= 3, utteranceSamples.count >= 14_400, consecutiveSilenceChunks < 2 {
-                    chunksSinceLastPartial = 0
-                    if let partial = await transcribeSamples(utteranceSamples, asr: asr, reuse: reuseContext),
-                       !partial.isEmpty, partial != latestPartial {
-                        latestPartial = partial
-                        if let cb = onPartialTranscript {
-                            await MainActor.run { cb(partial) }
-                        }
-                    }
-                }
-
                 // Hesitation-aware dynamic silence budget:
                 // - Normal sentence stop: 3 chunks (~768 ms)
                 // - Trailing conjunction/filler ("and", "but", "um", "actually", comma): 5 chunks (~1.28 s)
@@ -487,7 +489,33 @@ public final class VoiceEngine: @unchecked Sendable {
                 let reachedSilenceEndpoint = consecutiveSilenceChunks >= requiredSilenceChunks
                 let reachedMaxDuration = utteranceSamples.count >= Self.maxUtteranceSamples
 
+                // Adaptive live partial transcription on ANE (~45-65 ms, 0% GPU):
+                // - While agent is actively executing (first 6s): every 1 chunk (256 ms) once >= 0.45s captured
+                //   for near-instant zero-silence barge-in ("Stop, stop, stop!").
+                // - While idle / long utterances: every 2 chunks (512 ms) once >= 0.64s captured
+                //   for real-time proactive clause dispatch ("Open Gmail..." while user keeps talking).
+                chunksSinceLastPartial += 1
+                let fastBargeIn = self.isAgentBusy && utteranceSamples.count <= 16_000 * 6
+                let partialIntervalChunks = fastBargeIn ? 1 : 2
+                let minPartialSamples = fastBargeIn ? 7_200 : 10_240
+                let maxSilenceForPartial = fastBargeIn ? 2 : 1
+                if !reachedSilenceEndpoint && !reachedMaxDuration,
+                   chunksSinceLastPartial >= partialIntervalChunks,
+                   utteranceSamples.count >= minPartialSamples,
+                   consecutiveSilenceChunks <= maxSilenceForPartial {
+                    chunksSinceLastPartial = 0
+                    let activeID = currentUtteranceID
+                    if let partial = await transcribeSamples(utteranceSamples, asr: asr, reuse: reuseContext),
+                       !partial.isEmpty, partial != latestPartial {
+                        latestPartial = partial
+                        if let cb = onPartialTranscript {
+                            await MainActor.run { cb(activeID, partial) }
+                        }
+                    }
+                }
+
                 if reachedSilenceEndpoint || reachedMaxDuration {
+                    let finishedID = currentUtteranceID
                     let finalSamples = utteranceSamples
                     let hadEnoughVoice = voicedChunkCount >= 2 || finalSamples.count >= 12_288
 
@@ -501,6 +529,9 @@ public final class VoiceEngine: @unchecked Sendable {
 
                     guard hadEnoughVoice else {
                         emitState(.ready, "Listening · just talk")
+                        if let cb = onUtteranceEndedEmpty {
+                            await MainActor.run { cb(finishedID) }
+                        }
                         continue
                     }
 
@@ -512,16 +543,19 @@ public final class VoiceEngine: @unchecked Sendable {
 
                     if cleaned.isEmpty {
                         emitState(.ready, "Listening · just talk")
+                        if let cb = onUtteranceEndedEmpty {
+                            await MainActor.run { cb(finishedID) }
+                        }
                         continue
                     }
 
                     DiagnosticsLog.log(String(
-                        format: "VOICE_FINAL (%.0fms ANE, %.1fs audio) \"%@\"",
-                        asrMs, Double(finalSamples.count) / Self.targetSampleRate, cleaned
+                        format: "VOICE_FINAL id=%llu (%.0fms ANE, %.1fs audio) \"%@\"",
+                        finishedID, asrMs, Double(finalSamples.count) / Self.targetSampleRate, cleaned
                     ))
                     emitState(.ready, "Heard: “\(cleaned.prefix(48))”")
                     if let cb = onFinalUtterance {
-                        await MainActor.run { cb(cleaned, asrMs) }
+                        await MainActor.run { cb(finishedID, cleaned, asrMs) }
                     }
                 }
             }
