@@ -99,15 +99,15 @@ public actor QwenOllamaClient {
     - window_action: {window_preset: "maximize|left_half|right_half|top_half|bottom_half|center|wider|narrower|taller|shorter"}
     - focus_app: {app, then_keys?} (launches or focuses any macOS app by name)
     - inspect_region: {box: [x1,y1,x2,y2], sticky?} (zoom into a sub-region)
-    - clear_region: {} (zoom back out to active window)
-    - full_screen: {} (capture the full desktop on the next turn)
+    - clear_region (no extra fields; zoom back out to active window)
+    - full_screen (no extra fields; capture the full desktop on the next turn)
     - write_notes: {text, append?} (persist structured notes to external session scratchpad)
     - wait: {seconds (or timeout_s), wake_on_change?, box?} (passive wake-up timer up to 600s; sleep until the timer expires and then get a fresh screen observation; ideal for long-running commands like apt update/upgrade, builds, downloads, or installs; set wake_on_change:true to wake sooner if screen/box pixels change)
     - wait_for_change: {timeout_s?, box?} (wait passively up to 600s and wake early as soon as visual pixels change and settle)
     - draw: {shape?: "circle|ellipse|rect|highlight|arrow|line|path", x?, y?, radius?, rx?, ry?, box?, end_x?, end_y?, points?: [[x,y],...], color?: "orange|red|amber|green|charcoal|white|gray|#RRGGBB", stroke_width?, filled?, dashed?, closed?, brackets?, label?, target?, duration_s?, tag?, clear_existing?, shapes?: [{...}]} (draw visual callouts on screen; duration_s defaults to 12s with fade-out, 0 keeps until cleared)
     - clear_drawings: {dismiss_overlays?: ["all" | tag]} (clear drawn shapes)
     - explain: {explain_prompt?} | annotate: {x, y, text} | dismiss_overlays: {dismiss_overlays?}
-    - done: {}
+    - done (no extra fields)
 
     Optional persistent state fields: plan (string), memory (string), think ("none"|"minimal"|"low"|"medium"|"high"|"max").
     """
@@ -310,7 +310,7 @@ public actor QwenOllamaClient {
         let cursorTag: String = {
             guard display.quartzBounds.contains(axSnapshot.mousePosition) else { return "" }
             let mp = display.modelPoint(fromQuartz: axSnapshot.mousePosition)
-            return " | Cursor: (\(mp.x), \(mp.y)) px"
+            return " | User mouse: (\(mp.x), \(mp.y)) px"
         }()
         let observationHeader = "Step \(harnessContext.stepNumber)/\(harnessContext.stepBudget) | Active app: \(axSnapshot.appName)\(winTag)\(imgTag)\(cursorTag)"
 

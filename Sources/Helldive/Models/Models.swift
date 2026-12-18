@@ -1023,15 +1023,15 @@ public struct AgentDecision: Codable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let e = try decoder.container(keyedBy: ExtraKeys.self)
 
-        let rawActionStr = try c.decode(String.self, forKey: .action)
-        self.action = try c.decode(AgentActionKind.self, forKey: .action)
-        self.done = try c.decodeIfPresent(Bool.self, forKey: .done)
-        self.refine = try c.decodeIfPresent(Bool.self, forKey: .refine)
-        self.target = try c.decodeIfPresent(String.self, forKey: .target)
-        self.targetId = try c.decodeIfPresent(String.self, forKey: .targetId)
-        self.app = try c.decodeIfPresent(String.self, forKey: .app)
-        self.button = try c.decodeIfPresent(String.self, forKey: .button)
-        self.modifiers = try c.decodeIfPresent([String].self, forKey: .modifiers)
+        let rawActionStr = try? c.decodeIfPresent(String.self, forKey: .action)
+        let decodedAction = try? c.decodeIfPresent(AgentActionKind.self, forKey: .action)
+        self.done = try? c.decodeIfPresent(Bool.self, forKey: .done)
+        self.refine = try? c.decodeIfPresent(Bool.self, forKey: .refine)
+        self.target = try? c.decodeIfPresent(String.self, forKey: .target)
+        self.targetId = try? c.decodeIfPresent(String.self, forKey: .targetId)
+        self.app = try? c.decodeIfPresent(String.self, forKey: .app)
+        self.button = try? c.decodeIfPresent(String.self, forKey: .button)
+        self.modifiers = try? c.decodeIfPresent([String].self, forKey: .modifiers)
 
         let fromPair: [Double]? = firstPresent(
             try? e.decodeIfPresent([Double].self, forKey: .from),
@@ -1077,20 +1077,23 @@ public struct AgentDecision: Codable, Sendable {
             try? e.decodeIfPresent([Double].self, forKey: .bbox)
         )
 
-        self.text = try c.decodeIfPresent(String.self, forKey: .text)
-        self.key = try c.decodeIfPresent(String.self, forKey: .key)
-        self.keys = try c.decodeIfPresent([String].self, forKey: .keys)
-        self.thenKeys = try c.decodeIfPresent([String].self, forKey: .thenKeys)
-        self.scrollDirection = try c.decodeIfPresent(String.self, forKey: .scrollDirection)
-        self.scrollDeltaY = try c.decodeIfPresent(Double.self, forKey: .scrollDeltaY)
-        self.scrollDeltaX = try c.decodeIfPresent(Double.self, forKey: .scrollDeltaX)
-        self.windowPreset = try c.decodeIfPresent(String.self, forKey: .windowPreset)
+        self.text = try? c.decodeIfPresent(String.self, forKey: .text)
+        self.key = try? c.decodeIfPresent(String.self, forKey: .key)
+        self.keys = (try? c.decodeIfPresent([String].self, forKey: .keys))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .keys)).map { [$0] }
+        self.thenKeys = (try? c.decodeIfPresent([String].self, forKey: .thenKeys))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .thenKeys)).map { [$0] }
+        self.scrollDirection = try? c.decodeIfPresent(String.self, forKey: .scrollDirection)
+        self.scrollDeltaY = try? c.decodeIfPresent(Double.self, forKey: .scrollDeltaY)
+        self.scrollDeltaX = try? c.decodeIfPresent(Double.self, forKey: .scrollDeltaX)
+        self.windowPreset = try? c.decodeIfPresent(String.self, forKey: .windowPreset)
         self.dismissOverlays = firstPresent(
             try? c.decodeIfPresent([String].self, forKey: .dismissOverlays),
+            (try? c.decodeIfPresent(String.self, forKey: .dismissOverlays)).map { [$0] },
             try? e.decodeIfPresent([String].self, forKey: .tags)
         )
-        self.speak = try c.decodeIfPresent(String.self, forKey: .speak)
-        self.explainPrompt = try c.decodeIfPresent(String.self, forKey: .explainPrompt)
+        self.speak = try? c.decodeIfPresent(String.self, forKey: .speak)
+        self.explainPrompt = try? c.decodeIfPresent(String.self, forKey: .explainPrompt)
         self.timeoutSeconds = firstPresent(
             try? c.decodeIfPresent(Double.self, forKey: .timeoutSeconds),
             try? e.decodeIfPresent(Double.self, forKey: .seconds),
@@ -1105,12 +1108,19 @@ public struct AgentDecision: Codable, Sendable {
             try? e.decodeIfPresent(Bool.self, forKey: .until_change),
             try? e.decodeIfPresent(Bool.self, forKey: .early_wake)
         )
-        self.stickyRegion = try c.decodeIfPresent(Bool.self, forKey: .stickyRegion)
-        self.clearRegion = try c.decodeIfPresent(Bool.self, forKey: .clearRegion)
-        self.plan = try c.decodeIfPresent(String.self, forKey: .plan)
-        self.memory = try c.decodeIfPresent(String.self, forKey: .memory)
-        self.think = try c.decodeIfPresent(String.self, forKey: .think)
-        self.append = try c.decodeIfPresent(Bool.self, forKey: .append)
+        self.stickyRegion = try? c.decodeIfPresent(Bool.self, forKey: .stickyRegion)
+        if let crBool = try? c.decodeIfPresent(Bool.self, forKey: .clearRegion) {
+            self.clearRegion = crBool
+        } else if c.contains(.clearRegion) {
+            // Gracefully accept `{"action":"clear_region","clear_region":{}}` without throwing typeMismatch
+            self.clearRegion = true
+        } else {
+            self.clearRegion = nil
+        }
+        self.plan = try? c.decodeIfPresent(String.self, forKey: .plan)
+        self.memory = try? c.decodeIfPresent(String.self, forKey: .memory)
+        self.think = try? c.decodeIfPresent(String.self, forKey: .think)
+        self.append = try? c.decodeIfPresent(Bool.self, forKey: .append)
 
         let explicitShapeStr: String? = firstPresent(
             try? c.decodeIfPresent(String.self, forKey: .shape),
@@ -1118,7 +1128,7 @@ public struct AgentDecision: Codable, Sendable {
             try? e.decodeIfPresent(String.self, forKey: .kind)
         )
         self.shape = explicitShapeStr.flatMap(OverlayDrawingKind.parse)
-            ?? OverlayDrawingKind.parse(rawActionStr)
+            ?? rawActionStr.flatMap(OverlayDrawingKind.parse)
         self.shapes = try? c.decodeIfPresent([DrawShapeSpec].self, forKey: .shapes)
         self.radius = firstPresent(
             try? c.decodeIfPresent(Double.self, forKey: .radius),
@@ -1171,6 +1181,37 @@ public struct AgentDecision: Codable, Sendable {
             try? e.decodeIfPresent(Bool.self, forKey: .replace)
         )
         self.tag = try? c.decodeIfPresent(String.self, forKey: .tag)
+
+        if let explicitAction = decodedAction {
+            self.action = explicitAction
+        } else if self.shapes != nil || self.shape != nil || self.points != nil || self.radius != nil || self.rx != nil || self.ry != nil {
+            self.action = .draw
+        } else if self.app != nil {
+            self.action = .focusApp
+        } else if self.keys != nil || self.key != nil {
+            self.action = .key
+        } else if self.endX != nil && self.endY != nil {
+            self.action = .drag
+        } else if self.scrollDirection != nil || self.scrollDeltaY != nil || self.scrollDeltaX != nil {
+            self.action = .scroll
+        } else if self.windowPreset != nil {
+            self.action = .windowAction
+        } else if self.timeoutSeconds != nil {
+            self.action = (self.box != nil || self.wakeOnChange == true) ? .waitForChange : .wait
+        } else if self.clearRegion == true {
+            self.action = .clearRegion
+        } else if self.x != nil && self.y != nil {
+            self.action = (self.text != nil) ? .annotate : .click
+        } else if self.text != nil {
+            self.action = .type
+        } else if self.done == true {
+            self.action = .done
+        } else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.action,
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Missing action and could not infer action from fields")
+            )
+        }
     }
 
     /// Returns the list of drawing specs from either batch `shapes: [...]` or top-level single-shape fields.
