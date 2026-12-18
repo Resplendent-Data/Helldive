@@ -104,7 +104,7 @@ public actor QwenOllamaClient {
     - write_notes: {text, append?} (persist structured notes to external session scratchpad)
     - wait: {seconds (or timeout_s), wake_on_change?, box?} (passive wake-up timer up to 600s; sleep until the timer expires and then get a fresh screen observation; ideal for long-running commands like apt update/upgrade, builds, downloads, or installs; set wake_on_change:true to wake sooner if screen/box pixels change)
     - wait_for_change: {timeout_s?, box?} (wait passively up to 600s and wake early as soon as visual pixels change and settle)
-    - draw: {shape?: "circle|ellipse|rect|highlight|arrow|line|path", x?, y?, radius?, rx?, ry?, box?, end_x?, end_y?, points?: [[x,y],...], color?: "orange|red|amber|green|charcoal|white|gray|#RRGGBB", stroke_width?, filled?, dashed?, closed?, brackets?, label?, target?, duration_s?, tag?, clear_existing?, shapes?: [{...}]} (draw visual callouts on screen; duration_s defaults to 12s with fade-out, 0 keeps until cleared)
+    - draw: {shape?: "circle|ellipse|rect|highlight|arrow|line|path", x?, y?, radius?, rx?, ry?, box?, end_x?, end_y?, points?: [[x,y],...], color?: "violet|gold|orange|teal|red|green|ink|white|#RRGGBB", stroke_width?, filled?, dashed?, closed?, brackets?, label?, target?, duration_s?, tag?, clear_existing?, shapes?: [{...}]} (draw visual callouts on screen; duration_s defaults to 12s with fade-out, 0 keeps until cleared)
     - clear_drawings: {dismiss_overlays?: ["all" | tag]} (clear drawn shapes)
     - explain: {explain_prompt?} | annotate: {x, y, text} | dismiss_overlays: {dismiss_overlays?}
     - done (no extra fields)

@@ -624,7 +624,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             let tag = (spec.tag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                 ? spec.tag!.trimmingCharacters(in: .whitespacesAndNewlines)
                 : "d\(idx + 1)"
-            let colorName = spec.color ?? "orange"
+            let colorName = spec.color ?? "violet"
             let strokeW = CGFloat(spec.strokeWidth ?? (kind == .path ? 3.0 : 2.6))
             let cornerR = CGFloat(spec.cornerRadius ?? 7.0)
             let filled = spec.filled ?? false

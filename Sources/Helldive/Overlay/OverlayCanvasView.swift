@@ -2,41 +2,79 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Teenage Engineering x Neumorphism hardware palette (OP-1 Field / TP-7 inspired):
-/// Matte warm off-white surfaces, crisp charcoal ink, machined hairlines, and International Signal Orange accents.
-private enum TEPalette {
-    static let chassisLight = NSColor(calibratedRed: 0.953, green: 0.949, blue: 0.929, alpha: 1.0)    // #F3F2ED
-    static let chassisCard = NSColor(calibratedRed: 0.957, green: 0.953, blue: 0.933, alpha: 0.98)    // #F4F3EE
-    static let chassisWell = NSColor(calibratedRed: 0.886, green: 0.878, blue: 0.847, alpha: 1.0)     // #E2E0D8
-    static let inkPrimary = NSColor(calibratedRed: 0.110, green: 0.110, blue: 0.102, alpha: 1.0)      // #1C1C1A
-    static let inkMuted = NSColor(calibratedRed: 0.420, green: 0.416, blue: 0.392, alpha: 1.0)        // #6B6A64
-    static let signalOrange = NSColor(calibratedRed: 1.000, green: 0.310, blue: 0.000, alpha: 1.0)    // #FF4F00
-    static let ledLive = NSColor(calibratedRed: 0.122, green: 0.659, blue: 0.400, alpha: 1.0)         // #1FA866
-    static let ledRecord = NSColor(calibratedRed: 0.898, green: 0.180, blue: 0.180, alpha: 1.0)       // #E52E2E
-    static let ledCaution = NSColor(calibratedRed: 0.898, green: 0.584, blue: 0.000, alpha: 1.0)      // #E59500
-    static let dropShadow = NSColor(calibratedRed: 0.110, green: 0.110, blue: 0.094, alpha: 0.19)
-    static let bevelHighlight = NSColor.white.withAlphaComponent(0.86)
-    static let hairline = NSColor(calibratedRed: 0.110, green: 0.110, blue: 0.094, alpha: 0.13)
+/// Resplendent Data Tactile Skin (`data-rs-skin='tactile'`) hardware palette:
+/// Indigo-tinted frame (#F3F3F9), crisp white standing keys (#FFFFFF) with physical walls (#D9D9E5),
+/// sunk wells (#ECECF6), deep indigo ink (#15152C), Brand Violet (#7A4CF2), and Brand Gold (#FAC951).
+private enum ResplendentPalette {
+    static let surfaceKey = NSColor(calibratedRed: 1.000, green: 1.000, blue: 1.000, alpha: 1.0)      // #FFFFFF
+    static let surfaceCard = NSColor(calibratedRed: 1.000, green: 1.000, blue: 1.000, alpha: 0.985)   // #FFFFFF
+    static let chassisFrame = NSColor(calibratedRed: 0.953, green: 0.953, blue: 0.976, alpha: 1.0)    // #F3F3F9
+    static let sunkWell = NSColor(calibratedRed: 0.925, green: 0.925, blue: 0.965, alpha: 1.0)        // #ECECF6
+    static let sunkWellDeep = NSColor(calibratedRed: 0.878, green: 0.878, blue: 0.937, alpha: 1.0)    // #E0E0EF
+    static let keyWallNeutral = NSColor(calibratedRed: 0.851, green: 0.851, blue: 0.898, alpha: 1.0)  // #D9D9E5
+    static let hairline = NSColor(calibratedRed: 0.784, green: 0.784, blue: 0.871, alpha: 1.0)        // #C8C8DE
+    static let inkMuted = NSColor(calibratedRed: 0.459, green: 0.459, blue: 0.604, alpha: 1.0)        // #75759A
+    static let inkSecondary = NSColor(calibratedRed: 0.227, green: 0.227, blue: 0.369, alpha: 1.0)    // #3A3A5E
+    static let inkPrimary = NSColor(calibratedRed: 0.082, green: 0.082, blue: 0.173, alpha: 1.0)      // #15152C
+
+    // Brand Violet primary scale
+    static let violetLift = NSColor(calibratedRed: 0.635, green: 0.498, blue: 0.969, alpha: 1.0)      // #A27FF7 (matrix lit)
+    static let violet = NSColor(calibratedRed: 0.478, green: 0.298, blue: 0.949, alpha: 1.0)          // #7A4CF2
+    static let violetDeep = NSColor(calibratedRed: 0.396, green: 0.224, blue: 0.847, alpha: 1.0)      // #6539D8
+    static let violetWall = NSColor(calibratedRed: 0.310, green: 0.169, blue: 0.702, alpha: 1.0)      // #4F2BB3
+
+    // Brand Gold (completed answers, news, reply badge, checkmark matrix)
+    static let brandGold = NSColor(calibratedRed: 0.980, green: 0.788, blue: 0.318, alpha: 1.0)       // #FAC951
+    static let brandGoldDeep = NSColor(calibratedRed: 0.788, green: 0.592, blue: 0.000, alpha: 1.0)   // #C99700
+
+    // Semantic status colors (Resplendent themes.scss)
+    static let statusSuccess = NSColor(calibratedRed: 0.000, green: 0.839, blue: 0.561, alpha: 1.0)   // #00D68F
+    static let statusSuccessInk = NSColor(calibratedRed: 0.000, green: 0.659, blue: 0.443, alpha: 1.0)// #00A871
+    static let statusInfo = NSColor(calibratedRed: 0.000, green: 0.584, blue: 1.000, alpha: 1.0)      // #0095FF
+    static let statusWarning = NSColor(calibratedRed: 1.000, green: 0.667, blue: 0.000, alpha: 1.0)   // #FFAA00
+    static let statusDanger = NSColor(calibratedRed: 1.000, green: 0.239, blue: 0.443, alpha: 1.0)    // #FF3D71
+
+    // Voxel Matrix screen & lifted brick colors
+    static let matrixTube = NSColor(calibratedRed: 0.016, green: 0.024, blue: 0.047, alpha: 1.0)      // #04060C
+    static let matrixIdleSilver = NSColor(calibratedRed: 0.706, green: 0.710, blue: 0.722, alpha: 1.0)// #B4B5B8
+    static let matrixSuccessLift = NSColor(calibratedRed: 0.173, green: 0.902, blue: 0.608, alpha: 1.0)// #2CE69B
+    static let matrixDangerLift = NSColor(calibratedRed: 1.000, green: 0.365, blue: 0.541, alpha: 1.0) // #FF5D8A
+
+    // Tactile chart / drawing series ($tactile-default-series)
+    static let seriesOrange = NSColor(calibratedRed: 0.949, green: 0.443, blue: 0.110, alpha: 1.0)    // #F2711C
+    static let seriesTeal = NSColor(calibratedRed: 0.055, green: 0.624, blue: 0.557, alpha: 1.0)      // #0E9F8E
+    static let seriesRose = NSColor(calibratedRed: 0.878, green: 0.271, blue: 0.482, alpha: 1.0)      // #E0457B
+    static let seriesGreen = NSColor(calibratedRed: 0.310, green: 0.604, blue: 0.114, alpha: 1.0)     // #4F9A1D
+
+    // Indigo-tinted shadow & specular bevel
+    static let shadowBase = NSColor(calibratedRed: 0.082, green: 0.082, blue: 0.173, alpha: 1.0)      // rgb(21, 21, 44)
+    static let bevelHighlight = NSColor.white.withAlphaComponent(0.92)
 
     static func resolveDrawingColor(_ name: String) -> (accent: NSColor, halo: NSColor) {
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             .replacingOccurrences(of: "-", with: "_")
             .replacingOccurrences(of: " ", with: "_")
         switch key {
-        case "", "orange", "signal", "signal_orange", "accent":
-            return (signalOrange, chassisLight)
-        case "red", "crimson", "record":
-            return (ledRecord, chassisLight)
-        case "amber", "yellow", "ochre", "gold", "caution":
-            return (ledCaution, chassisLight)
-        case "green", "live", "emerald":
-            return (ledLive, chassisLight)
-        case "charcoal", "ink", "black", "dark":
-            return (inkPrimary, chassisLight)
-        case "gray", "grey", "warm_gray", "muted":
-            return (inkMuted, chassisLight)
+        case "", "violet", "purple", "primary", "accent", "resplendent":
+            return (violet, surfaceKey)
+        case "gold", "brand_gold", "amber", "yellow", "caution":
+            return (brandGold, inkPrimary)
+        case "orange", "coral", "signal", "signal_orange":
+            return (seriesOrange, surfaceKey)
+        case "teal", "cyan", "aqua":
+            return (seriesTeal, surfaceKey)
+        case "red", "rose", "crimson", "danger", "record":
+            return (statusDanger, surfaceKey)
+        case "blue", "info":
+            return (statusInfo, surfaceKey)
+        case "green", "live", "emerald", "mint", "success":
+            return (seriesGreen, surfaceKey)
+        case "charcoal", "ink", "indigo", "black", "dark":
+            return (inkPrimary, surfaceKey)
+        case "gray", "grey", "slate", "warm_gray", "muted":
+            return (inkMuted, surfaceKey)
         case "white", "offwhite", "off_white", "chalk", "light":
-            return (chassisLight, inkPrimary)
+            return (surfaceKey, inkPrimary)
         default:
             if key.hasPrefix("#"), key.count == 7,
                let hex = UInt32(key.dropFirst(), radix: 16) {
@@ -45,18 +83,18 @@ private enum TEPalette {
                 let b = CGFloat(hex & 0xFF) / 255.0
                 let col = NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
                 let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                return (col, luma > 0.72 ? inkPrimary : chassisLight)
+                return (col, luma > 0.72 ? inkPrimary : surfaceKey)
             }
-            return (signalOrange, chassisLight)
+            return (violet, surfaceKey)
         }
     }
 }
 
-/// 60 Hz active-only flipped CoreGraphics canvas rendering Helldive's Teenage Engineering x Neumorphism HUD:
-/// - Precision matte off-white industrial pointer with International Orange core dot & crisp switch-click reticle
-/// - Machined orange viewfinder corner brackets for highlighted target regions
-/// - Spring-animated non-occluding tactile spec cards with drafting leader lines
-/// - Top-center matte off-white hardware status strip with recessed LED socket & monospace mode tag
+/// 60 Hz active-only flipped CoreGraphics canvas rendering Helldive's Resplendent Data Tactile HUD:
+/// - Standing pure-white precision pointer with indigo outline, Brand Violet core dot, and tactile key tag
+/// - Resplendent Violet viewfinder corner brackets and tactile drafting primitives
+/// - Spring-animated non-occluding standing white spec cards with Brand Gold reply badges & upright status ticks
+/// - Top-center fixed-size floating Helldive pill with recessed 5x5 3D Voxel Matrix throbber & separate fixed readout tray
 @MainActor
 public final class OverlayCanvasView: NSView {
     public override var isFlipped: Bool { true }
@@ -114,31 +152,57 @@ public final class OverlayCanvasView: NSView {
     // Optional live debug grid from NonOccludingLayoutEngine
     private var debugGrid: LayoutDebugGrid?
 
-    // Telemetry strip state
+    // Telemetry strip state + 5x5 3D Voxel "Eric Matrix" throbber physics
     private var telemetry = TelemetryState()
 
-    // 60 Hz animation timer (runs ONLY during active spring glides / click switches)
+    private enum MatrixMode: Equatable {
+        case idle
+        case thinking
+        case search
+        case write
+        case note
+        case landing
+    }
+
+    private struct ResolvedMatrixState {
+        let mode: MatrixMode
+        let liftColor: NSColor
+        let colorKey: String
+        let isStill: Bool
+        let centerLevel: CGFloat
+    }
+
+    private var matrixLevels: [CGFloat] = {
+        var arr = Array(repeating: CGFloat(0.0), count: 25)
+        arr[12] = 0.42 // Center standby voxel (2, 2) pre-lit on launch
+        return arr
+    }()
+    private var matrixClock: CFAbsoluteTime = 0
+    private var lastMatrixMode: MatrixMode = .idle
+    private var lastMatrixColorKey: String = "rdy"
+
+    // 60 Hz animation timer (runs ONLY during active spring glides, click switches, or animated matrix states)
     private var animTimer: Timer?
     private var lastTickTime: CFAbsoluteTime = 0
     private var lastDynamicDirtyRect: CGRect = .zero
 
     private var hudDirtyRect: CGRect {
-        let w = min(bounds.width, 540)
-        return CGRect(x: (bounds.width - w) * 0.5, y: 14, width: w, height: 108)
+        let w = min(bounds.width, 550)
+        return CGRect(x: (bounds.width - w) * 0.5, y: 12, width: w, height: 124)
     }
 
     private static let cardWidth: CGFloat = 316
     private static let cardPad: CGFloat = 14
-    private static let cardHeaderHeight: CGFloat = 30
+    private static let cardHeaderHeight: CGFloat = 31
 
     private static let cardTitleAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold),
-        .foregroundColor: TEPalette.inkPrimary,
+        .foregroundColor: ResplendentPalette.inkPrimary,
         .kern: 0.6,
     ]
     private static let cardBodyAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
-        .foregroundColor: TEPalette.inkPrimary.withAlphaComponent(0.90),
+        .foregroundColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.90),
     ]
 
     public override init(frame frameRect: NSRect) {
@@ -298,7 +362,14 @@ public final class OverlayCanvasView: NSView {
     public func updateTelemetry(_ state: TelemetryState) {
         telemetry = state
         guard showHUD else { return }
+        let resolved = resolveMatrixState()
+        let stateChanged = resolved.mode != lastMatrixMode || resolved.colorKey != lastMatrixColorKey
+        lastMatrixMode = resolved.mode
+        lastMatrixColorKey = resolved.colorKey
         setNeedsDisplay(hudDirtyRect)
+        if !resolved.isStill || stateChanged || !isMatrixSettled(for: resolved) {
+            ensureAnimating()
+        }
     }
 
     public func updateDebugGrid(_ grid: LayoutDebugGrid?) {
@@ -336,7 +407,7 @@ public final class OverlayCanvasView: NSView {
 
     public func triggerClickRipple(atQuartz point: CGPoint, isDryRun: Bool = false) {
         let local = toLocal(point)
-        let color = isDryRun ? TEPalette.ledCaution : TEPalette.signalOrange
+        let color = isDryRun ? ResplendentPalette.statusWarning : ResplendentPalette.violet
         ripples.append(Ripple(center: local, startTime: CFAbsoluteTimeGetCurrent(), color: color))
         ensureAnimating()
     }
@@ -499,12 +570,174 @@ public final class OverlayCanvasView: NSView {
         animTimer = timer
     }
 
+    private func resolveMatrixState() -> ResolvedMatrixState {
+        if telemetry.voiceListening {
+            return ResolvedMatrixState(
+                mode: .note,
+                liftColor: ResplendentPalette.matrixDangerLift,
+                colorKey: "rec",
+                isStill: false,
+                centerLevel: 0.42
+            )
+        }
+        let status = telemetry.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch telemetry.mode {
+        case .error:
+            return ResolvedMatrixState(
+                mode: .idle,
+                liftColor: ResplendentPalette.statusDanger,
+                colorKey: "err",
+                isStill: true,
+                centerLevel: 0.80
+            )
+        case .paused, .humanOverride, .aborted:
+            return ResolvedMatrixState(
+                mode: .idle,
+                liftColor: ResplendentPalette.statusWarning,
+                colorKey: "hld",
+                isStill: true,
+                centerLevel: 0.62
+            )
+        case .prewarming:
+            return ResolvedMatrixState(
+                mode: .search,
+                liftColor: ResplendentPalette.violetLift,
+                colorKey: "wrm",
+                isStill: false,
+                centerLevel: 0.42
+            )
+        case .thinkingFast, .thinkingDeep, .multiStep, .acting:
+            if status.contains("Waiting ") || status.contains("Watching ") {
+                return ResolvedMatrixState(
+                    mode: .search,
+                    liftColor: ResplendentPalette.violetLift,
+                    colorKey: "wait",
+                    isStill: false,
+                    centerLevel: 0.42
+                )
+            }
+            if telemetry.mode == .acting {
+                return ResolvedMatrixState(
+                    mode: .write,
+                    liftColor: ResplendentPalette.violetLift,
+                    colorKey: "act",
+                    isStill: false,
+                    centerLevel: 0.42
+                )
+            }
+            return ResolvedMatrixState(
+                mode: .thinking,
+                liftColor: ResplendentPalette.violetLift,
+                colorKey: "think",
+                isStill: false,
+                centerLevel: 0.42
+            )
+        case .idle:
+            if status.hasPrefix("✓") {
+                return ResolvedMatrixState(
+                    mode: .landing,
+                    liftColor: ResplendentPalette.brandGold,
+                    colorKey: "done",
+                    isStill: true,
+                    centerLevel: 0.42
+                )
+            }
+            if telemetry.voiceActive {
+                return ResolvedMatrixState(
+                    mode: .idle,
+                    liftColor: ResplendentPalette.matrixSuccessLift,
+                    colorKey: "mic",
+                    isStill: true,
+                    centerLevel: 0.56
+                )
+            }
+            return ResolvedMatrixState(
+                mode: .idle,
+                liftColor: ResplendentPalette.matrixIdleSilver,
+                colorKey: "rdy",
+                isStill: true,
+                centerLevel: 0.42
+            )
+        }
+    }
+
+    private static func matrixTargetLevel(
+        mode: MatrixMode,
+        col: Int,
+        row: Int,
+        t: CFAbsoluteTime,
+        centerLevel: CGFloat
+    ) -> CGFloat {
+        let middle = 2.0
+        let dx = Double(col) - middle
+        let dy = Double(row) - middle
+        let ring = max(abs(dx), abs(dy))
+
+        switch mode {
+        case .idle:
+            return ring == 0 ? centerLevel : 0.0
+        case .landing:
+            let isCheck = (col == 0 && row == 3)
+                || (col == 1 && row == 4)
+                || (col == 2 && row == 3)
+                || (col == 3 && row == 2)
+                || (col == 4 && row == 1)
+            return isCheck ? 1.0 : 0.0
+        case .search:
+            let modVal = (t * 1.4).truncatingRemainder(dividingBy: 2.0)
+            let sweepPos = 4.0 * (1.0 - abs(modVal - 1.0))
+            let dist = Double(col) - sweepPos
+            return CGFloat(exp(-(dist * dist) / 0.30))
+        case .write:
+            let cursor = Int(floor(t * 10.0)) % 30
+            let idx = row * 5 + col
+            if idx == cursor { return 1.0 }
+            return (idx < cursor && idx > cursor - 5) ? 0.5 : 0.0
+        case .note:
+            let wave = (t * 2.0).truncatingRemainder(dividingBy: 3.2)
+            let dist = ring - wave
+            return CGFloat(exp(-(dist * dist) / 0.25))
+        case .thinking:
+            let edge = 16.0
+            let along = ((t * 5.0).truncatingRemainder(dividingBy: edge) + edge).truncatingRemainder(dividingBy: edge)
+            let side = Int(floor(along / 4.0))
+            let step = along.truncatingRemainder(dividingBy: 4.0)
+            let rx: Double
+            let ry: Double
+            switch side {
+            case 0: rx = -middle + step; ry = -middle
+            case 1: rx = middle; ry = -middle + step
+            case 2: rx = middle - step; ry = middle
+            default: rx = -middle; ry = middle - step
+            }
+            let dist = hypot(dx - rx, dy - ry)
+            return CGFloat(min(1.0, 1.3 * exp(-(dist * dist) / 0.35)))
+        }
+    }
+
+    private func isMatrixSettled(for state: ResolvedMatrixState) -> Bool {
+        for i in 0..<25 {
+            let goal = Self.matrixTargetLevel(
+                mode: state.mode,
+                col: i % 5,
+                row: i / 5,
+                t: matrixClock,
+                centerLevel: state.centerLevel
+            )
+            if abs(goal - matrixLevels[i]) >= 0.002 {
+                return false
+            }
+        }
+        return true
+    }
+
     private func stepAnimation() {
         let now = CFAbsoluteTimeGetCurrent()
         let dt = CGFloat(min(max(now - lastTickTime, 1.0 / 240.0), 1.0 / 24.0))
         lastTickTime = now
 
         var stillNeedsAnim = false
+        var cursorOrRippleMoved = false
 
         // 1. AI Cursor spring
         let stiffness: CGFloat = 460.0
@@ -518,6 +751,7 @@ public final class OverlayCanvasView: NSView {
 
         if dx * dx + dy * dy > 0.25 || cursorVelocity.x * cursorVelocity.x + cursorVelocity.y * cursorVelocity.y > 1.0 {
             stillNeedsAnim = true
+            cursorOrRippleMoved = true
             if let last = trailPoints.last {
                 if hypot(cursorPos.x - last.point.x, cursorPos.y - last.point.y) >= 14.0 {
                     trailPoints.append((cursorPos, now))
@@ -530,23 +764,30 @@ public final class OverlayCanvasView: NSView {
             cursorVelocity = .zero
         }
 
+        let hadTrail = !trailPoints.isEmpty
         trailPoints.removeAll { now - $0.time > 0.13 }
         if trailPoints.count > 4 {
             trailPoints.removeFirst(trailPoints.count - 4)
         }
-        if !trailPoints.isEmpty { stillNeedsAnim = true }
+        if !trailPoints.isEmpty || hadTrail {
+            if !trailPoints.isEmpty { stillNeedsAnim = true }
+            cursorOrRippleMoved = true
+        }
 
         let targetAlpha: CGFloat = cursorVisible ? 1.0 : 0.0
         if abs(targetAlpha - cursorAlpha) > 0.01 {
             cursorAlpha += (targetAlpha - cursorAlpha) * min(1.0, dt * 15.0)
             stillNeedsAnim = true
-        } else {
+            cursorOrRippleMoved = true
+        } else if cursorAlpha != targetAlpha {
             cursorAlpha = targetAlpha
+            cursorOrRippleMoved = true
         }
 
         // 2. Callout cards spring-retreat physics
         let cardStiff: CGFloat = 280.0
         let cardDamp: CGFloat = 28.0
+        var cardsAnimating = false
         for i in cards.indices {
             let cdx = cards[i].targetOrigin.x - cards[i].currentOrigin.x
             let cdy = cards[i].targetOrigin.y - cards[i].currentOrigin.y
@@ -557,6 +798,7 @@ public final class OverlayCanvasView: NSView {
 
             if cdx * cdx + cdy * cdy > 0.5 || cards[i].velocity.x * cards[i].velocity.x + cards[i].velocity.y * cards[i].velocity.y > 1.5 {
                 stillNeedsAnim = true
+                cardsAnimating = true
             } else {
                 cards[i].currentOrigin = cards[i].targetOrigin
                 cards[i].velocity = .zero
@@ -566,18 +808,24 @@ public final class OverlayCanvasView: NSView {
             if abs(ad) > 0.01 {
                 cards[i].alpha += ad * min(1.0, dt * 11.0)
                 stillNeedsAnim = true
+                cardsAnimating = true
             } else {
                 cards[i].alpha = cards[i].targetAlpha
             }
 
             if cards[i].annotation.isThinkingPlaceholder {
                 stillNeedsAnim = true
+                cardsAnimating = true
             }
         }
 
         // 3. Click shutter rings
+        let hadRipples = !ripples.isEmpty
         ripples.removeAll { now - $0.startTime > 0.32 }
-        if !ripples.isEmpty { stillNeedsAnim = true }
+        if !ripples.isEmpty || hadRipples {
+            if !ripples.isEmpty { stillNeedsAnim = true }
+            cursorOrRippleMoved = true
+        }
 
         // 4. Programmatic drawings draw-in and smooth fade-out lifecycle
         var drawingsAnimating = false
@@ -611,25 +859,69 @@ public final class OverlayCanvasView: NSView {
             }
         }
 
+        // 5. Resplendent 5x5 3D Voxel Matrix throbber physics (zero CPU when settled on STILL patterns)
+        var hudMatrixAnimating = false
+        if showHUD {
+            let mState = resolveMatrixState()
+            if !mState.isStill {
+                matrixClock += Double(dt)
+            }
+            let climb = CGFloat(1.0 - exp(-18.0 * Double(dt)))
+            let sinkRate: Double = (mState.mode == .thinking || mState.mode == .search) ? 4.5 : 6.0
+            let sink = CGFloat(exp(-sinkRate * Double(dt)))
+            var allSettled = true
+            var anyLevelChanged = false
+            for i in 0..<25 {
+                let goal = Self.matrixTargetLevel(
+                    mode: mState.mode,
+                    col: i % 5,
+                    row: i / 5,
+                    t: matrixClock,
+                    centerLevel: mState.centerLevel
+                )
+                let was = matrixLevels[i]
+                let next = goal > was ? was + (goal - was) * climb : max(goal, was * sink)
+                let arrived = abs(goal - next) < 0.002
+                let finalVal = arrived ? goal : next
+                if abs(finalVal - was) > 0.0001 {
+                    anyLevelChanged = true
+                }
+                matrixLevels[i] = finalVal
+                if !arrived { allSettled = false }
+            }
+            if !mState.isStill || !allSettled {
+                stillNeedsAnim = true
+                hudMatrixAnimating = true
+            } else if anyLevelChanged {
+                hudMatrixAnimating = true
+            }
+        }
+
         if highlightRect != nil && now > highlightExpiry {
             let expired = highlightRect!
             highlightRect = nil
             setNeedsDisplay(expired.insetBy(dx: -28, dy: -28))
         }
 
-        if !cards.isEmpty || showDebugMask || drawingsAnimating {
+        // Tight dirty-rect invalidation so animating the 24x24 HUD matrix never repaints a full 6K screen
+        if cardsAnimating || showDebugMask || drawingsAnimating {
             needsDisplay = true
         } else {
-            var dirty = CGRect(x: cursorPos.x - 80, y: cursorPos.y - 50, width: 320, height: 120)
-            for tp in trailPoints {
-                dirty = dirty.union(CGRect(x: tp.point.x - 12, y: tp.point.y - 12, width: 24, height: 24))
+            if cursorOrRippleMoved {
+                var dirty = CGRect(x: cursorPos.x - 80, y: cursorPos.y - 50, width: 320, height: 120)
+                for tp in trailPoints {
+                    dirty = dirty.union(CGRect(x: tp.point.x - 12, y: tp.point.y - 12, width: 24, height: 24))
+                }
+                for rp in ripples {
+                    dirty = dirty.union(CGRect(x: rp.center.x - 46, y: rp.center.y - 46, width: 92, height: 92))
+                }
+                let combined = lastDynamicDirtyRect.isEmpty ? dirty : dirty.union(lastDynamicDirtyRect)
+                lastDynamicDirtyRect = dirty
+                setNeedsDisplay(combined.intersection(bounds))
             }
-            for rp in ripples {
-                dirty = dirty.union(CGRect(x: rp.center.x - 46, y: rp.center.y - 46, width: 92, height: 92))
+            if hudMatrixAnimating {
+                setNeedsDisplay(hudDirtyRect.intersection(bounds))
             }
-            let combined = lastDynamicDirtyRect.isEmpty ? dirty : dirty.union(lastDynamicDirtyRect)
-            lastDynamicDirtyRect = dirty
-            setNeedsDisplay(combined.intersection(bounds))
         }
 
         if !stillNeedsAnim {
@@ -708,18 +1000,18 @@ public final class OverlayCanvasView: NSView {
                 let rect = CGRect(x: CGFloat(c) * cellW, y: CGFloat(r) * cellH, width: cellW, height: cellH)
                 let color: NSColor
                 if h > 0.65 {
-                    color = TEPalette.signalOrange.withAlphaComponent(CGFloat(min(0.24, h * 0.26)))
+                    color = ResplendentPalette.violet.withAlphaComponent(CGFloat(min(0.24, h * 0.26)))
                 } else if h > 0.22 {
-                    color = TEPalette.ledCaution.withAlphaComponent(CGFloat(h * 0.20))
+                    color = ResplendentPalette.statusWarning.withAlphaComponent(CGFloat(h * 0.20))
                 } else {
-                    color = TEPalette.ledLive.withAlphaComponent(CGFloat(h * 0.16))
+                    color = ResplendentPalette.statusSuccess.withAlphaComponent(CGFloat(h * 0.16))
                 }
                 ctx.setFillColor(color.cgColor)
                 ctx.fill(rect)
             }
         }
 
-        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.28).cgColor)
+        ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.28).cgColor)
         ctx.setLineWidth(1.0)
         for qRect in dg.ocrRects {
             let lr = CGRect(
@@ -738,7 +1030,7 @@ public final class OverlayCanvasView: NSView {
                 width: rz.width,
                 height: rz.height
             )
-            ctx.setStrokeColor(TEPalette.signalOrange.withAlphaComponent(0.80).cgColor)
+            ctx.setStrokeColor(ResplendentPalette.violet.withAlphaComponent(0.80).cgColor)
             ctx.setLineWidth(1.5)
             ctx.setLineDash(phase: 0, lengths: [5, 4])
             ctx.stroke(lr)
@@ -746,7 +1038,7 @@ public final class OverlayCanvasView: NSView {
 
         let mc = toLocal(dg.mouseBubbleCenter)
         let mr = dg.mouseBubbleRadius
-        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.55).cgColor)
+        ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.55).cgColor)
         ctx.setLineWidth(1.25)
         ctx.setLineDash(phase: 0, lengths: [4, 4])
         ctx.strokeEllipse(in: CGRect(x: mc.x - mr, y: mc.y - mr, width: mr * 2, height: mr * 2))
@@ -794,10 +1086,10 @@ public final class OverlayCanvasView: NSView {
         guard let rect = highlightRect else { return }
         let remaining = max(0, highlightExpiry - now)
         let alpha = CGFloat(min(1.0, remaining * 2.5))
-        drawViewfinderBrackets(around: rect, color: TEPalette.signalOrange, alpha: alpha, in: ctx)
+        drawViewfinderBrackets(around: rect, color: ResplendentPalette.violet, alpha: alpha, in: ctx)
     }
 
-    // MARK: - Programmatic Screen Drawing Primitives (Teenage Engineering Drafting Style)
+    // MARK: - Programmatic Screen Drawing Primitives (Resplendent Tactile Drafting Style)
 
     private func toLocalRect(_ quartzRect: CGRect) -> CGRect {
         CGRect(
@@ -828,7 +1120,7 @@ public final class OverlayCanvasView: NSView {
             let alpha = enterAlpha * fadeAlpha
             guard alpha > 0.01 else { continue }
 
-            let (accent, halo) = TEPalette.resolveDrawingColor(d.colorName)
+            let (accent, halo) = ResplendentPalette.resolveDrawingColor(d.colorName)
             let lineW = max(1.2, min(d.strokeWidth, 14.0))
 
             switch d.kind {
@@ -1086,11 +1378,11 @@ public final class OverlayCanvasView: NSView {
         ctx.setFillColor(accent.withAlphaComponent(0.98 * alpha).cgColor)
         ctx.fillPath()
 
-        // Machined origin anchor pin at tail (matching TE spec card pins)
+        // Machined origin anchor pin at tail (matching Resplendent spec card pins)
         let pinOuter = CGRect(x: startPt.x - 4.4, y: startPt.y - 4.4, width: 8.8, height: 8.8)
-        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.96 * alpha).cgColor)
+        ctx.setFillColor(ResplendentPalette.surfaceKey.withAlphaComponent(0.98 * alpha).cgColor)
         ctx.fillEllipse(in: pinOuter)
-        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.72 * alpha).cgColor)
+        ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.76 * alpha).cgColor)
         ctx.setLineWidth(1.15)
         ctx.strokeEllipse(in: pinOuter)
         ctx.setFillColor(accent.withAlphaComponent(0.98 * alpha).cgColor)
@@ -1211,14 +1503,14 @@ public final class OverlayCanvasView: NSView {
             ctx.setLineDash(phase: 0, lengths: [max(6, lineW * 2.6), max(4, lineW * 1.9)])
         }
 
-        // Crisp matte under-halo with soft physical shadow (readable on both light and dark apps)
+        // Crisp matte under-halo with soft indigo physical shadow (readable on both light and dark apps)
         ctx.setShadow(
             offset: CGSize(width: 0, height: -1.5),
             blur: 3.5,
-            color: NSColor(calibratedRed: 0.08, green: 0.08, blue: 0.07, alpha: 0.16 * alpha).cgColor
+            color: ResplendentPalette.shadowBase.withAlphaComponent(0.18 * alpha).cgColor
         )
         ctx.addPath(path)
-        ctx.setStrokeColor(halo.withAlphaComponent(0.72 * alpha).cgColor)
+        ctx.setStrokeColor(halo.withAlphaComponent(0.76 * alpha).cgColor)
         ctx.setLineWidth(lineW + 2.5)
         ctx.strokePath()
 
@@ -1231,24 +1523,24 @@ public final class OverlayCanvasView: NSView {
         ctx.restoreGState()
     }
 
-    /// Compact Teenage Engineering machined monospace pill tag attached cleanly beside a drawn primitive.
+    /// Compact Resplendent tactile standing micro-key pill tag attached cleanly beside a drawn primitive.
     private func drawDrawingLabel(_ text: String, aboveRect rect: CGRect, accent: NSColor, alpha: CGFloat, in ctx: CGContext) {
         let clean = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(34)).uppercased()
         guard !clean.isEmpty else { return }
 
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold),
-            .foregroundColor: TEPalette.inkPrimary.withAlphaComponent(0.94 * alpha),
+            .foregroundColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.94 * alpha),
             .kern: 0.45,
         ]
         let nsStr = clean as NSString
         let sz = nsStr.size(withAttributes: attrs)
-        let tagW = sz.width + 22.0
+        let tagW = sz.width + 21.0
         let tagH = sz.height + 7.5
 
         var tagX = min(max(rect.midX - tagW * 0.5, 16.0), max(16.0, bounds.width - tagW - 16.0))
-        var tagY = rect.minY - tagH - 8.0
-        if tagY < 108.0 {
+        var tagY = rect.minY - tagH - 9.0
+        if tagY < 118.0 {
             tagY = min(rect.maxY + 8.0, bounds.height - tagH - 16.0)
         }
         if tagX + tagW > bounds.width - 12.0 {
@@ -1256,35 +1548,32 @@ public final class OverlayCanvasView: NSView {
         }
 
         let tagRect = CGRect(x: tagX, y: tagY, width: tagW, height: tagH)
-        let tagPath = CGPath(roundedRect: tagRect, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
-
         ctx.saveGState()
-        ctx.setShadow(
-            offset: CGSize(width: 0, height: -2.5),
-            blur: 8.0,
-            color: TEPalette.dropShadow.withAlphaComponent(0.24 * alpha).cgColor
+        drawStandingKeyRect(
+            tagRect,
+            radius: 5.5,
+            faceColor: ResplendentPalette.surfaceKey,
+            wallColor: ResplendentPalette.keyWallNeutral,
+            wallHeight: 1.5,
+            borderColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.14),
+            alpha: alpha,
+            shadowBlur: 7.0,
+            in: ctx
         )
-        ctx.addPath(tagPath)
-        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.97 * alpha).cgColor)
-        ctx.fillPath()
 
-        ctx.setShadow(offset: .zero, blur: 0, color: nil)
-        let bevelPath = CGPath(roundedRect: tagRect.insetBy(dx: 0.75, dy: 0.75), cornerWidth: 4.8, cornerHeight: 4.8, transform: nil)
-        ctx.addPath(bevelPath)
-        ctx.setStrokeColor(TEPalette.bevelHighlight.withAlphaComponent(0.80 * alpha).cgColor)
-        ctx.setLineWidth(0.9)
-        ctx.strokePath()
+        // Resplendent upright 3x9 status tick
+        drawUprightStatusTick(
+            at: CGPoint(x: tagRect.minX + 6.5, y: tagRect.midY - 4.5),
+            width: 3.0,
+            height: 9.0,
+            color: accent,
+            isWorking: false,
+            phase: 0,
+            alpha: alpha,
+            in: ctx
+        )
 
-        ctx.addPath(tagPath)
-        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.16 * alpha).cgColor)
-        ctx.setLineWidth(1.0)
-        ctx.strokePath()
-
-        let pipRect = CGRect(x: tagRect.minX + 6.5, y: tagRect.midY - 2.25, width: 4.5, height: 4.5)
-        ctx.setFillColor(accent.withAlphaComponent(0.96 * alpha).cgColor)
-        ctx.fillEllipse(in: pipRect)
-
-        nsStr.draw(at: CGPoint(x: tagRect.minX + 14.5, y: tagRect.minY + 3.4), withAttributes: attrs)
+        nsStr.draw(at: CGPoint(x: tagRect.minX + 13.5, y: tagRect.minY + 3.4), withAttributes: attrs)
         ctx.restoreGState()
     }
 
@@ -1396,19 +1685,19 @@ public final class OverlayCanvasView: NSView {
         }
     }
 
-    /// Clean Teenage Engineering precision pointer: matte off-white sculpted arrow, crisp charcoal outline,
-    /// tiny International Orange core dot, soft physical shadow, and compact machined monospace action tag.
+    /// Resplendent Data tactile pointer: standing pure-white sculpted arrow, deep indigo ink outline,
+    /// Brand Violet core dot, indigo shadow, and standing tactile micro-key action tag.
     private func drawCursorAndTrail(in ctx: CGContext, now: CFAbsoluteTime) {
         guard cursorAlpha > 0.01 else { return }
         ctx.saveGState()
 
-        // Subtle physical dot breadcrumbs while gliding (replaces blurred cyan sci-fi ribbon)
+        // Crisp violet dot breadcrumbs while gliding
         for tp in trailPoints {
             let age = CGFloat(now - tp.time) / 0.13
             guard age >= 0, age <= 1 else { continue }
-            let a = (1.0 - age) * 0.42 * cursorAlpha
+            let a = (1.0 - age) * 0.44 * cursorAlpha
             let r = max(1.1, 2.4 * (1.0 - age * 0.6))
-            ctx.setFillColor(TEPalette.signalOrange.withAlphaComponent(a).cgColor)
+            ctx.setFillColor(ResplendentPalette.violet.withAlphaComponent(a).cgColor)
             ctx.fillEllipse(in: CGRect(x: tp.point.x - r, y: tp.point.y - r, width: r * 2, height: r * 2))
         }
 
@@ -1425,84 +1714,80 @@ public final class OverlayCanvasView: NSView {
         arrow.addLine(to: CGPoint(x: 14.6, y: 13.4))
         arrow.closeSubpath()
 
-        // Grounded soft physical shadow (never neon glow)
+        // Grounded indigo physical shadow
         ctx.setShadow(
             offset: CGSize(width: 0, height: -2.5),
             blur: 5.5,
-            color: NSColor(calibratedRed: 0.08, green: 0.08, blue: 0.07, alpha: 0.28 * cursorAlpha).cgColor
+            color: ResplendentPalette.shadowBase.withAlphaComponent(0.28 * cursorAlpha).cgColor
         )
         ctx.addPath(arrow)
-        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.99 * cursorAlpha).cgColor)
+        ctx.setFillColor(ResplendentPalette.surfaceKey.withAlphaComponent(0.99 * cursorAlpha).cgColor)
         ctx.fillPath()
 
-        // Sharp machined charcoal outline
+        // Sharp deep-indigo outline
         ctx.setShadow(offset: .zero, blur: 0, color: nil)
         ctx.addPath(arrow)
-        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.92 * cursorAlpha).cgColor)
+        ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.94 * cursorAlpha).cgColor)
         ctx.setLineWidth(1.45)
         ctx.setLineJoin(.round)
         ctx.strokePath()
 
-        // Signature Teenage Engineering recessed orange precision core dot on pointer body
+        // Brand Violet precision core dot on pointer body
         let dotRect = CGRect(x: 3.1, y: 8.6, width: 3.8, height: 3.8)
-        ctx.setFillColor(TEPalette.signalOrange.withAlphaComponent(0.98 * cursorAlpha).cgColor)
+        ctx.setFillColor(ResplendentPalette.violet.withAlphaComponent(0.98 * cursorAlpha).cgColor)
         ctx.fillEllipse(in: dotRect)
 
-        // Compact machined neumorphic action tag
+        // Compact standing tactile micro-key action tag
         if !cursorBadgeText.isEmpty {
             let cleanLabel = String(cursorBadgeText.prefix(24)).uppercased()
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold),
-                .foregroundColor: TEPalette.inkPrimary.withAlphaComponent(0.92 * cursorAlpha),
+                .foregroundColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.94 * cursorAlpha),
                 .kern: 0.4,
             ]
             let nsStr = cleanLabel as NSString
             let sz = nsStr.size(withAttributes: attrs)
-            let tagRect = CGRect(x: 17, y: 17, width: sz.width + 22, height: sz.height + 7)
-            let tagPath = CGPath(roundedRect: tagRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+            let tagRect = CGRect(x: 17, y: 17, width: sz.width + 21, height: sz.height + 7)
 
-            ctx.setShadow(
-                offset: CGSize(width: 0, height: -2.5),
-                blur: 8,
-                color: TEPalette.dropShadow.withAlphaComponent(0.22 * cursorAlpha).cgColor
+            drawStandingKeyRect(
+                tagRect,
+                radius: 5.5,
+                faceColor: ResplendentPalette.surfaceKey,
+                wallColor: ResplendentPalette.keyWallNeutral,
+                wallHeight: 1.5,
+                borderColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.14),
+                alpha: cursorAlpha,
+                shadowBlur: 7.5,
+                in: ctx
             )
-            ctx.addPath(tagPath)
-            ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.97 * cursorAlpha).cgColor)
-            ctx.fillPath()
 
-            ctx.setShadow(offset: .zero, blur: 0, color: nil)
-            // Subtle top bevel highlight
-            let innerPath = CGPath(roundedRect: tagRect.insetBy(dx: 0.75, dy: 0.75), cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
-            ctx.addPath(innerPath)
-            ctx.setStrokeColor(TEPalette.bevelHighlight.withAlphaComponent(0.75 * cursorAlpha).cgColor)
-            ctx.setLineWidth(0.9)
-            ctx.strokePath()
+            // Upright 3x9 Brand Violet status tick
+            drawUprightStatusTick(
+                at: CGPoint(x: tagRect.minX + 6.5, y: tagRect.midY - 4.5),
+                width: 3.0,
+                height: 9.0,
+                color: ResplendentPalette.violet,
+                isWorking: false,
+                phase: 0,
+                alpha: cursorAlpha,
+                in: ctx
+            )
 
-            // Crisp hairline border
-            ctx.addPath(tagPath)
-            ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.16 * cursorAlpha).cgColor)
-            ctx.setLineWidth(1.0)
-            ctx.strokePath()
-
-            // Tiny orange LED pip
-            let pipRect = CGRect(x: tagRect.minX + 6.5, y: tagRect.midY - 2.25, width: 4.5, height: 4.5)
-            ctx.setFillColor(TEPalette.signalOrange.withAlphaComponent(0.95 * cursorAlpha).cgColor)
-            ctx.fillEllipse(in: pipRect)
-
-            nsStr.draw(at: CGPoint(x: tagRect.minX + 14.5, y: tagRect.minY + 3.2), withAttributes: attrs)
+            nsStr.draw(at: CGPoint(x: tagRect.minX + 13.5, y: tagRect.minY + 3.2), withAttributes: attrs)
         }
 
         ctx.restoreGState()
     }
 
-    /// Tactile off-white industrial spec cards with orange/charcoal header badge, speaker-grille dots,
-    /// and drafting-style technical leader lines.
+    /// Standing white Resplendent tactile spec cards with physical 2.5 pt walls, Brand Gold reply badges,
+    /// Brand Violet numbered badges, upright 3x12 status ticks, engraved seams, and drafting leader lines.
     private func drawCards(in ctx: CGContext, now: CFAbsoluteTime) {
         for (idx, card) in cards.enumerated() {
             guard card.alpha > 0.02 else { continue }
             let item = card.annotation
             let anchor = toLocal(item.anchorQuartzPoint)
             let cardRect = CGRect(origin: card.currentOrigin, size: card.size)
+            let isReplyCard = item.tag == "reply"
 
             ctx.saveGState()
 
@@ -1515,7 +1800,12 @@ public final class OverlayCanvasView: NSView {
                     width: qRect.width,
                     height: qRect.height
                 )
-                drawViewfinderBrackets(around: localRect, color: TEPalette.signalOrange, alpha: card.alpha, in: ctx)
+                drawViewfinderBrackets(
+                    around: localRect,
+                    color: isReplyCard ? ResplendentPalette.brandGoldDeep : ResplendentPalette.violet,
+                    alpha: card.alpha,
+                    in: ctx
+                )
                 let padded = localRect.insetBy(dx: -4, dy: -4)
                 tetherTarget = CGPoint(
                     x: min(max(cardRect.midX, padded.minX), padded.maxX),
@@ -1545,81 +1835,79 @@ public final class OverlayCanvasView: NSView {
                 c2 = CGPoint(x: attachPt.x, y: midY)
             }
 
-            // Drafting-style technical leader line (subtle white halo underneath for legibility on dark apps)
-            ctx.setStrokeColor(TEPalette.chassisLight.withAlphaComponent(0.75 * card.alpha).cgColor)
+            // Drafting-style technical leader line (white halo underneath for crisp legibility on dark apps)
+            ctx.setStrokeColor(ResplendentPalette.surfaceKey.withAlphaComponent(0.78 * card.alpha).cgColor)
             ctx.setLineWidth(3.0)
             ctx.beginPath()
             ctx.move(to: tetherTarget)
             ctx.addCurve(to: attachPt, control1: c1, control2: c2)
             ctx.strokePath()
 
-            ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.55 * card.alpha).cgColor)
+            ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.55 * card.alpha).cgColor)
             ctx.setLineWidth(1.25)
             ctx.beginPath()
             ctx.move(to: tetherTarget)
             ctx.addCurve(to: attachPt, control1: c1, control2: c2)
             ctx.strokePath()
 
-            // Machined target pin at anchor (off-white bezel + charcoal rim + orange center dot)
+            // Machined target pin at anchor (white bezel + indigo rim + violet/gold core dot)
             let pinOuter = CGRect(x: tetherTarget.x - 5.5, y: tetherTarget.y - 5.5, width: 11, height: 11)
-            ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.98 * card.alpha).cgColor)
+            ctx.setFillColor(ResplendentPalette.surfaceKey.withAlphaComponent(0.98 * card.alpha).cgColor)
             ctx.fillEllipse(in: pinOuter)
-            ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.78 * card.alpha).cgColor)
+            ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.80 * card.alpha).cgColor)
             ctx.setLineWidth(1.3)
             ctx.strokeEllipse(in: pinOuter)
 
             let pinCore = CGRect(x: tetherTarget.x - 2.25, y: tetherTarget.y - 2.25, width: 4.5, height: 4.5)
-            ctx.setFillColor(TEPalette.signalOrange.withAlphaComponent(0.98 * card.alpha).cgColor)
+            let pinAccent = isReplyCard ? ResplendentPalette.brandGold : ResplendentPalette.violet
+            ctx.setFillColor(pinAccent.withAlphaComponent(0.98 * card.alpha).cgColor)
             ctx.fillEllipse(in: pinCore)
 
-            // Tactile matte off-white card chassis
-            let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
-            ctx.setShadow(
-                offset: CGSize(width: 0, height: -5),
-                blur: 16,
-                color: TEPalette.dropShadow.withAlphaComponent(0.24 * card.alpha).cgColor
-            )
-            ctx.addPath(cardPath)
-            ctx.setFillColor(TEPalette.chassisCard.withAlphaComponent(0.98 * card.alpha).cgColor)
-            ctx.fillPath()
-
-            // Top-left neumorphic light bevel
-            ctx.setShadow(offset: .zero, blur: 0, color: nil)
-            let bevelPath = CGPath(roundedRect: cardRect.insetBy(dx: 0.85, dy: 0.85), cornerWidth: 9.2, cornerHeight: 9.2, transform: nil)
-            ctx.addPath(bevelPath)
-            ctx.setStrokeColor(TEPalette.bevelHighlight.withAlphaComponent(0.85 * card.alpha).cgColor)
-            ctx.setLineWidth(1.0)
-            ctx.strokePath()
-
-            // Outer machined hairline border
-            let borderColor: NSColor
+            // Standing pure-white Resplendent tactile card with physical bottom wall
+            let cardBorderColor: NSColor
             if card.isRetreating {
-                borderColor = TEPalette.ledCaution.withAlphaComponent(0.75 * card.alpha)
+                cardBorderColor = ResplendentPalette.statusWarning.withAlphaComponent(0.75)
             } else if item.isThinkingPlaceholder {
                 let pulse = CGFloat(0.45 + 0.45 * sin(now * 5.0))
-                borderColor = TEPalette.signalOrange.withAlphaComponent(pulse * card.alpha)
+                cardBorderColor = ResplendentPalette.violet.withAlphaComponent(pulse)
             } else {
-                borderColor = TEPalette.inkPrimary.withAlphaComponent(0.15 * card.alpha)
+                cardBorderColor = ResplendentPalette.inkPrimary.withAlphaComponent(0.14)
             }
-            ctx.addPath(cardPath)
-            ctx.setStrokeColor(borderColor.cgColor)
-            ctx.setLineWidth(1.05)
-            ctx.strokePath()
 
-            // Header band: index badge + uppercase monospace title + 3-dot grille
+            drawStandingKeyRect(
+                cardRect,
+                radius: 10.5,
+                faceColor: ResplendentPalette.surfaceCard,
+                wallColor: ResplendentPalette.keyWallNeutral,
+                wallHeight: 2.5,
+                borderColor: cardBorderColor,
+                alpha: card.alpha,
+                shadowBlur: 15.0,
+                in: ctx
+            )
+
+            // Header band: Resplendent Gold "HD" reply key badge OR Violet numbered badge + title + upright status tick
             let pad = Self.cardPad
-            let headerMidY = cardRect.minY + card.headerHeight * 0.5 + 1.0
-            let badgeCode = item.tag == "reply" ? "HD" : String(format: "%02d", idx + 1)
-            let badgeBg = (item.tag == "reply" || item.isThinkingPlaceholder) ? TEPalette.signalOrange : TEPalette.inkPrimary
-            let badgeRect = CGRect(x: cardRect.minX + pad, y: headerMidY - 7.5, width: 24, height: 15)
-            let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+            let headerMidY = cardRect.minY + card.headerHeight * 0.5 + 0.5
+            let badgeCode = isReplyCard ? "HD" : String(format: "%02d", idx + 1)
+            let badgeFace = isReplyCard ? ResplendentPalette.brandGold : ResplendentPalette.violet
+            let badgeWall = isReplyCard ? ResplendentPalette.brandGoldDeep : ResplendentPalette.violetWall
+            let badgeInk = isReplyCard ? ResplendentPalette.inkPrimary : NSColor.white
+
+            let badgeRect = CGRect(x: cardRect.minX + pad, y: headerMidY - 8.0, width: 25, height: 15.5)
+            let badgeWallPath = CGPath(roundedRect: badgeRect.offsetBy(dx: 0, dy: 1.2), cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+            ctx.addPath(badgeWallPath)
+            ctx.setFillColor(badgeWall.withAlphaComponent(0.95 * card.alpha).cgColor)
+            ctx.fillPath()
+
+            let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
             ctx.addPath(badgePath)
-            ctx.setFillColor(badgeBg.withAlphaComponent(0.95 * card.alpha).cgColor)
+            ctx.setFillColor(badgeFace.withAlphaComponent(0.98 * card.alpha).cgColor)
             ctx.fillPath()
 
             let badgeAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedSystemFont(ofSize: 8.8, weight: .bold),
-                .foregroundColor: NSColor.white.withAlphaComponent(card.alpha),
+                .foregroundColor: badgeInk.withAlphaComponent(card.alpha),
                 .kern: 0.4,
             ]
             let badgeStr = badgeCode as NSString
@@ -1631,36 +1919,56 @@ public final class OverlayCanvasView: NSView {
 
             // Uppercase monospace title
             var tAttrs = Self.cardTitleAttrs
-            tAttrs[.foregroundColor] = TEPalette.inkPrimary.withAlphaComponent(card.alpha)
+            tAttrs[.foregroundColor] = ResplendentPalette.inkPrimary.withAlphaComponent(card.alpha)
             let upperTitle = item.title.uppercased() as NSString
-            let titleX = badgeRect.maxX + 8
-            let titleW = max(40, cardRect.maxX - titleX - 34)
+            let titleX = badgeRect.maxX + 8.5
+            let titleW = max(40, cardRect.maxX - titleX - 24)
             upperTitle.draw(
                 in: CGRect(x: titleX, y: headerMidY - 6.8, width: titleW, height: 15),
                 withAttributes: tAttrs
             )
 
-            // 3 tiny speaker-grille dots on top-right of header
-            ctx.setFillColor(TEPalette.inkPrimary.withAlphaComponent(0.22 * card.alpha).cgColor)
-            for d in 0..<3 {
-                let gx = cardRect.maxX - pad - CGFloat(d) * 5.0 - 2.0
-                ctx.fillEllipse(in: CGRect(x: gx, y: headerMidY - 1.1, width: 2.2, height: 2.2))
+            // Resplendent upright 3x12 status tick on header right
+            let tickColor: NSColor
+            if card.isRetreating {
+                tickColor = ResplendentPalette.statusWarning
+            } else if isReplyCard {
+                tickColor = ResplendentPalette.brandGold
+            } else {
+                tickColor = ResplendentPalette.violet
             }
+            drawUprightStatusTick(
+                at: CGPoint(x: cardRect.maxX - pad - 3.0, y: headerMidY - 6.0),
+                width: 3.0,
+                height: 12.0,
+                color: tickColor,
+                isWorking: item.isThinkingPlaceholder,
+                phase: CGFloat(now),
+                alpha: card.alpha,
+                in: ctx
+            )
 
-            // Machined horizontal divider groove under header
+            // Engraved horizontal seam under header (indigo groove + white lit lip)
             let divY = cardRect.minY + card.headerHeight + 2.0
-            ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.10 * card.alpha).cgColor)
-            ctx.setLineWidth(0.75)
+            ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.12 * card.alpha).cgColor)
+            ctx.setLineWidth(0.85)
             ctx.beginPath()
             ctx.move(to: CGPoint(x: cardRect.minX + pad, y: divY))
             ctx.addLine(to: CGPoint(x: cardRect.maxX - pad, y: divY))
             ctx.strokePath()
 
-            // Crisp dark charcoal body text
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85 * card.alpha).cgColor)
+            ctx.setLineWidth(0.85)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: cardRect.minX + pad, y: divY + 0.9))
+            ctx.addLine(to: CGPoint(x: cardRect.maxX - pad, y: divY + 0.9))
+            ctx.strokePath()
+
+            // Crisp deep-indigo body text
             var bAttrs = Self.cardBodyAttrs
-            bAttrs[.foregroundColor] = TEPalette.inkPrimary.withAlphaComponent(0.90 * card.alpha)
+            bAttrs[.foregroundColor] = ResplendentPalette.inkPrimary.withAlphaComponent(0.92 * card.alpha)
             (item.body as NSString).draw(
-                in: CGRect(x: cardRect.minX + pad, y: divY + 8, width: cardRect.width - pad * 2, height: card.bodyHeight + 4),
+                in: CGRect(x: cardRect.minX + pad, y: divY + 8.5, width: cardRect.width - pad * 2, height: card.bodyHeight + 4),
                 withAttributes: bAttrs
             )
 
@@ -1668,150 +1976,170 @@ public final class OverlayCanvasView: NSView {
         }
     }
 
-    /// Fixed-size floating Helldive hardware pill at top-center (constant 172x30 pt, never resizes)
-    /// paired with a separate fixed-width (460x30 pt) content readout tray directly underneath for
-    /// thoughts, status, countdown timers, and live voice transcription.
+    /// Fixed-size floating Resplendent Helldive tactile pill at top-center (constant 166x36 pt, never resizes)
+    /// housing the recessed 5x5 3D Voxel "Eric Matrix" throbber, engraved HELLDIVE mark, 3-char mode code,
+    /// and upright 3x12 status tick, paired with a separate fixed-width (468x32 pt) readout tray underneath.
     private func drawTelemetryPill(in ctx: CGContext) {
         let isVoiceSpeakingNow = telemetry.voiceListening
+        let rawStatus = telemetry.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matrixState = resolveMatrixState()
+        let isDoneStatus = !isVoiceSpeakingNow && telemetry.mode == .idle && rawStatus.hasPrefix("✓")
+        let isWaitingStatus = !isVoiceSpeakingNow && (rawStatus.contains("Waiting ") || rawStatus.contains("Watching "))
+
         let isActiveWork: Bool
-        let ledColor: NSColor
+        let tickColor: NSColor
+        let modeTextColor: NSColor
         let modeCode: String
 
         if isVoiceSpeakingNow {
-            ledColor = TEPalette.ledRecord
+            tickColor = ResplendentPalette.statusDanger
+            modeTextColor = ResplendentPalette.statusDanger
             modeCode = "REC"
             isActiveWork = true
         } else {
             switch telemetry.mode {
             case .idle:
-                ledColor = telemetry.voiceActive ? TEPalette.ledLive : TEPalette.ledLive.withAlphaComponent(0.85)
-                modeCode = telemetry.voiceActive ? "MIC" : "RDY"
+                if isDoneStatus {
+                    tickColor = ResplendentPalette.brandGold
+                    modeTextColor = ResplendentPalette.brandGoldDeep
+                    modeCode = "DON"
+                } else if telemetry.voiceActive {
+                    tickColor = ResplendentPalette.statusSuccess
+                    modeTextColor = ResplendentPalette.statusSuccessInk
+                    modeCode = "MIC"
+                } else {
+                    tickColor = ResplendentPalette.hairline
+                    modeTextColor = ResplendentPalette.inkMuted
+                    modeCode = "RDY"
+                }
                 isActiveWork = false
             case .prewarming:
-                ledColor = TEPalette.ledLive.withAlphaComponent(0.75)
+                tickColor = ResplendentPalette.violet
+                modeTextColor = ResplendentPalette.violet
                 modeCode = "WRM"
-                isActiveWork = false
+                isActiveWork = true
             case .thinkingFast, .acting, .thinkingDeep, .multiStep:
-                ledColor = TEPalette.signalOrange
-                modeCode = "ACT"
+                tickColor = ResplendentPalette.violet
+                modeTextColor = ResplendentPalette.violet
+                modeCode = isWaitingStatus ? "WAT" : "ACT"
                 isActiveWork = true
             case .paused, .humanOverride, .aborted:
-                ledColor = TEPalette.ledCaution
+                tickColor = ResplendentPalette.statusWarning
+                modeTextColor = ResplendentPalette.brandGoldDeep
                 modeCode = "HLD"
                 isActiveWork = false
             case .error:
-                ledColor = TEPalette.ledRecord
+                tickColor = ResplendentPalette.statusDanger
+                modeTextColor = ResplendentPalette.statusDanger
                 modeCode = "ERR"
                 isActiveWork = false
             }
         }
 
-        // MARK: 1. Top Fixed-Size Floating Helldive Pill (ALWAYS 172 x 30 pt — never resizes!)
-        let pillW: CGFloat = 172.0
-        let pillH: CGFloat = 30.0
-        let pillRect = CGRect(x: (bounds.width - pillW) * 0.5, y: 32.0, width: pillW, height: pillH)
-        let cornerR: CGFloat = pillH * 0.5
-        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+        // MARK: 1. Top Fixed-Size Floating Helldive Tactile Pill (ALWAYS 166 x 36 pt, never resizes)
+        let pillW: CGFloat = 166.0
+        let pillH: CGFloat = 36.0
+        let pillRect = CGRect(x: (bounds.width - pillW) * 0.5, y: 30.0, width: pillW, height: pillH)
+        let pillRadius: CGFloat = 11.0
 
         ctx.saveGState()
 
-        ctx.setShadow(
-            offset: CGSize(width: 0, height: -4),
-            blur: isActiveWork ? 13 : 9,
-            color: TEPalette.dropShadow.withAlphaComponent(isActiveWork ? 0.24 : 0.18).cgColor
-        )
-        ctx.addPath(pillPath)
-        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.96).cgColor)
-        ctx.fillPath()
-
-        // Top-left neumorphic light bevel
-        ctx.setShadow(offset: .zero, blur: 0, color: nil)
-        let bevelPath = CGPath(roundedRect: pillRect.insetBy(dx: 0.85, dy: 0.85), cornerWidth: cornerR - 0.85, cornerHeight: cornerR - 0.85, transform: nil)
-        ctx.addPath(bevelPath)
-        ctx.setStrokeColor(TEPalette.bevelHighlight.cgColor)
-        ctx.setLineWidth(1.0)
-        ctx.strokePath()
-
-        // Crisp machined outer border
         let pillBorderColor: NSColor
         if isVoiceSpeakingNow {
-            pillBorderColor = TEPalette.ledRecord.withAlphaComponent(0.48)
+            pillBorderColor = ResplendentPalette.statusDanger.withAlphaComponent(0.55)
         } else if isActiveWork {
-            pillBorderColor = TEPalette.signalOrange.withAlphaComponent(0.42)
+            pillBorderColor = ResplendentPalette.violet.withAlphaComponent(0.42)
+        } else if isDoneStatus {
+            pillBorderColor = ResplendentPalette.brandGoldDeep.withAlphaComponent(0.45)
         } else {
-            pillBorderColor = TEPalette.inkPrimary.withAlphaComponent(0.15)
+            pillBorderColor = ResplendentPalette.inkPrimary.withAlphaComponent(0.14)
         }
-        ctx.addPath(pillPath)
-        ctx.setStrokeColor(pillBorderColor.cgColor)
-        ctx.setLineWidth(1.05)
-        ctx.strokePath()
 
-        // Recessed circular hardware LED socket on left
-        let socketCenter = CGPoint(x: pillRect.minX + 17.5, y: pillRect.midY)
-        let socketRect = CGRect(x: socketCenter.x - 6.0, y: socketCenter.y - 6.0, width: 12.0, height: 12.0)
-        ctx.setFillColor(TEPalette.chassisWell.cgColor)
-        ctx.fillEllipse(in: socketRect)
-        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.14).cgColor)
-        ctx.setLineWidth(0.8)
-        ctx.strokeEllipse(in: socketRect)
+        drawStandingKeyRect(
+            pillRect,
+            radius: pillRadius,
+            faceColor: ResplendentPalette.surfaceKey,
+            wallColor: ResplendentPalette.keyWallNeutral,
+            wallHeight: 2.5,
+            borderColor: pillBorderColor,
+            alpha: 0.985,
+            shadowBlur: isActiveWork ? 14.0 : 10.0,
+            in: ctx
+        )
 
-        // Crisp matte indicator LED inside socket
-        let ledRect = CGRect(x: socketCenter.x - 3.3, y: socketCenter.y - 3.3, width: 6.6, height: 6.6)
-        ctx.setFillColor(ledColor.cgColor)
-        ctx.fillEllipse(in: ledRect)
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.55).cgColor)
-        ctx.fillEllipse(in: CGRect(x: socketCenter.x - 1.6, y: socketCenter.y - 1.8, width: 1.7, height: 1.7))
+        // Recessed 24x24 obsidian 5x5 3D Voxel "Eric Matrix" screen on the left (concentric 5 pt radius inside 11 pt pill)
+        let matrixSize: CGFloat = 24.0
+        let matrixRect = CGRect(
+            x: pillRect.minX + 6.0,
+            y: pillRect.midY - matrixSize * 0.5,
+            width: matrixSize,
+            height: matrixSize
+        )
+        drawResplendentMatrix(in: matrixRect, liftColor: matrixState.liftColor, alpha: 1.0, in: ctx)
 
-        // Helldive brand wordmark (fixed position & width)
+        // Engraved HELLDIVE brand wordmark (fixed position & width)
+        let brandFont = NSFont.monospacedSystemFont(ofSize: 10.2, weight: .bold)
+        let brandEngravedAttrs: [NSAttributedString.Key: Any] = [
+            .font: brandFont,
+            .foregroundColor: NSColor.white.withAlphaComponent(0.88),
+            .kern: 1.05,
+        ]
         let brandAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 9.8, weight: .bold),
-            .foregroundColor: TEPalette.inkPrimary.withAlphaComponent(0.92),
-            .kern: 1.1,
+            .font: brandFont,
+            .foregroundColor: ResplendentPalette.inkPrimary,
+            .kern: 1.05,
         ]
         let nsBrand = "HELLDIVE" as NSString
         let brandSize = nsBrand.size(withAttributes: brandAttrs)
-        let brandX = socketRect.maxX + 8.5
-        nsBrand.draw(
-            at: CGPoint(x: brandX, y: pillRect.midY - brandSize.height * 0.5 + 0.4),
-            withAttributes: brandAttrs
-        )
+        let brandX = matrixRect.maxX + 10.0
+        let brandY = pillRect.midY - brandSize.height * 0.5 + 0.2
+        nsBrand.draw(at: CGPoint(x: brandX, y: brandY + 0.85), withAttributes: brandEngravedAttrs)
+        nsBrand.draw(at: CGPoint(x: brandX, y: brandY), withAttributes: brandAttrs)
 
-        // Vertical hairline divider
-        let divX = pillRect.maxX - 54.0
-        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.12).cgColor)
+        // Vertical engraved tactile seam (indigo groove + white lit lip)
+        let divX = pillRect.minX + 109.5
+        ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.14).cgColor)
         ctx.setLineWidth(1.0)
         ctx.beginPath()
-        ctx.move(to: CGPoint(x: divX, y: pillRect.minY + 7.5))
-        ctx.addLine(to: CGPoint(x: divX, y: pillRect.maxY - 7.5))
+        ctx.move(to: CGPoint(x: divX, y: pillRect.minY + 8.5))
+        ctx.addLine(to: CGPoint(x: divX, y: pillRect.maxY - 8.5))
+        ctx.strokePath()
+
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.90).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: divX + 1.0, y: pillRect.minY + 8.5))
+        ctx.addLine(to: CGPoint(x: divX + 1.0, y: pillRect.maxY - 8.5))
         ctx.strokePath()
 
         // Fixed 3-character uppercase monospace mode code
         let modeAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 9.2, weight: .bold),
-            .foregroundColor: (isVoiceSpeakingNow || isActiveWork || telemetry.mode == .error) ? ledColor : TEPalette.inkMuted,
-            .kern: 0.6,
+            .font: NSFont.monospacedSystemFont(ofSize: 9.4, weight: .bold),
+            .foregroundColor: modeTextColor,
+            .kern: 0.65,
         ]
         let nsMode = modeCode as NSString
         let modeSize = nsMode.size(withAttributes: modeAttrs)
         nsMode.draw(
-            at: CGPoint(x: divX + 8.0, y: pillRect.midY - modeSize.height * 0.5 + 0.4),
+            at: CGPoint(x: divX + 10.5, y: pillRect.midY - modeSize.height * 0.5 + 0.2),
             withAttributes: modeAttrs
         )
 
-        // Subtle 2x2 tactile hardware grille on right end
-        ctx.setFillColor(TEPalette.inkPrimary.withAlphaComponent(0.19).cgColor)
-        let grilleX = pillRect.maxX - 15.5
-        let grilleY = pillRect.midY - 2.6
-        for col in 0..<2 {
-            for row in 0..<2 {
-                ctx.fillEllipse(in: CGRect(x: grilleX + CGFloat(col) * 4.0, y: grilleY + CGFloat(row) * 3.8, width: 1.6, height: 1.6))
-            }
-        }
+        // Crisp Resplendent upright 3x12 status tick on right end (animated when working)
+        drawUprightStatusTick(
+            at: CGPoint(x: pillRect.maxX - 15.0, y: pillRect.midY - 6.0),
+            width: 3.0,
+            height: 12.0,
+            color: tickColor,
+            isWorking: !matrixState.isStill,
+            phase: CGFloat(matrixClock),
+            alpha: 1.0,
+            in: ctx
+        )
 
         ctx.restoreGState()
 
-        // MARK: 2. Separate Fixed-Size Content Readout Tray Underneath (NEVER resizes!)
-        let rawStatus = telemetry.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        // MARK: 2. Separate Fixed-Size Content Readout Tray Underneath (ALWAYS 468 x 32 pt, never resizes)
         let isPassiveIdleCopy = !isVoiceSpeakingNow && !isActiveWork && telemetry.mode == .idle && !showDebugMask && !telemetry.dryRunMode && (
             rawStatus.isEmpty
                 || rawStatus.hasPrefix("Ready")
@@ -1826,11 +2154,13 @@ public final class OverlayCanvasView: NSView {
         var contentText: String
         var channelTag: String
         var channelColor: NSColor
+        var channelTickColor: NSColor
         var truncateHead = false
 
         if isVoiceSpeakingNow {
             channelTag = "VOICE"
-            channelColor = TEPalette.ledRecord
+            channelColor = ResplendentPalette.statusDanger
+            channelTickColor = ResplendentPalette.statusDanger
             if !telemetry.voiceTranscript.isEmpty {
                 contentText = "“\(telemetry.voiceTranscript)”"
                 truncateHead = true
@@ -1841,22 +2171,28 @@ public final class OverlayCanvasView: NSView {
             contentText = rawStatus.isEmpty ? (telemetry.voiceActive ? "Listening · just talk" : "Ready") : rawStatus
             if contentText.contains("Waiting ") || contentText.contains("Watching ") {
                 channelTag = "WAIT"
-                channelColor = TEPalette.signalOrange
+                channelColor = ResplendentPalette.violet
+                channelTickColor = ResplendentPalette.violet
             } else if contentText.hasPrefix("✓") {
                 channelTag = "DONE"
-                channelColor = TEPalette.ledLive
+                channelColor = ResplendentPalette.brandGoldDeep
+                channelTickColor = ResplendentPalette.brandGold
             } else if telemetry.mode == .error {
                 channelTag = "ERR"
-                channelColor = TEPalette.ledRecord
+                channelColor = ResplendentPalette.statusDanger
+                channelTickColor = ResplendentPalette.statusDanger
             } else if telemetry.mode == .paused || telemetry.mode == .humanOverride || telemetry.mode == .aborted {
                 channelTag = "HOLD"
-                channelColor = TEPalette.ledCaution
+                channelColor = ResplendentPalette.brandGoldDeep
+                channelTickColor = ResplendentPalette.statusWarning
             } else if isActiveWork {
                 channelTag = "LIVE"
-                channelColor = TEPalette.signalOrange
+                channelColor = ResplendentPalette.violet
+                channelTickColor = ResplendentPalette.violet
             } else {
                 channelTag = "INFO"
-                channelColor = TEPalette.inkMuted
+                channelColor = ResplendentPalette.inkMuted
+                channelTickColor = ResplendentPalette.hairline
             }
         }
 
@@ -1872,37 +2208,38 @@ public final class OverlayCanvasView: NSView {
             contentText += "  |  " + dbg.joined(separator: " · ")
         }
 
-        // Constant readout tray geometry: fixed 460 x 30 pt (clamped only on ultra-narrow displays)
-        let trayW: CGFloat = min(bounds.width - 80.0, 460.0)
-        let trayH: CGFloat = 30.0
-        let trayRect = CGRect(x: (bounds.width - trayW) * 0.5, y: pillRect.maxY + 7.0, width: trayW, height: trayH)
-        let trayR: CGFloat = 8.5
-        let trayPath = CGPath(roundedRect: trayRect, cornerWidth: trayR, cornerHeight: trayR, transform: nil)
+        // Constant readout tray geometry: fixed 468 x 32 pt (clamped only on ultra-narrow displays)
+        let trayW: CGFloat = min(bounds.width - 80.0, 468.0)
+        let trayH: CGFloat = 32.0
+        let trayRect = CGRect(x: (bounds.width - trayW) * 0.5, y: pillRect.maxY + 9.0, width: trayW, height: trayH)
+        let trayR: CGFloat = 9.5
 
         ctx.saveGState()
 
-        ctx.setShadow(
-            offset: CGSize(width: 0, height: -3.5),
-            blur: 11.0,
-            color: TEPalette.dropShadow.withAlphaComponent(0.20).cgColor
+        drawStandingKeyRect(
+            trayRect,
+            radius: trayR,
+            faceColor: ResplendentPalette.surfaceKey,
+            wallColor: ResplendentPalette.keyWallNeutral,
+            wallHeight: 2.0,
+            borderColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.13),
+            alpha: 0.975,
+            shadowBlur: 11.0,
+            in: ctx
         )
-        ctx.addPath(trayPath)
-        ctx.setFillColor(TEPalette.chassisLight.withAlphaComponent(0.95).cgColor)
-        ctx.fillPath()
 
-        ctx.setShadow(offset: .zero, blur: 0, color: nil)
-        let trayBevel = CGPath(roundedRect: trayRect.insetBy(dx: 0.75, dy: 0.75), cornerWidth: trayR - 0.75, cornerHeight: trayR - 0.75, transform: nil)
-        ctx.addPath(trayBevel)
-        ctx.setStrokeColor(TEPalette.bevelHighlight.withAlphaComponent(0.85).cgColor)
-        ctx.setLineWidth(0.9)
-        ctx.strokePath()
+        // Left upright 3x12 status tick + fixed-width channel label slot
+        drawUprightStatusTick(
+            at: CGPoint(x: trayRect.minX + 9.5, y: trayRect.midY - 6.0),
+            width: 3.0,
+            height: 12.0,
+            color: channelTickColor,
+            isWorking: !matrixState.isStill && (channelTag == "LIVE" || channelTag == "WAIT" || channelTag == "VOICE"),
+            phase: CGFloat(matrixClock),
+            alpha: 1.0,
+            in: ctx
+        )
 
-        ctx.addPath(trayPath)
-        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.13).cgColor)
-        ctx.setLineWidth(1.0)
-        ctx.strokePath()
-
-        // Fixed-width channel label slot on left (50 pt)
         let chAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 8.8, weight: .bold),
             .foregroundColor: channelColor,
@@ -1910,27 +2247,20 @@ public final class OverlayCanvasView: NSView {
         ]
         let nsCh = channelTag as NSString
         let chSize = nsCh.size(withAttributes: chAttrs)
-        let chSlotEnd = trayRect.minX + 54.0
+        let chSlotEnd = trayRect.minX + 61.0
         nsCh.draw(
-            at: CGPoint(x: trayRect.minX + 11.0, y: trayRect.midY - chSize.height * 0.5 + 0.3),
+            at: CGPoint(x: trayRect.minX + 18.0, y: trayRect.midY - chSize.height * 0.5 + 0.3),
             withAttributes: chAttrs
         )
 
-        // Subtle recessed inner readout well for the changing text
+        // Resplendent recessed sunk well (#ECECF6) with inset top shadow + crisp lit white bottom lip
         let wellRect = CGRect(
             x: chSlotEnd,
-            y: trayRect.minY + 3.5,
-            width: max(40.0, trayRect.maxX - chSlotEnd - 5.0),
-            height: trayRect.height - 7.0
+            y: trayRect.minY + 4.0,
+            width: max(40.0, trayRect.maxX - chSlotEnd - 5.5),
+            height: trayRect.height - 8.0
         )
-        let wellPath = CGPath(roundedRect: wellRect, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
-        ctx.addPath(wellPath)
-        ctx.setFillColor(TEPalette.chassisWell.withAlphaComponent(0.62).cgColor)
-        ctx.fillPath()
-        ctx.addPath(wellPath)
-        ctx.setStrokeColor(TEPalette.inkPrimary.withAlphaComponent(0.08).cgColor)
-        ctx.setLineWidth(0.75)
-        ctx.strokePath()
+        drawSunkWellRect(wellRect, radius: 5.8, fillColor: ResplendentPalette.sunkWell, alpha: 1.0, in: ctx)
 
         // Single-line clipped text with clean ellipsis (head-truncate for live voice, tail-truncate for status/thoughts)
         let para = NSMutableParagraphStyle()
@@ -1939,7 +2269,7 @@ public final class OverlayCanvasView: NSView {
 
         let contentAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11.8, weight: isVoiceSpeakingNow ? .medium : .regular),
-            .foregroundColor: TEPalette.inkPrimary.withAlphaComponent(0.92),
+            .foregroundColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.94),
             .paragraphStyle: para,
         ]
         let singleLineH = ceil(("Ag" as NSString).size(withAttributes: contentAttrs).height)
@@ -1953,5 +2283,316 @@ public final class OverlayCanvasView: NSView {
         (contentText as NSString).draw(in: textInsetRect, withAttributes: contentAttrs)
 
         ctx.restoreGState()
+    }
+
+    // MARK: - Resplendent Tactile Hardware Primitives & 5x5 Voxel Matrix Renderer
+
+    /// Standing Resplendent tactile key/card (`@mixin key`): physical bottom wall + indigo shadow + white top sheen.
+    private func drawStandingKeyRect(
+        _ rect: CGRect,
+        radius: CGFloat,
+        faceColor: NSColor,
+        wallColor: NSColor,
+        wallHeight: CGFloat,
+        borderColor: NSColor,
+        alpha: CGFloat,
+        shadowBlur: CGFloat,
+        in ctx: CGContext
+    ) {
+        let facePath = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        let wallRect = rect.offsetBy(dx: 0, dy: wallHeight)
+        let wallPath = CGPath(roundedRect: wallRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+        ctx.saveGState()
+
+        // 1. Soft indigo drop shadow + physical bottom wall
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -max(2.0, wallHeight + 1.5)),
+            blur: shadowBlur,
+            color: ResplendentPalette.shadowBase.withAlphaComponent(0.22 * alpha).cgColor
+        )
+        ctx.addPath(wallPath)
+        ctx.setFillColor(wallColor.withAlphaComponent(alpha).cgColor)
+        ctx.fillPath()
+
+        // 2. Standing face with subtle top-to-bottom Resplendent tactile sheen
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+        ctx.saveGState()
+        ctx.addPath(facePath)
+        ctx.clip()
+        ctx.setFillColor(faceColor.withAlphaComponent(alpha).cgColor)
+        ctx.fill(rect)
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let sheenColors = [
+            NSColor.white.withAlphaComponent(0.08 * alpha).cgColor,
+            ResplendentPalette.shadowBase.withAlphaComponent(0.03 * alpha).cgColor,
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: cs, colors: sheenColors, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: rect.midX, y: rect.minY),
+                end: CGPoint(x: rect.midX, y: rect.maxY),
+                options: []
+            )
+        }
+        ctx.restoreGState()
+
+        // 3. Top inner specular edge
+        let insetRect = rect.insetBy(dx: 0.75, dy: 0.75)
+        let insetR = max(1.0, radius - 0.75)
+        let bevelPath = CGPath(roundedRect: insetRect, cornerWidth: insetR, cornerHeight: insetR, transform: nil)
+        ctx.addPath(bevelPath)
+        ctx.setStrokeColor(ResplendentPalette.bevelHighlight.withAlphaComponent(0.90 * alpha).cgColor)
+        ctx.setLineWidth(0.95)
+        ctx.strokePath()
+
+        // 4. Crisp outer hairline
+        ctx.addPath(facePath)
+        ctx.setStrokeColor(borderColor.withAlphaComponent(borderColor.alphaComponent * alpha).cgColor)
+        ctx.setLineWidth(0.95)
+        ctx.strokePath()
+
+        ctx.restoreGState()
+    }
+
+    /// Recessed Resplendent sunk well (`@mixin well-shadow`): lit white bottom lip + indigo top inset shadow.
+    private func drawSunkWellRect(
+        _ rect: CGRect,
+        radius: CGFloat,
+        fillColor: NSColor,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        let wellPath = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        let lipPath = CGPath(roundedRect: rect.offsetBy(dx: 0, dy: 1.0), cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+        ctx.saveGState()
+
+        // Lit white bottom lip catching overhead light
+        ctx.addPath(lipPath)
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.82 * alpha).cgColor)
+        ctx.fillPath()
+
+        // Recessed well floor + soft top inset shadow gradient
+        ctx.saveGState()
+        ctx.addPath(wellPath)
+        ctx.clip()
+        ctx.setFillColor(fillColor.withAlphaComponent(alpha).cgColor)
+        ctx.fill(rect)
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let insetColors = [
+            ResplendentPalette.shadowBase.withAlphaComponent(0.11 * alpha).cgColor,
+            ResplendentPalette.shadowBase.withAlphaComponent(0.0).cgColor,
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: cs, colors: insetColors, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: rect.midX, y: rect.minY),
+                end: CGPoint(x: rect.midX, y: rect.minY + 4.0),
+                options: []
+            )
+        }
+        ctx.restoreGState()
+
+        // Subtle recessed inner rim hairline
+        ctx.addPath(wellPath)
+        ctx.setStrokeColor(ResplendentPalette.shadowBase.withAlphaComponent(0.09 * alpha).cgColor)
+        ctx.setLineWidth(0.85)
+        ctx.strokePath()
+
+        ctx.restoreGState()
+    }
+
+    /// Crisp Resplendent upright status tick (`@mixin status-tick` / `status-tick-working`):
+    /// 3x12 vertical bar with zero glow/bezel; rises & falls smoothly while active.
+    private func drawUprightStatusTick(
+        at origin: CGPoint,
+        width: CGFloat,
+        height: CGFloat,
+        color: NSColor,
+        isWorking: Bool,
+        phase: CGFloat,
+        alpha: CGFloat,
+        in ctx: CGContext
+    ) {
+        let rect = CGRect(x: origin.x, y: origin.y, width: width, height: height)
+        let r = width * 0.5
+        let fullPath = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+
+        ctx.saveGState()
+        if isWorking {
+            // Muted track + animated rising/falling fill (matching 1.1s ease-in-out alternate)
+            ctx.addPath(fullPath)
+            ctx.setFillColor(color.withAlphaComponent(0.24 * alpha).cgColor)
+            ctx.fillPath()
+
+            let wave = 0.5 + 0.5 * sin(phase * 2.85)
+            let fillFrac: CGFloat = 0.38 + 0.62 * wave
+            let fillH = max(width, height * fillFrac)
+            let fillRect = CGRect(x: rect.minX, y: rect.maxY - fillH, width: width, height: fillH)
+            let fillPath = CGPath(roundedRect: fillRect, cornerWidth: r, cornerHeight: r, transform: nil)
+            ctx.addPath(fillPath)
+            ctx.setFillColor(color.withAlphaComponent(0.98 * alpha).cgColor)
+            ctx.fillPath()
+        } else {
+            ctx.addPath(fullPath)
+            ctx.setFillColor(color.withAlphaComponent(0.95 * alpha).cgColor)
+            ctx.fillPath()
+        }
+        ctx.restoreGState()
+    }
+
+    /// Renders Resplendent Data's signature 5x5 3D Voxel "Eric Matrix" inside a recessed obsidian glass tube.
+    private func drawResplendentMatrix(in screenRect: CGRect, liftColor: NSColor, alpha: CGFloat, in ctx: CGContext) {
+        let screenR: CGFloat = 5.0
+        let screenPath = CGPath(roundedRect: screenRect, cornerWidth: screenR, cornerHeight: screenR, transform: nil)
+
+        ctx.saveGState()
+
+        // Lit white bottom lip under the flush recessed tube (@mixin matrix-flush)
+        let lipPath = CGPath(
+            roundedRect: screenRect.offsetBy(dx: 0, dy: 1.0),
+            cornerWidth: screenR,
+            cornerHeight: screenR,
+            transform: nil
+        )
+        ctx.addPath(lipPath)
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.92 * alpha).cgColor)
+        ctx.fillPath()
+
+        // Clip to obsidian screen interior
+        ctx.saveGState()
+        ctx.addPath(screenPath)
+        ctx.clip()
+
+        // Deep #04060C obsidian tube background
+        ctx.setFillColor(ResplendentPalette.matrixTube.withAlphaComponent(alpha).cgColor)
+        ctx.fill(screenRect)
+
+        // Extract RGB components once per paint for fast exact brick shading
+        let tubeRGB = Self.rgbComponents(ResplendentPalette.matrixTube)
+        let liftRGB = Self.rgbComponents(liftColor)
+        let baseRGB = (
+            r: tubeRGB.r * 0.90 + liftRGB.r * 0.10,
+            g: tubeRGB.g * 0.90 + liftRGB.g * 0.10,
+            b: tubeRGB.b * 0.90 + liftRGB.b * 0.10
+        )
+
+        // Normalized 28x28 Resplendent screen geometry scaled into screenRect
+        let scale = screenRect.width / 28.0
+        let pitch: CGFloat = 28.0 / 6.0
+        let brick: CGFloat = pitch * 0.74
+        let riseMax: CGFloat = pitch * 0.60
+        let drop: CGFloat = pitch * 0.25
+        let brickRadius = brick * 0.12
+        let edgeHeight = brick * 0.10
+
+        ctx.translateBy(x: screenRect.minX, y: screenRect.minY)
+        ctx.scaleBy(x: scale, y: scale)
+
+        // Draw back row first (row 0..4, col 0..4) so front bricks naturally occlude back brick walls
+        for row in 0..<5 {
+            let dy = CGFloat(row) - 2.0
+            for col in 0..<5 {
+                let dx = CGFloat(col) - 2.0
+                let level = max(0.0, min(1.0, matrixLevels[row * 5 + col]))
+
+                let x = 14.0 + dx * pitch - brick * 0.5
+                let y = 14.0 + drop + dy * pitch - brick * 0.5
+                let rise = level * riseMax
+                let top = y - rise
+
+                // 1. Shaded front wall (45% wall shade toward #000)
+                if rise > 0.02 {
+                    let wallCol = Self.brickFaceColor(base: baseRGB, lift: liftRGB, tint: level, shade: 0.45, alpha: alpha)
+                    ctx.setShadow(offset: .zero, blur: 0, color: nil)
+                    ctx.setFillColor(wallCol)
+                    ctx.fill(CGRect(x: x, y: top + brick, width: brick, height: rise))
+                }
+
+                // 2. Rounded top face with subtle lift glow
+                let topCol = Self.brickFaceColor(base: baseRGB, lift: liftRGB, tint: level, shade: 0.0, alpha: alpha)
+                if level > 0.06 {
+                    ctx.setShadow(
+                        offset: .zero,
+                        blur: 1.5 * level * scale,
+                        color: liftColor.withAlphaComponent(0.90 * alpha).cgColor
+                    )
+                } else {
+                    ctx.setShadow(offset: .zero, blur: 0, color: nil)
+                }
+                let topPath = CGPath(
+                    roundedRect: CGRect(x: x, y: top, width: brick, height: brick),
+                    cornerWidth: brickRadius,
+                    cornerHeight: brickRadius,
+                    transform: nil
+                )
+                ctx.addPath(topPath)
+                ctx.setFillColor(topCol)
+                ctx.fillPath()
+
+                // 3. Lit top edge strip catching overhead light
+                ctx.setShadow(offset: .zero, blur: 0, color: nil)
+                let edgeAlpha = 0.50 * (0.12 + 0.88 * level) * alpha
+                ctx.setFillColor(NSColor.white.withAlphaComponent(edgeAlpha).cgColor)
+                ctx.fill(CGRect(x: x + brickRadius, y: top, width: brick - 2.0 * brickRadius, height: edgeHeight))
+            }
+        }
+
+        // Undo normalized scale to paint glass reflection over the full screenRect
+        ctx.restoreGState()
+
+        // 160-degree diagonal glass sheen (--rs-tactile-matrix-glass)
+        ctx.saveGState()
+        ctx.addPath(screenPath)
+        ctx.clip()
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let glassColors = [
+            NSColor.white.withAlphaComponent(0.14 * alpha).cgColor,
+            NSColor.white.withAlphaComponent(0.0).cgColor,
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: cs, colors: glassColors, locations: [0.0, 0.46]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: screenRect.minX + screenRect.width * 0.15, y: screenRect.minY),
+                end: CGPoint(x: screenRect.maxX - screenRect.width * 0.10, y: screenRect.maxY),
+                options: []
+            )
+        }
+        ctx.restoreGState()
+
+        // Recessed dark inner rim so the screen sits sunk behind glass
+        ctx.addPath(screenPath)
+        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.85 * alpha).cgColor)
+        ctx.setLineWidth(1.1)
+        ctx.strokePath()
+
+        ctx.restoreGState()
+    }
+
+    private static func rgbComponents(_ color: NSColor) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        let s = color.usingColorSpace(.sRGB) ?? color
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        s.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (r, g, b)
+    }
+
+    private static func brickFaceColor(
+        base: (r: CGFloat, g: CGFloat, b: CGFloat),
+        lift: (r: CGFloat, g: CGFloat, b: CGFloat),
+        tint: CGFloat,
+        shade: CGFloat,
+        alpha: CGFloat
+    ) -> CGColor {
+        let r1 = base.r * (1.0 - tint) + lift.r * tint
+        let g1 = base.g * (1.0 - tint) + lift.g * tint
+        let b1 = base.b * (1.0 - tint) + lift.b * tint
+        let dark = shade * tint
+        let r = r1 * (1.0 - dark)
+        let g = g1 * (1.0 - dark)
+        let b = b1 * (1.0 - dark)
+        return NSColor(calibratedRed: r, green: g, blue: b, alpha: alpha).cgColor
     }
 }

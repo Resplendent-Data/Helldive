@@ -1798,14 +1798,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let circleCenter = CGPoint(x: cx - 190, y: cy - 70)
         let samples: [OverlayDrawing] = [
-            // 1. Signal Orange circle around a target
+            // 1. Resplendent Brand Violet circle around a target
             OverlayDrawing(
                 tag: "sample_circle",
                 kind: .circle,
                 centerQuartz: circleCenter,
                 radiusX: 48,
                 radiusY: 48,
-                colorName: "orange",
+                colorName: "violet",
                 strokeWidth: 2.8,
                 label: "TARGET 01",
                 createdAt: now,
@@ -1817,7 +1817,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 kind: .arrow,
                 startQuartz: CGPoint(x: circleCenter.x - 140, y: circleCenter.y - 105),
                 endQuartz: CGPoint(x: circleCenter.x - 42, y: circleCenter.y - 32),
-                colorName: "orange",
+                colorName: "violet",
                 strokeWidth: 2.8,
                 label: "START HERE",
                 createdAt: now,
@@ -1828,44 +1828,44 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 tag: "sample_rect",
                 kind: .rect,
                 quartzRect: CGRect(x: cx - 40, y: cy - 115, width: 220, height: 74),
-                colorName: "orange",
+                colorName: "teal",
                 strokeWidth: 2.5,
                 cornerRadius: 8.0,
                 label: "PANEL REGION",
                 createdAt: now,
                 duration: 14.0
             ),
-            // 4. Translucent highlighter band over text/UI line
+            // 4. Translucent Brand Gold highlighter band over text/UI line
             OverlayDrawing(
                 tag: "sample_highlight",
                 kind: .highlight,
                 quartzRect: CGRect(x: cx - 40, y: cy - 6, width: 250, height: 26),
-                colorName: "orange",
+                colorName: "gold",
                 label: "HIGHLIGHT",
                 createdAt: now,
                 duration: 14.0
             ),
-            // 5. Dashed warm charcoal drafting guide line
+            // 5. Dashed deep-indigo drafting guide line
             OverlayDrawing(
                 tag: "sample_line",
                 kind: .line,
                 startQuartz: CGPoint(x: cx - 240, y: cy + 68),
                 endQuartz: CGPoint(x: cx - 40, y: cy + 68),
-                colorName: "charcoal",
+                colorName: "ink",
                 strokeWidth: 2.2,
                 dashed: true,
                 label: "ALIGN",
                 createdAt: now,
                 duration: 14.0
             ),
-            // 6. Soft filled amber ellipse
+            // 6. Soft filled Brand Gold ellipse
             OverlayDrawing(
                 tag: "sample_ellipse",
                 kind: .ellipse,
                 centerQuartz: CGPoint(x: cx + 275, y: cy - 68),
                 radiusX: 74,
                 radiusY: 40,
-                colorName: "amber",
+                colorName: "gold",
                 strokeWidth: 2.6,
                 filled: true,
                 label: "ZONE B",
@@ -1884,7 +1884,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     CGPoint(x: cx + 252, y: cy + 84),
                     CGPoint(x: cx + 306, y: cy + 62),
                 ],
-                colorName: "orange",
+                colorName: "violet",
                 strokeWidth: 3.0,
                 label: "FREEHAND PEN",
                 createdAt: now,

@@ -653,7 +653,7 @@ public struct OverlayDrawing: Identifiable, Sendable {
         startQuartz: CGPoint? = nil,
         endQuartz: CGPoint? = nil,
         pointsQuartz: [CGPoint] = [],
-        colorName: String = "orange",
+        colorName: String = "violet",
         strokeWidth: CGFloat = 2.6,
         cornerRadius: CGFloat = 7.0,
         filled: Bool = false,

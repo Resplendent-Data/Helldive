@@ -40,18 +40,28 @@ private final class KeyablePanel: NSPanel {
     }
 }
 
-private enum TETheme {
-    static let chassis = Color(red: 0.949, green: 0.945, blue: 0.925)       // #F2F1EC
-    static let surfaceRaised = Color(red: 0.965, green: 0.961, blue: 0.945) // #F6F5F1
-    static let well = Color(red: 0.898, green: 0.890, blue: 0.859)          // #E5E3DB
-    static let wellDeep = Color(red: 0.855, green: 0.847, blue: 0.816)      // #DAD8D0
-    static let ink = Color(red: 0.110, green: 0.110, blue: 0.102)           // #1C1C1A
-    static let inkMuted = Color(red: 0.420, green: 0.416, blue: 0.392)      // #6B6A64
-    static let orange = Color(red: 1.000, green: 0.310, blue: 0.000)        // #FF4F00
-    static let orangeDeep = Color(red: 0.800, green: 0.235, blue: 0.000)    // #CC3C00
-    static let ledGreen = Color(red: 0.122, green: 0.659, blue: 0.400)      // #1FA866
-    static let ledRed = Color(red: 0.898, green: 0.180, blue: 0.180)        // #E52E2E
-    static let ledOchre = Color(red: 0.898, green: 0.584, blue: 0.000)      // #E59500
+private enum ResplendentTheme {
+    static let chassis = Color(red: 0.953, green: 0.953, blue: 0.976)          // #F3F3F9 (basic-200)
+    static let surfaceKey = Color.white                                       // #FFFFFF (basic-100)
+    static let keyWall = Color(red: 0.851, green: 0.851, blue: 0.898)         // #D9D9E5 (14% dark wall)
+    static let well = Color(red: 0.925, green: 0.925, blue: 0.965)            // #ECECF6 (basic-300)
+    static let wellBacklit = Color(red: 0.973, green: 0.973, blue: 0.992)     // #F8F8FD (focused backlit display)
+    static let wellDeep = Color(red: 0.878, green: 0.878, blue: 0.937)        // #E0E0EF (basic-400)
+    static let hairline = Color(red: 0.784, green: 0.784, blue: 0.871)        // #C8C8DE (basic-500)
+    static let ink = Color(red: 0.082, green: 0.082, blue: 0.173)             // #15152C (basic-800)
+    static let inkSecondary = Color(red: 0.227, green: 0.227, blue: 0.369)    // #3A3A5E (basic-700)
+    static let inkMuted = Color(red: 0.459, green: 0.459, blue: 0.604)        // #75759A (basic-600)
+
+    static let violetLift = Color(red: 0.635, green: 0.498, blue: 0.969)      // #A27FF7 (matrix lit)
+    static let violet = Color(red: 0.478, green: 0.298, blue: 0.949)          // #7A4CF2 (primary-500)
+    static let violetDeep = Color(red: 0.396, green: 0.224, blue: 0.847)      // #6539D8 (primary-600 focus edge)
+    static let violetWall = Color(red: 0.310, green: 0.169, blue: 0.702)      // #4F2BB3 (primary-700 wall)
+    static let brandGold = Color(red: 0.980, green: 0.788, blue: 0.318)       // #FAC951
+    static let statusSuccess = Color(red: 0.000, green: 0.839, blue: 0.561)   // #00D68F
+    static let statusWarning = Color(red: 1.000, green: 0.667, blue: 0.000)   // #FFAA00
+    static let statusDanger = Color(red: 1.000, green: 0.239, blue: 0.443)    // #FF3D71
+    static let matrixTube = Color(red: 0.016, green: 0.024, blue: 0.047)      // #04060C
+    static let matrixSuccessLift = Color(red: 0.173, green: 0.902, blue: 0.608) // #2CE69B
 }
 
 @MainActor
@@ -60,7 +70,7 @@ private final class CommandBarModel: ObservableObject {
     @Published var voiceActive: Bool = false
     @Published var dryRun: Bool = false
     @Published var showMask: Bool = false
-    @Published var brainLabel: String = "CLOUD · DEEPSEEK"
+    @Published var brainLabel: String = "CLOUD · INKLING-2-SMALL"
     @Published var focusRequestID: Int = 0
 }
 
@@ -107,11 +117,11 @@ private struct FocusableCommandField: NSViewRepresentable {
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = NSFont.systemFont(ofSize: 15.0, weight: .regular)
-        field.textColor = NSColor(calibratedRed: 0.110, green: 0.110, blue: 0.102, alpha: 1.0)
+        field.textColor = NSColor(calibratedRed: 0.082, green: 0.082, blue: 0.173, alpha: 1.0) // #15152C
         field.placeholderAttributedString = NSAttributedString(
             string: "Type an instruction or press ⌥⇧V to talk…",
             attributes: [
-                .foregroundColor: NSColor(calibratedRed: 0.420, green: 0.416, blue: 0.392, alpha: 0.62),
+                .foregroundColor: NSColor(calibratedRed: 0.459, green: 0.459, blue: 0.604, alpha: 0.78), // #75759A
                 .font: NSFont.systemFont(ofSize: 14.5, weight: .regular),
             ]
         )
@@ -139,102 +149,189 @@ private struct FocusableCommandField: NSViewRepresentable {
     }
 }
 
-/// Tactile Teenage Engineering neumorphic hardware switch key (sinks inward + lights LED when active).
-private struct TEHardwareKey: View {
+/// Recessed 18x18 obsidian 5x5 3D Voxel Matrix emblem matching Resplendent Data's Eric Matrix screen.
+private struct ResplendentMatrixEmblem: View {
+    let voiceActive: Bool
+
+    var body: some View {
+        let liftRGB: (Double, Double, Double) = voiceActive
+            ? (0.173, 0.902, 0.608) // #2CE69B mint
+            : (0.635, 0.498, 0.969) // #A27FF7 lifted violet
+
+        ZStack {
+            // Lit white bottom lip under the flush recessed socket
+            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                .fill(Color.white.opacity(0.90))
+                .offset(y: 1.0)
+
+            Canvas { ctx, size in
+                let scale = size.width / 28.0
+                let pitch = 28.0 / 6.0
+                let brick = pitch * 0.74
+                let riseMax = pitch * 0.60
+                let drop = pitch * 0.25
+                let radius = brick * 0.12
+
+                let tube = (0.016, 0.024, 0.047)
+                let base = (
+                    tube.0 * 0.90 + liftRGB.0 * 0.10,
+                    tube.1 * 0.90 + liftRGB.1 * 0.10,
+                    tube.2 * 0.90 + liftRGB.2 * 0.10
+                )
+
+                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(ResplendentTheme.matrixTube))
+
+                // Standby voxel cluster: crisp center voxel + subtle inner cross
+                for row in 0..<5 {
+                    let dy = Double(row) - 2.0
+                    for col in 0..<5 {
+                        let dx = Double(col) - 2.0
+                        let level: Double
+                        if col == 2 && row == 2 {
+                            level = 0.95
+                        } else if abs(col - 2) + abs(row - 2) == 1 {
+                            level = 0.28
+                        } else {
+                            level = 0.0
+                        }
+
+                        let x = (14.0 + dx * pitch - brick * 0.5) * scale
+                        let y = (14.0 + drop + dy * pitch - brick * 0.5) * scale
+                        let b = brick * scale
+                        let rise = level * riseMax * scale
+                        let top = y - rise
+
+                        let r1 = base.0 * (1.0 - level) + liftRGB.0 * level
+                        let g1 = base.1 * (1.0 - level) + liftRGB.1 * level
+                        let b1 = base.2 * (1.0 - level) + liftRGB.2 * level
+
+                        if rise > 0.05 {
+                            let shade = 0.45 * level
+                            let wallColor = Color(red: r1 * (1.0 - shade), green: g1 * (1.0 - shade), blue: b1 * (1.0 - shade))
+                            ctx.fill(Path(CGRect(x: x, y: top + b, width: b, height: rise)), with: .color(wallColor))
+                        }
+
+                        let topColor = Color(red: r1, green: g1, blue: b1)
+                        let topRect = CGRect(x: x, y: top, width: b, height: b)
+                        ctx.fill(Path(roundedRect: topRect, cornerRadius: radius * scale), with: .color(topColor))
+
+                        let edgeRect = CGRect(x: x + radius * scale, y: top, width: b - 2.0 * radius * scale, height: max(0.4, b * 0.11))
+                        ctx.fill(Path(edgeRect), with: .color(Color.white.opacity(0.50 * (0.12 + 0.88 * level))))
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+            .overlay(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.16), Color.clear],
+                    startPoint: .topLeading,
+                    endPoint: .center
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .strokeBorder(Color.black.opacity(0.88), lineWidth: 1.0)
+            )
+        }
+        .frame(width: 18, height: 18)
+    }
+}
+
+/// Resplendent Data tactile standing hardware key (`@mixin key` / `@mixin key-down`):
+/// Stands proud on a 2 pt `#D9D9E5` bottom wall at rest and physically sinks into its wall when latched,
+/// paired with Resplendent's signature crisp 3x10 upright status tick.
+private struct ResplendentHardwareKey: View {
     let label: String
     let isActive: Bool
-    let ledColor: Color
+    let tickColor: Color
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                // Recessed LED pip
-                ZStack {
-                    Circle()
-                        .fill(TETheme.wellDeep)
-                        .frame(width: 8, height: 8)
-                    Circle()
-                        .fill(isActive ? ledColor : TETheme.ink.opacity(0.20))
-                        .frame(width: 5.5, height: 5.5)
-                }
+            HStack(spacing: 6.5) {
+                // Crisp Resplendent upright 3x10 status tick (no round bezel or neon glow)
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(isActive ? tickColor : ResplendentTheme.hairline)
+                    .frame(width: 3, height: 10)
 
                 Text(label)
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .tracking(0.6)
-                    .foregroundStyle(isActive ? TETheme.ink : TETheme.inkMuted)
+                    .foregroundStyle(isActive ? ResplendentTheme.ink : ResplendentTheme.inkSecondary)
+                    .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 0.8)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isActive ? TETheme.well : TETheme.surfaceRaised)
-                    .shadow(
-                        color: isActive ? .clear : Color.white.opacity(0.90),
-                        radius: 1.5, x: -1, y: -1
-                    )
-                    .shadow(
-                        color: isActive ? .clear : Color.black.opacity(0.11),
-                        radius: 2.5, x: 0, y: 2
-                    )
+                ZStack {
+                    // Physical bottom wall (compresses when latched down)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(ResplendentTheme.keyWall)
+                        .offset(y: isActive ? 0.8 : 2.0)
+
+                    // Key face (pure white when standing, recessed cool well when latched)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isActive ? ResplendentTheme.well : ResplendentTheme.surfaceKey)
+                        .overlay(
+                            LinearGradient(
+                                colors: isActive
+                                    ? [ResplendentTheme.ink.opacity(0.11), Color.clear]
+                                    : [Color.white.opacity(0.08), ResplendentTheme.ink.opacity(0.03)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(
+                                    isActive ? tickColor.opacity(0.45) : ResplendentTheme.ink.opacity(0.12),
+                                    lineWidth: 0.95
+                                )
+                        )
+                }
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(
-                        isActive ? ledColor.opacity(0.45) : TETheme.ink.opacity(0.11),
-                        lineWidth: 1
-                    )
+            .shadow(
+                color: isActive ? .clear : ResplendentTheme.ink.opacity(0.14),
+                radius: 3.0, x: 0, y: 2.0
             )
-            .offset(y: isActive ? 0.8 : 0)
+            .offset(y: isActive ? 1.2 : 0)
         }
         .buttonStyle(.plain)
     }
 }
 
-/// Recessed industrial keycap legend hint.
-private struct TEKeycapLegend: View {
+/// Standing mini white Resplendent keycap legend hint.
+private struct ResplendentKeycapLegend: View {
     let key: String
     let label: String
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             Text(key)
                 .font(.system(size: 9.2, weight: .bold, design: .monospaced))
-                .foregroundStyle(TETheme.ink.opacity(0.76))
-                .padding(.horizontal, 5)
+                .foregroundStyle(ResplendentTheme.inkSecondary)
+                .padding(.horizontal, 5.5)
                 .padding(.vertical, 2.5)
                 .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(TETheme.well)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(TETheme.ink.opacity(0.10), lineWidth: 0.75)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .fill(ResplendentTheme.keyWall)
+                            .offset(y: 1.4)
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .fill(ResplendentTheme.surfaceKey)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                    .strokeBorder(ResplendentTheme.ink.opacity(0.12), lineWidth: 0.75)
+                            )
+                    }
                 )
             Text(label.uppercased())
-                .font(.system(size: 8.8, weight: .medium, design: .monospaced))
-                .tracking(0.4)
-                .foregroundStyle(TETheme.inkMuted.opacity(0.82))
-        }
-    }
-}
-
-/// Subtle speaker-grille dot array motif inspired by Teenage Engineering hardware chassis.
-private struct TEDotGrille: View {
-    let columns: Int
-    let rows: Int
-
-    var body: some View {
-        VStack(spacing: 2.8) {
-            ForEach(0..<rows, id: \.self) { _ in
-                HStack(spacing: 3.2) {
-                    ForEach(0..<columns, id: \.self) { _ in
-                        Circle()
-                            .fill(TETheme.ink.opacity(0.18))
-                            .frame(width: 2.0, height: 2.0)
-                    }
-                }
-            }
+                .font(.system(size: 8.8, weight: .semibold, design: .monospaced))
+                .tracking(0.45)
+                .foregroundStyle(ResplendentTheme.inkMuted)
+                .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 0.8)
         }
     }
 }
@@ -254,60 +351,77 @@ private struct CommandBarView: View {
 
     var body: some View {
         ZStack {
-            // Matte warm off-white hardware chassis
-            TETheme.chassis
+            // Indigo-tinted Resplendent tactile chassis (#F3F3F9)
+            ResplendentTheme.chassis
 
             VStack(spacing: 0) {
-                // Micro industrial header strip
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(TETheme.orange)
-                        .frame(width: 6.5, height: 6.5)
+                // Header strip: Recessed 5x5 Voxel Matrix emblem + engraved brand label + sunk brain badge
+                HStack(spacing: 8.5) {
+                    ResplendentMatrixEmblem(voiceActive: model.voiceActive)
 
-                    Text("HELLDIVE // CMD-01")
+                    Text("HELLDIVE // RESPLENDENT DATA")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .tracking(1.1)
-                        .foregroundStyle(TETheme.inkMuted)
-
-                    TEDotGrille(columns: 5, rows: 2)
-                        .padding(.leading, 4)
+                        .tracking(1.05)
+                        .foregroundStyle(ResplendentTheme.inkMuted)
+                        .shadow(color: Color.white.opacity(0.88), radius: 0, x: 0, y: 0.9)
 
                     Spacer()
 
+                    // Sunk well brain badge
                     Text(model.brainLabel)
                         .font(.system(size: 9.0, weight: .bold, design: .monospaced))
-                        .tracking(0.6)
-                        .foregroundStyle(TETheme.inkMuted)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
+                        .tracking(0.55)
+                        .foregroundStyle(ResplendentTheme.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
                         .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(TETheme.well)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(TETheme.ink.opacity(0.08), lineWidth: 0.75)
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(Color.white.opacity(0.82))
+                                    .offset(y: 1.0)
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(ResplendentTheme.well)
+                                    .overlay(
+                                        LinearGradient(
+                                            colors: [ResplendentTheme.ink.opacity(0.08), Color.clear],
+                                            startPoint: .top,
+                                            endPoint: .center
+                                        )
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .strokeBorder(ResplendentTheme.ink.opacity(0.09), lineWidth: 0.75)
+                                    )
+                            }
                         )
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
-                .padding(.bottom, 7)
+                .padding(.bottom, 8)
 
-                // Recessed neumorphic input well + chunky International Orange RUN keycap
+                // Backlit focused input well (#F8F8FD + crisp #6539D8 edge) + standing Violet RUN key
                 HStack(spacing: 10) {
                     ZStack {
+                        // Lit white bottom lip catching overhead light
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(TETheme.well)
+                            .fill(Color.white.opacity(0.85))
+                            .offset(y: 1.0)
+
+                        // Backlit focused well floor
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(ResplendentTheme.wellBacklit)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(Color.black.opacity(0.13), lineWidth: 1.1)
-                                    .blur(radius: 1.0)
-                                    .offset(x: 0.5, y: 1.0)
-                                    .mask(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                LinearGradient(
+                                    colors: [ResplendentTheme.ink.opacity(0.08), Color.clear],
+                                    startPoint: .top,
+                                    endPoint: UnitPoint(x: 0.5, y: 0.25)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.75), lineWidth: 0.8)
+                                    .strokeBorder(ResplendentTheme.violetDeep, lineWidth: 1.1)
                             )
 
                         FocusableCommandField(
@@ -321,7 +435,7 @@ private struct CommandBarView: View {
                     }
                     .frame(height: 38)
 
-                    // Chunky International Signal Orange tactile keycap
+                    // Standing Resplendent Brand Violet primary RUN key (3 pt #4F2BB3 physical wall)
                     Button(action: onSubmit) {
                         HStack(spacing: 4) {
                             Text("RUN")
@@ -330,93 +444,112 @@ private struct CommandBarView: View {
                             Text("↵")
                                 .font(.system(size: 11.5, weight: .bold))
                         }
-                        .foregroundStyle(hasInput ? Color.white : TETheme.inkMuted.opacity(0.65))
-                        .frame(width: 68, height: 36)
+                        .foregroundStyle(hasInput ? Color.white : ResplendentTheme.inkMuted.opacity(0.72))
+                        .shadow(
+                            color: hasInput ? Color.black.opacity(0.24) : Color.white.opacity(0.85),
+                            radius: 0, x: 0, y: hasInput ? -0.9 : 0.8
+                        )
+                        .frame(width: 70, height: 35)
                         .background(
                             ZStack {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(hasInput ? TETheme.orangeDeep : TETheme.wellDeep)
-                                    .offset(y: 2)
+                                    .fill(hasInput ? ResplendentTheme.violetWall : ResplendentTheme.keyWall)
+                                    .offset(y: hasInput ? 2.8 : 2.0)
+
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(hasInput ? TETheme.orange : TETheme.surfaceRaised)
+                                    .fill(hasInput ? ResplendentTheme.violet : ResplendentTheme.surfaceKey)
+                                    .overlay(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(hasInput ? 0.14 : 0.08), Color.black.opacity(0.04)],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                                             .strokeBorder(
-                                                hasInput ? Color.white.opacity(0.28) : TETheme.ink.opacity(0.10),
-                                                lineWidth: 1
+                                                hasInput ? Color.white.opacity(0.30) : ResplendentTheme.ink.opacity(0.12),
+                                                lineWidth: 1.0
                                             )
                                     )
                             }
                         )
-                        .shadow(color: Color.black.opacity(hasInput ? 0.16 : 0.06), radius: 3, x: 0, y: 2)
+                        .shadow(color: ResplendentTheme.ink.opacity(hasInput ? 0.24 : 0.10), radius: 4, x: 0, y: 2.5)
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasInput)
+                    .offset(y: -1.0)
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
 
-                // Machined horizontal seam (dark groove + white highlight edge)
+                // Engraved Resplendent tactile seam (indigo groove + white lit lip)
                 VStack(spacing: 0) {
-                    Rectangle().fill(TETheme.ink.opacity(0.10)).frame(height: 0.75)
-                    Rectangle().fill(Color.white.opacity(0.75)).frame(height: 0.75)
+                    Rectangle().fill(ResplendentTheme.ink.opacity(0.14)).frame(height: 0.85)
+                    Rectangle().fill(Color.white.opacity(0.88)).frame(height: 0.85)
                 }
 
-                // Bottom tactile hardware switch deck
+                // Bottom standing hardware switch deck
                 HStack(spacing: 8) {
-                    TEHardwareKey(
+                    ResplendentHardwareKey(
                         label: model.voiceActive ? "MIC ON" : "MIC",
                         isActive: model.voiceActive,
-                        ledColor: TETheme.ledGreen,
+                        tickColor: ResplendentTheme.statusSuccess,
                         action: onToggleVoice
                     )
 
-                    TEHardwareKey(
+                    ResplendentHardwareKey(
                         label: "DRY",
                         isActive: model.dryRun,
-                        ledColor: TETheme.ledOchre,
+                        tickColor: ResplendentTheme.statusWarning,
                         action: {
                             model.dryRun.toggle()
                             onToggleDryRun(model.dryRun)
                         }
                     )
 
-                    TEHardwareKey(
+                    ResplendentHardwareKey(
                         label: "MASK",
                         isActive: model.showMask,
-                        ledColor: TETheme.orange,
+                        tickColor: ResplendentTheme.violet,
                         action: {
                             model.showMask.toggle()
                             onToggleMask(model.showMask)
                         }
                     )
 
-                    // Momentary clear switch
+                    // Momentary standing white clear key
                     Button(action: onClearOverlays) {
                         Text("CLR")
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .tracking(0.6)
-                            .foregroundStyle(TETheme.inkMuted)
+                            .foregroundStyle(ResplendentTheme.inkSecondary)
+                            .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 0.8)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(TETheme.surfaceRaised)
-                                    .shadow(color: Color.white.opacity(0.90), radius: 1.5, x: -1, y: -1)
-                                    .shadow(color: Color.black.opacity(0.10), radius: 2.0, x: 0, y: 1.5)
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(ResplendentTheme.keyWall)
+                                        .offset(y: 2.0)
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(ResplendentTheme.surfaceKey)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .strokeBorder(ResplendentTheme.ink.opacity(0.12), lineWidth: 0.95)
+                                        )
+                                }
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(TETheme.ink.opacity(0.11), lineWidth: 1)
-                            )
+                            .shadow(color: ResplendentTheme.ink.opacity(0.13), radius: 2.5, x: 0, y: 2.0)
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
 
-                    HStack(spacing: 10) {
-                        TEKeycapLegend(key: "⌥⇧V", label: "voice")
-                        TEKeycapLegend(key: "ESC×2", label: "stop")
+                    HStack(spacing: 11) {
+                        ResplendentKeycapLegend(key: "⌥⇧V", label: "voice")
+                        ResplendentKeycapLegend(key: "ESC×2", label: "stop")
                     }
                 }
                 .padding(.horizontal, 16)
@@ -426,18 +559,18 @@ private struct CommandBarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.2)
+                .strokeBorder(Color.white.opacity(0.90), lineWidth: 1.2)
                 .padding(0.8)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(TETheme.ink.opacity(0.15), lineWidth: 1.0)
+                .strokeBorder(ResplendentTheme.ink.opacity(0.16), lineWidth: 1.0)
         )
-        .frame(width: 660, height: 128)
+        .frame(width: 660, height: 132)
     }
 }
 
-/// Floating Teenage Engineering hardware Command Deck (toggled with Option+Space).
+/// Floating Resplendent Data tactile Command Deck (toggled with Option+Space).
 @MainActor
 public final class CommandBarController: NSObject, NSWindowDelegate {
     public var onSubmitCommand: ((String) -> Void)?
@@ -453,7 +586,7 @@ public final class CommandBarController: NSObject, NSWindowDelegate {
 
     public override init() {
         let width: CGFloat = 660
-        let height: CGFloat = 128
+        let height: CGFloat = 132
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(
             x: screenFrame.midX - width * 0.5,
