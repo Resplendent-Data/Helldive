@@ -1,5 +1,5 @@
-import AppKit
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -345,7 +345,13 @@ public final class RunRecorder: @unchecked Sendable {
                 let ly = min(max(pt.y - 12, 34), CGFloat(h) - 24)
                 ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.82))
                 ctx.fill(CGRect(x: lx - 4, y: ly - 2, width: 92, height: 20))
-                Self.drawText(label, at: CGPoint(x: lx, y: ly), in: ctx, fontSize: 13, color: .yellow)
+                Self.drawText(
+                    label,
+                    at: CGPoint(x: lx, y: ly),
+                    in: ctx,
+                    fontSize: 13,
+                    color: CGColor(srgbRed: 1.0, green: 0.92, blue: 0.15, alpha: 1.0)
+                )
             }
         }
 
@@ -353,7 +359,13 @@ public final class RunRecorder: @unchecked Sendable {
         let barH: CGFloat = 26
         ctx.setFillColor(CGColor(red: 0.05, green: 0.05, blue: 0.08, alpha: 0.84))
         ctx.fill(CGRect(x: 0, y: CGFloat(h) - barH, width: CGFloat(w), height: barH))
-        Self.drawText(String(hudLine.prefix(150)), at: CGPoint(x: 10, y: CGFloat(h) - barH + 5), in: ctx, fontSize: 13, color: .white)
+        Self.drawText(
+            String(hudLine.prefix(150)),
+            at: CGPoint(x: 10, y: CGFloat(h) - barH + 5),
+            in: ctx,
+            fontSize: 13,
+            color: CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        )
 
         ctx.restoreGState()
 
@@ -368,15 +380,25 @@ public final class RunRecorder: @unchecked Sendable {
         return outData as Data
     }
 
-    private static func drawText(_ text: String, at point: CGPoint, in ctx: CGContext, fontSize: CGFloat, color: NSColor) {
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .bold),
-            .foregroundColor: color,
+    /// 100% thread-safe pure CoreText text renderer for offscreen flipped CGContext bitmaps
+    /// (never touches main-thread-only AppKit / NSGraphicsContext / UIFoundation off-main).
+    private static func drawText(_ text: String, at point: CGPoint, in ctx: CGContext, fontSize: CGFloat, color: CGColor) {
+        guard !text.isEmpty else { return }
+        let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+        let attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: color,
         ]
-        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = nsCtx
-        (text as NSString).draw(at: point, withAttributes: attrs)
-        NSGraphicsContext.restoreGraphicsState()
+        guard let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary) else {
+            return
+        }
+        let line = CTLineCreateWithAttributedString(attrStr)
+        let ascent = CTFontGetAscent(font)
+
+        ctx.saveGState()
+        ctx.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
+        ctx.textPosition = CGPoint(x: point.x, y: point.y + ascent)
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
     }
 }

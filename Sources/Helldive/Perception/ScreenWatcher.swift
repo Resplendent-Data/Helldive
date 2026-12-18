@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import CoreImage
 import CoreMedia
+import CoreText
 import CoreVideo
 import Foundation
 @preconcurrency import ScreenCaptureKit
@@ -1405,35 +1406,46 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             ctx.strokePath()
         }
 
-        // Crisp miniature coordinate labels along top & left edges (drawn with NSGraphicsContext on top-left flipped ctx)
-        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = nsCtx
-        let font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold)
-        let textAttrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor(calibratedRed: 0.45, green: 0.96, blue: 1.0, alpha: 0.95),
+        // Crisp miniature coordinate labels along top & left edges (thread-safe pure CoreText on captureQueue)
+        let ctFont = CTFontCreateWithName("Menlo-Bold" as CFString, 9.5, nil)
+        let ctColor = CGColor(srgbRed: 0.45, green: 0.96, blue: 1.0, alpha: 0.95)
+        let ctAttrs: [CFString: Any] = [
+            kCTFontAttributeName: ctFont,
+            kCTForegroundColorAttributeName: ctColor,
         ]
+        let ascent = CTFontGetAscent(ctFont)
+        let lineH = ceil(ascent + CTFontGetDescent(ctFont))
         for step in stride(from: 100, through: 900, by: 100) {
-            let label = "\(step)" as NSString
-            let sz = label.size(withAttributes: textAttrs)
+            let label = "\(step)"
+            guard let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, label as CFString, ctAttrs as CFDictionary) else {
+                continue
+            }
+            let line = CTLineCreateWithAttributedString(attrStr)
+            let width = ceil(CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
             let frac = CGFloat(step) / 1000.0
 
             // Top X-axis pill
-            let tx = min(max(frac * CGFloat(w) - sz.width * 0.5, 2), CGFloat(w) - sz.width - 4)
-            let topBg = CGRect(x: tx - 2, y: 2, width: sz.width + 4, height: sz.height + 1)
+            let tx = min(max(frac * CGFloat(w) - width * 0.5, 2), CGFloat(w) - width - 4)
+            let topBg = CGRect(x: tx - 2, y: 2, width: width + 4, height: lineH + 1)
             ctx.setFillColor(CGColor(red: 0.04, green: 0.06, blue: 0.10, alpha: 0.72))
             ctx.fill(topBg)
-            label.draw(at: CGPoint(x: tx, y: 2), withAttributes: textAttrs)
+            ctx.saveGState()
+            ctx.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
+            ctx.textPosition = CGPoint(x: tx, y: 2 + ascent)
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
 
             // Left Y-axis pill
-            let ty = min(max(frac * CGFloat(h) - sz.height * 0.5, 16), CGFloat(h) - sz.height - 3)
-            let leftBg = CGRect(x: 2, y: ty - 1, width: sz.width + 4, height: sz.height + 1)
+            let ty = min(max(frac * CGFloat(h) - lineH * 0.5, 16), CGFloat(h) - lineH - 3)
+            let leftBg = CGRect(x: 2, y: ty - 1, width: width + 4, height: lineH + 1)
             ctx.setFillColor(CGColor(red: 0.04, green: 0.06, blue: 0.10, alpha: 0.72))
             ctx.fill(leftBg)
-            label.draw(at: CGPoint(x: 4, y: ty - 1), withAttributes: textAttrs)
+            ctx.saveGState()
+            ctx.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
+            ctx.textPosition = CGPoint(x: 4, y: ty - 1 + ascent)
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
         }
-        NSGraphicsContext.restoreGraphicsState()
         ctx.restoreGState()
 
         guard let outCG = ctx.makeImage() else { return nil }
