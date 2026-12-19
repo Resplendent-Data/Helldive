@@ -237,7 +237,7 @@ public final class OverlayCanvasView: NSView {
 
     private var hudDirtyRect: CGRect {
         let w = min(bounds.width, 550)
-        return CGRect(x: (bounds.width - w) * 0.5, y: 12, width: w, height: 142)
+        return CGRect(x: (bounds.width - w) * 0.5, y: 12, width: w, height: 124)
     }
 
     public override init(frame frameRect: NSRect) {
@@ -506,7 +506,7 @@ public final class OverlayCanvasView: NSView {
                 let anchor = toLocal(item.anchorQuartzPoint)
                 let initialOrigin = CGPoint(
                     x: min(max(anchor.x + 36, 20), max(20, bounds.width - measured.size.width - 20)),
-                    y: min(max(anchor.y - measured.size.height * 0.5, 148), max(148, bounds.height - measured.size.height - 24))
+                    y: min(max(anchor.y - measured.size.height * 0.5, 124), max(124, bounds.height - measured.size.height - 24))
                 )
                 updated.append(AnimatedCard(
                     annotation: item,
@@ -654,7 +654,7 @@ public final class OverlayCanvasView: NSView {
     }
 
     private func hudPillRect() -> CGRect {
-        let pillW: CGFloat = 208.0
+        let pillW: CGFloat = min(bounds.width - 40.0, 448.0)
         let pillH: CGFloat = 36.0
         return CGRect(x: (bounds.width - pillW) * 0.5, y: 30.0, width: pillW, height: pillH)
     }
@@ -671,65 +671,71 @@ public final class OverlayCanvasView: NSView {
         return CGRect(x: pill.maxX - 27.0, y: pill.midY - btnSize * 0.5, width: btnSize, height: btnSize)
     }
 
-    private func hudHotkeyBarRect() -> CGRect {
+    private func hudHotkeysBayRect() -> CGRect {
         let pill = hudPillRect()
-        let barW: CGFloat = min(bounds.width - 80.0, 344.0)
-        let barH: CGFloat = 24.0
-        return CGRect(x: (bounds.width - barW) * 0.5, y: pill.maxY + 6.0, width: barW, height: barH)
+        let leftX = pill.minX + 154.0
+        let rightX = pill.maxX - 59.0
+        return CGRect(x: leftX, y: pill.minY + 5.0, width: max(40.0, rightX - leftX), height: pill.height - 10.0)
     }
 
-    /// Context-aware hotkeys currently actionable for Helldive's live state (always fits inside the fixed 344x24 bar).
+    /// Context-aware hotkeys currently actionable for Helldive's live state, rendered inline inside the main pill.
     private func activeHUDHotkeys() -> [HUDHotkeyItem] {
-        let voiceLabel = telemetry.voiceActive ? "MUTE" : "VOICE"
+        let voiceLabel = telemetry.voiceActive ? "Mute" : "Voice"
         let hasOverlays = !cards.isEmpty || !drawings.isEmpty
 
         switch telemetry.mode {
         case .thinkingFast, .acting, .thinkingDeep, .multiStep, .prewarming:
             return [
-                HUDHotkeyItem(action: .togglePause, key: "⌥⇧P", label: "PAUSE", accent: ResplendentPalette.brandGoldDeep, emphasize: true),
-                HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: telemetry.voiceActive ? "MUTE" : "TALK", accent: ResplendentPalette.statusSuccessInk, emphasize: false),
-                HUDHotkeyItem(action: .emergencyAbort, key: "ESC×2", label: "ABORT", accent: ResplendentPalette.statusDanger, emphasize: false),
+                HUDHotkeyItem(action: .togglePause, key: "⌥⇧P", label: "Pause", accent: ResplendentPalette.brandGoldDeep, emphasize: true),
+                HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: telemetry.voiceActive ? "Mute" : "Talk", accent: ResplendentPalette.statusSuccessInk, emphasize: false),
+                HUDHotkeyItem(action: .emergencyAbort, key: "Esc×2", label: "Abort", accent: ResplendentPalette.statusDanger, emphasize: false),
             ]
         case .paused, .humanOverride:
             return [
-                HUDHotkeyItem(action: .togglePause, key: "⌥⇧P", label: "RESUME", accent: ResplendentPalette.violet, emphasize: true),
-                HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: telemetry.voiceActive ? "MUTE" : "STEER", accent: ResplendentPalette.statusSuccessInk, emphasize: false),
-                HUDHotkeyItem(action: .emergencyAbort, key: "ESC×2", label: "ABORT", accent: ResplendentPalette.statusDanger, emphasize: false),
+                HUDHotkeyItem(action: .togglePause, key: "⌥⇧P", label: "Resume", accent: ResplendentPalette.violet, emphasize: true),
+                HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: telemetry.voiceActive ? "Mute" : "Steer", accent: ResplendentPalette.statusSuccessInk, emphasize: false),
+                HUDHotkeyItem(action: .emergencyAbort, key: "Esc×2", label: "Abort", accent: ResplendentPalette.statusDanger, emphasize: false),
             ]
         case .aborted, .error:
             return [
-                HUDHotkeyItem(action: .commandBar, key: "⌥Space", label: "TYPE", accent: ResplendentPalette.violet, emphasize: false),
+                HUDHotkeyItem(action: .commandBar, key: "⌥Space", label: "Type", accent: ResplendentPalette.violet, emphasize: false),
                 HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: voiceLabel, accent: ResplendentPalette.statusSuccessInk, emphasize: false),
-                HUDHotkeyItem(action: .clearOverlays, key: "⌥⇧X", label: "CLEAR", accent: ResplendentPalette.inkSecondary, emphasize: false),
+                HUDHotkeyItem(action: .clearOverlays, key: "⌥⇧X", label: "Clear", accent: ResplendentPalette.inkSecondary, emphasize: false),
             ]
         case .idle:
-            var items: [HUDHotkeyItem] = [
-                HUDHotkeyItem(action: .commandBar, key: "⌥Space", label: "TYPE", accent: ResplendentPalette.violet, emphasize: false),
+            return [
+                HUDHotkeyItem(action: .commandBar, key: "⌥Space", label: "Type", accent: ResplendentPalette.violet, emphasize: false),
                 HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: voiceLabel, accent: ResplendentPalette.statusSuccessInk, emphasize: telemetry.voiceActive),
+                HUDHotkeyItem(action: .clearOverlays, key: "⌥⇧X", label: "Clear", accent: hasOverlays ? ResplendentPalette.violet : ResplendentPalette.inkMuted, emphasize: hasOverlays),
             ]
-            if hasOverlays {
-                items.append(HUDHotkeyItem(action: .clearOverlays, key: "⌥⇧X", label: "CLEAR", accent: ResplendentPalette.violet, emphasize: true))
-            } else {
-                items.append(HUDHotkeyItem(action: .clearOverlays, key: "⌥⇧X", label: "CLEAR", accent: ResplendentPalette.inkMuted, emphasize: false))
-            }
-            return items
         }
     }
 
     private func hudHotkeySlots() -> [(item: HUDHotkeyItem, rect: CGRect)] {
         let items = activeHUDHotkeys()
         guard !items.isEmpty else { return [] }
-        let bar = hudHotkeyBarRect()
-        let padX: CGFloat = 5.0
-        let gap: CGFloat = 4.0
-        let innerW = bar.width - padX * 2 - gap * CGFloat(max(0, items.count - 1))
-        let slotW = innerW / CGFloat(items.count)
-        let slotH = bar.height - 6.0
-        let slotY = bar.minY + 3.0
-        return items.enumerated().map { idx, item in
-            let x = bar.minX + padX + CGFloat(idx) * (slotW + gap)
-            return (item, CGRect(x: x, y: slotY, width: slotW, height: slotH))
+        let bay = hudHotkeysBayRect()
+        let keyFont = NSFont.monospacedSystemFont(ofSize: 8.8, weight: .bold)
+        let labelFont = NSFont.systemFont(ofSize: 9.6, weight: .semibold)
+        let keyAttrs: [NSAttributedString.Key: Any] = [.font: keyFont]
+        let labelAttrs: [NSAttributedString.Key: Any] = [.font: labelFont]
+
+        let naturalWidths: [CGFloat] = items.map { item in
+            let kw = ceil((item.key as NSString).size(withAttributes: keyAttrs).width)
+            let lw = ceil((item.label as NSString).size(withAttributes: labelAttrs).width)
+            return kw + 4.0 + lw + 10.0 // subtle hover padding
         }
+        let dotGap: CGFloat = 6.0
+        let totalW = naturalWidths.reduce(0, +) + dotGap * CGFloat(max(0, items.count - 1))
+        let scale = totalW > bay.width ? (bay.width / totalW) : 1.0
+        var cursorX = bay.midX - (totalW * scale) * 0.5
+        var result: [(HUDHotkeyItem, CGRect)] = []
+        for (idx, item) in items.enumerated() {
+            let w = naturalWidths[idx] * scale
+            result.append((item, CGRect(x: cursorX, y: bay.minY, width: w, height: bay.height)))
+            cursorX += w + dotGap * scale
+        }
+        return result
     }
 
     private func closeButtonRect(for card: AnimatedCard) -> CGRect {
@@ -2684,7 +2690,7 @@ public final class OverlayCanvasView: NSView {
         ctx.addLine(to: CGPoint(x: divX + 1.0, y: pillRect.maxY - 8.5))
         ctx.strokePath()
 
-        // Vertical engraved tactile seam #2 (status code -> Settings + Quit micro-keys)
+        // Vertical engraved tactile seam #2 (status code -> integrated hotkeys bay)
         let div2X = pillRect.minX + 150.5
         ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.14).cgColor)
         ctx.setLineWidth(1.0)
@@ -2700,7 +2706,23 @@ public final class OverlayCanvasView: NSView {
         ctx.addLine(to: CGPoint(x: div2X + 1.0, y: pillRect.maxY - 8.5))
         ctx.strokePath()
 
-        // Fixed 3-character uppercase monospace status code centered symmetrically between seams
+        // Vertical engraved tactile seam #3 (hotkeys bay -> Settings + Quit micro-keys)
+        let div3X = pillRect.maxX - 57.5
+        ctx.setStrokeColor(ResplendentPalette.inkPrimary.withAlphaComponent(0.14).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: div3X, y: pillRect.minY + 8.5))
+        ctx.addLine(to: CGPoint(x: div3X, y: pillRect.maxY - 8.5))
+        ctx.strokePath()
+
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.90).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: div3X + 1.0, y: pillRect.minY + 8.5))
+        ctx.addLine(to: CGPoint(x: div3X + 1.0, y: pillRect.maxY - 8.5))
+        ctx.strokePath()
+
+        // Fixed 3-character uppercase monospace status code centered symmetrically between seams #1 and #2
         let modeAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 9.4, weight: .bold),
             .foregroundColor: modeTextColor,
@@ -2713,6 +2735,9 @@ public final class OverlayCanvasView: NSView {
             at: CGPoint(x: statusBayMidX - modeSize.width * 0.5, y: pillRect.midY - modeSize.height * 0.5 + 0.2),
             withAttributes: modeAttrs
         )
+
+        // Inline contextual hotkeys directly inside the main pill (clean, flat typography; soft highlight on hover)
+        drawInlineHUDHotkeys(in: ctx)
 
         // Tactile Settings (gear) and Quit (X) micro-keys on the right bay of the fixed pill
         drawHUDMicroKey(
@@ -2735,11 +2760,7 @@ public final class OverlayCanvasView: NSView {
 
         ctx.restoreGState()
 
-        // MARK: 2. Fixed-Size Contextual Hotkeys Bar Docked Directly Under the Top Pill (ALWAYS 344 x 24 pt)
-        let hotkeyBar = hudHotkeyBarRect()
-        drawHUDHotkeyBar(in: hotkeyBar, ctx: ctx)
-
-        // MARK: 3. Separate Fixed-Size Content Readout Tray Underneath (ALWAYS 468 x 32 pt, never resizes)
+        // MARK: 2. Separate Fixed-Size Content Readout Tray Underneath (ALWAYS 468 x 32 pt, shown only when active)
         let isPassiveIdleCopy = !isVoiceSpeakingNow && !isActiveWork && telemetry.mode == .idle && !showDebugMask && !telemetry.dryRunMode && (
             rawStatus.isEmpty
                 || rawStatus.hasPrefix("Ready")
@@ -2781,7 +2802,7 @@ public final class OverlayCanvasView: NSView {
         // Constant readout tray geometry: fixed 468 x 32 pt (clamped only on ultra-narrow displays)
         let trayW: CGFloat = min(bounds.width - 80.0, 468.0)
         let trayH: CGFloat = 32.0
-        let trayRect = CGRect(x: (bounds.width - trayW) * 0.5, y: hotkeyBar.maxY + 6.0, width: trayW, height: trayH)
+        let trayRect = CGRect(x: (bounds.width - trayW) * 0.5, y: pillRect.maxY + 8.0, width: trayW, height: trayH)
         let trayR: CGFloat = 9.5
 
         ctx.saveGState()
@@ -2832,99 +2853,79 @@ public final class OverlayCanvasView: NSView {
 
     // MARK: - Resplendent Tactile Hardware Primitives & 5x5 Voxel Matrix Renderer
 
-    /// Fixed-size tactile contextual hotkey bar docked right under the top pill, showing the exact actions
-    /// available right now (both readable at a glance and 1-click clickable).
-    private func drawHUDHotkeyBar(in barRect: CGRect, ctx: CGContext) {
+    /// Clean inline contextual hotkeys integrated directly into the main pill face (zero stacked extra bars
+    /// and zero noisy nested boxes; subtle pill highlight appears cleanly on hover and supports 1-click triggering).
+    private func drawInlineHUDHotkeys(in ctx: CGContext) {
         let slots = hudHotkeySlots()
         guard !slots.isEmpty else { return }
 
+        let keyFont = NSFont.monospacedSystemFont(ofSize: 8.8, weight: .bold)
+        let labelFont = NSFont.systemFont(ofSize: 9.6, weight: .semibold)
+
         ctx.saveGState()
-        drawStandingKeyRect(
-            barRect,
-            radius: 8.0,
-            faceColor: ResplendentPalette.surfaceKey,
-            wallColor: ResplendentPalette.keyWallNeutral,
-            wallHeight: 1.8,
-            borderColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.13),
-            alpha: 0.965,
-            shadowBlur: 8.0,
-            in: ctx
-        )
-
-        let keyFont = NSFont.monospacedSystemFont(ofSize: 8.6, weight: .bold)
-        let labelFont = NSFont.monospacedSystemFont(ofSize: 8.4, weight: .bold)
-
-        for slot in slots {
+        for (idx, slot) in slots.enumerated() {
             let isHovered = hoveredHUDControl == .hotkey(slot.item.action)
             let rect = slot.rect
-            let slotR: CGFloat = 5.5
 
+            // Soft recessed pill highlight ONLY on hover (or subtle tint when emphasized)
             if isHovered {
-                let hoverPath = CGPath(roundedRect: rect, cornerWidth: slotR, cornerHeight: slotR, transform: nil)
+                let hoverPath = CGPath(roundedRect: rect, cornerWidth: 6.0, cornerHeight: 6.0, transform: nil)
                 ctx.addPath(hoverPath)
-                ctx.setFillColor(slot.item.accent.withAlphaComponent(0.12).cgColor)
+                ctx.setFillColor(slot.item.accent.withAlphaComponent(0.11).cgColor)
                 ctx.fillPath()
                 ctx.addPath(hoverPath)
-                ctx.setStrokeColor(slot.item.accent.withAlphaComponent(0.45).cgColor)
-                ctx.setLineWidth(0.85)
+                ctx.setStrokeColor(slot.item.accent.withAlphaComponent(0.38).cgColor)
+                ctx.setLineWidth(0.8)
                 ctx.strokePath()
             } else if slot.item.emphasize {
-                let emphPath = CGPath(roundedRect: rect, cornerWidth: slotR, cornerHeight: slotR, transform: nil)
+                let emphPath = CGPath(roundedRect: rect, cornerWidth: 6.0, cornerHeight: 6.0, transform: nil)
                 ctx.addPath(emphPath)
-                ctx.setFillColor(slot.item.accent.withAlphaComponent(0.07).cgColor)
+                ctx.setFillColor(slot.item.accent.withAlphaComponent(0.065).cgColor)
                 ctx.fillPath()
             }
 
+            let keyColor: NSColor = isHovered
+                ? slot.item.accent
+                : (slot.item.emphasize ? slot.item.accent : ResplendentPalette.inkPrimary)
+            let labelColor: NSColor = isHovered
+                ? slot.item.accent
+                : (slot.item.emphasize ? slot.item.accent.withAlphaComponent(0.92) : ResplendentPalette.inkMuted)
+
             let keyAttrs: [NSAttributedString.Key: Any] = [
                 .font: keyFont,
-                .foregroundColor: isHovered ? slot.item.accent : ResplendentPalette.inkPrimary,
+                .foregroundColor: keyColor,
             ]
             let labelAttrs: [NSAttributedString.Key: Any] = [
                 .font: labelFont,
-                .foregroundColor: isHovered
-                    ? slot.item.accent
-                    : (slot.item.emphasize ? slot.item.accent : ResplendentPalette.inkMuted),
-                .kern: 0.45,
+                .foregroundColor: labelColor,
             ]
 
             let nsKey = slot.item.key as NSString
             let nsLabel = slot.item.label as NSString
             let keySize = nsKey.size(withAttributes: keyAttrs)
             let labelSize = nsLabel.size(withAttributes: labelAttrs)
-
-            let capPadX: CGFloat = 4.5
-            let capW = ceil(keySize.width) + capPadX * 2
-            let capH: CGFloat = 14.5
-            let innerGap: CGFloat = 4.5
-            let totalContentW = capW + innerGap + ceil(labelSize.width)
-            let startX = rect.midX - totalContentW * 0.5
-
-            // Mini standing Resplendent keycap
-            let capRect = CGRect(x: startX, y: rect.midY - capH * 0.5, width: capW, height: capH)
-            let capWallPath = CGPath(roundedRect: capRect.offsetBy(dx: 0, dy: 1.0), cornerWidth: 3.8, cornerHeight: 3.8, transform: nil)
-            ctx.addPath(capWallPath)
-            ctx.setFillColor(ResplendentPalette.keyWallNeutral.cgColor)
-            ctx.fillPath()
-
-            let capFacePath = CGPath(roundedRect: capRect, cornerWidth: 3.8, cornerHeight: 3.8, transform: nil)
-            ctx.addPath(capFacePath)
-            ctx.setFillColor((isHovered ? ResplendentPalette.surfaceKey : ResplendentPalette.sunkWell).cgColor)
-            ctx.fillPath()
-            ctx.addPath(capFacePath)
-            ctx.setStrokeColor((isHovered ? slot.item.accent.withAlphaComponent(0.55) : ResplendentPalette.inkPrimary.withAlphaComponent(0.13)).cgColor)
-            ctx.setLineWidth(0.75)
-            ctx.strokePath()
+            let gap: CGFloat = 3.5
+            let contentW = keySize.width + gap + labelSize.width
+            let startX = rect.midX - contentW * 0.5
 
             nsKey.draw(
-                at: CGPoint(x: capRect.midX - keySize.width * 0.5, y: capRect.midY - keySize.height * 0.5 + 0.1),
+                at: CGPoint(x: startX, y: rect.midY - keySize.height * 0.5 + 0.2),
                 withAttributes: keyAttrs
             )
             nsLabel.draw(
-                at: CGPoint(x: capRect.maxX + innerGap, y: rect.midY - labelSize.height * 0.5 + 0.2),
+                at: CGPoint(x: startX + keySize.width + gap, y: rect.midY - labelSize.height * 0.5 + 0.1),
                 withAttributes: labelAttrs
             )
-        }
 
+            // Quiet middle dot separator between hotkey pairs
+            if idx < slots.count - 1 {
+                let nextRect = slots[idx + 1].rect
+                let dotX = (rect.maxX + nextRect.minX) * 0.5
+                let dotR: CGFloat = 1.15
+                ctx.setFillColor(ResplendentPalette.hairline.cgColor)
+                ctx.fillEllipse(in: CGRect(x: dotX - dotR, y: rect.midY - dotR, width: dotR * 2, height: dotR * 2))
+            }
+        }
         ctx.restoreGState()
     }
 
