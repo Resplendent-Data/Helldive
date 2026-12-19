@@ -341,6 +341,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.onQuitRequested = { [weak self] in
             self?.quitApp()
         }
+        overlay.onToggleCommandBarRequested = { [weak self] in
+            self?.commandBar.toggle()
+        }
+        overlay.onToggleVoiceRequested = { [weak self] in
+            self?.toggleVoiceMode()
+        }
+        overlay.onTogglePauseRequested = { [weak self] in
+            self?.handleTogglePauseHotkey()
+        }
+        overlay.onEmergencyAbortRequested = { [weak self] in
+            self?.handleInterrupt(mode: .aborted, message: "Emergency stop (Esc×2)")
+        }
 
         voiceEngine.onStateChanged = { [weak self] state, message in
             guard let self else { return }

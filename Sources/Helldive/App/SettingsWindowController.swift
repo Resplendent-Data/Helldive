@@ -314,6 +314,15 @@ private struct SettingsWindowView: View {
         ("max", "MAX"),
     ]
 
+    private let hotkeyRows: [(key: String, label: String)] = [
+        ("⌥Space", "Command Deck"),
+        ("⌥⇧V", "Voice / Mute Mic"),
+        ("⌥⇧P", "Pause / Resume"),
+        ("⌥⇧X", "Clear Overlays"),
+        ("Esc×2", "Emergency Abort"),
+        ("⌘,", "Open Settings"),
+    ]
+
     var body: some View {
         ZStack {
             SettingsTheme.chassis
@@ -502,6 +511,48 @@ private struct SettingsWindowView: View {
                         }
                     }
 
+                    // Tactile Hotkeys reference card
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("HOTKEYS")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .tracking(0.85)
+                            .foregroundStyle(SettingsTheme.inkSecondary)
+                            .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 0.8)
+
+                        let leftCol = Array(hotkeyRows.prefix(3))
+                        let rightCol = Array(hotkeyRows.dropFirst(3))
+                        HStack(alignment: .top, spacing: 14) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(leftCol, id: \.key) { item in
+                                    hotkeyLegendRow(key: item.key, label: item.label)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(rightCol, id: \.key) { item in
+                                    hotkeyLegendRow(key: item.key, label: item.label)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 9)
+                        .background(
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                    .fill(Color.white.opacity(0.84))
+                                    .offset(y: 1.0)
+                                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                    .fill(SettingsTheme.well)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                            .strokeBorder(SettingsTheme.ink.opacity(0.11), lineWidth: 0.85)
+                                    )
+                            }
+                        )
+                    }
+
                     if let err = model.errorMessage {
                         HStack(spacing: 6) {
                             RoundedRectangle(cornerRadius: 1.5)
@@ -617,7 +668,36 @@ private struct SettingsWindowView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(SettingsTheme.ink.opacity(0.16), lineWidth: 1.0)
         )
-        .frame(width: 520, height: 472)
+        .frame(width: 520, height: 596)
+    }
+
+    @ViewBuilder
+    private func hotkeyLegendRow(key: String, label: String) -> some View {
+        HStack(spacing: 8) {
+            Text(key)
+                .font(.system(size: 9.6, weight: .bold, design: .monospaced))
+                .foregroundStyle(SettingsTheme.ink)
+                .frame(minWidth: 50)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(SettingsTheme.keyWall)
+                            .offset(y: 1.3)
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(SettingsTheme.surfaceKey)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(SettingsTheme.ink.opacity(0.12), lineWidth: 0.75)
+                            )
+                    }
+                )
+            Text(label)
+                .font(.system(size: 11.2, weight: .medium))
+                .foregroundStyle(SettingsTheme.inkSecondary)
+                .lineLimit(1)
+        }
     }
 }
 
@@ -635,7 +715,7 @@ public final class SettingsWindowController: NSObject {
 
     public override init() {
         let width: CGFloat = 520
-        let height: CGFloat = 472
+        let height: CGFloat = 596
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(
             x: screenFrame.midX - width * 0.5,

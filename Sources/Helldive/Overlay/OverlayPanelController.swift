@@ -17,6 +17,10 @@ public final class OverlayPanelController {
     public var onClearAllRequested: (() -> Void)?
     public var onOpenSettingsRequested: (() -> Void)?
     public var onQuitRequested: (() -> Void)?
+    public var onToggleCommandBarRequested: (() -> Void)?
+    public var onToggleVoiceRequested: (() -> Void)?
+    public var onTogglePauseRequested: (() -> Void)?
+    public var onEmergencyAbortRequested: (() -> Void)?
 
     private nonisolated static let closeHoverLock = OSAllocatedUnfairLock(initialState: false)
     public nonisolated static var isPointerOverCloseButton: Bool {
@@ -102,6 +106,18 @@ public final class OverlayPanelController {
             }
             canvas.onQuitRequested = { [weak self] in
                 self?.onQuitRequested?()
+            }
+            canvas.onToggleCommandBarRequested = { [weak self] in
+                self?.onToggleCommandBarRequested?()
+            }
+            canvas.onToggleVoiceRequested = { [weak self] in
+                self?.onToggleVoiceRequested?()
+            }
+            canvas.onTogglePauseRequested = { [weak self] in
+                self?.onTogglePauseRequested?()
+            }
+            canvas.onEmergencyAbortRequested = { [weak self] in
+                self?.onEmergencyAbortRequested?()
             }
             panel.contentView = canvas
             panel.orderFrontRegardless()

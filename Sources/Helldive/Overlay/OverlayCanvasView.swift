@@ -108,6 +108,10 @@ public final class OverlayCanvasView: NSView {
     public var onClearAllRequested: (() -> Void)?
     public var onOpenSettingsRequested: (() -> Void)?
     public var onQuitRequested: (() -> Void)?
+    public var onToggleCommandBarRequested: (() -> Void)?
+    public var onToggleVoiceRequested: (() -> Void)?
+    public var onTogglePauseRequested: (() -> Void)?
+    public var onEmergencyAbortRequested: (() -> Void)?
 
     // AI Cursor spring state (local view coordinates)
     private var cursorVisible: Bool = false
@@ -174,6 +178,21 @@ public final class OverlayCanvasView: NSView {
     private enum HUDControl: Equatable {
         case settings
         case quit
+        case hotkey(HUDHotkeyAction)
+    }
+    private enum HUDHotkeyAction: Equatable {
+        case commandBar
+        case toggleVoice
+        case togglePause
+        case clearOverlays
+        case emergencyAbort
+    }
+    private struct HUDHotkeyItem: Equatable {
+        let action: HUDHotkeyAction
+        let key: String
+        let label: String
+        let accent: NSColor
+        let emphasize: Bool
     }
     private var hoveredHUDControl: HUDControl?
     private var cardCountdownTimer: Timer?
@@ -218,7 +237,7 @@ public final class OverlayCanvasView: NSView {
 
     private var hudDirtyRect: CGRect {
         let w = min(bounds.width, 550)
-        return CGRect(x: (bounds.width - w) * 0.5, y: 12, width: w, height: 124)
+        return CGRect(x: (bounds.width - w) * 0.5, y: 12, width: w, height: 142)
     }
 
     public override init(frame frameRect: NSRect) {
@@ -487,7 +506,7 @@ public final class OverlayCanvasView: NSView {
                 let anchor = toLocal(item.anchorQuartzPoint)
                 let initialOrigin = CGPoint(
                     x: min(max(anchor.x + 36, 20), max(20, bounds.width - measured.size.width - 20)),
-                    y: min(max(anchor.y - measured.size.height * 0.5, 124), max(124, bounds.height - measured.size.height - 24))
+                    y: min(max(anchor.y - measured.size.height * 0.5, 148), max(148, bounds.height - measured.size.height - 24))
                 )
                 updated.append(AnimatedCard(
                     annotation: item,
@@ -532,6 +551,23 @@ public final class OverlayCanvasView: NSView {
                 hoveredHUDControl = nil
                 setNeedsDisplay(hudDirtyRect)
                 onQuitRequested?()
+                return
+            }
+            for slot in hudHotkeySlots() where slot.rect.insetBy(dx: -2, dy: -3).contains(local) {
+                hoveredHUDControl = nil
+                setNeedsDisplay(hudDirtyRect)
+                switch slot.item.action {
+                case .commandBar:
+                    onToggleCommandBarRequested?()
+                case .toggleVoice:
+                    onToggleVoiceRequested?()
+                case .togglePause:
+                    onTogglePauseRequested?()
+                case .clearOverlays:
+                    onClearAllRequested?()
+                case .emergencyAbort:
+                    onEmergencyAbortRequested?()
+                }
                 return
             }
         }
@@ -579,6 +615,11 @@ public final class OverlayCanvasView: NSView {
                 newHoveredHUD = .settings
             } else if hudQuitButtonRect().insetBy(dx: -2, dy: -4).contains(local) {
                 newHoveredHUD = .quit
+            } else {
+                for slot in hudHotkeySlots() where slot.rect.insetBy(dx: -2, dy: -3).contains(local) {
+                    newHoveredHUD = .hotkey(slot.item.action)
+                    break
+                }
             }
         }
 
@@ -628,6 +669,67 @@ public final class OverlayCanvasView: NSView {
         let pill = hudPillRect()
         let btnSize: CGFloat = 22.0
         return CGRect(x: pill.maxX - 27.0, y: pill.midY - btnSize * 0.5, width: btnSize, height: btnSize)
+    }
+
+    private func hudHotkeyBarRect() -> CGRect {
+        let pill = hudPillRect()
+        let barW: CGFloat = min(bounds.width - 80.0, 344.0)
+        let barH: CGFloat = 24.0
+        return CGRect(x: (bounds.width - barW) * 0.5, y: pill.maxY + 6.0, width: barW, height: barH)
+    }
+
+    /// Context-aware hotkeys currently actionable for Helldive's live state (always fits inside the fixed 344x24 bar).
+    private func activeHUDHotkeys() -> [HUDHotkeyItem] {
+        let voiceLabel = telemetry.voiceActive ? "MUTE" : "VOICE"
+        let hasOverlays = !cards.isEmpty || !drawings.isEmpty
+
+        switch telemetry.mode {
+        case .thinkingFast, .acting, .thinkingDeep, .multiStep, .prewarming:
+            return [
+                HUDHotkeyItem(action: .togglePause, key: "⌥⇧P", label: "PAUSE", accent: ResplendentPalette.brandGoldDeep, emphasize: true),
+                HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: telemetry.voiceActive ? "MUTE" : "TALK", accent: ResplendentPalette.statusSuccessInk, emphasize: false),
+                HUDHotkeyItem(action: .emergencyAbort, key: "ESC×2", label: "ABORT", accent: ResplendentPalette.statusDanger, emphasize: false),
+            ]
+        case .paused, .humanOverride:
+            return [
+                HUDHotkeyItem(action: .togglePause, key: "⌥⇧P", label: "RESUME", accent: ResplendentPalette.violet, emphasize: true),
+                HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: telemetry.voiceActive ? "MUTE" : "STEER", accent: ResplendentPalette.statusSuccessInk, emphasize: false),
+                HUDHotkeyItem(action: .emergencyAbort, key: "ESC×2", label: "ABORT", accent: ResplendentPalette.statusDanger, emphasize: false),
+            ]
+        case .aborted, .error:
+            return [
+                HUDHotkeyItem(action: .commandBar, key: "⌥Space", label: "TYPE", accent: ResplendentPalette.violet, emphasize: false),
+                HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: voiceLabel, accent: ResplendentPalette.statusSuccessInk, emphasize: false),
+                HUDHotkeyItem(action: .clearOverlays, key: "⌥⇧X", label: "CLEAR", accent: ResplendentPalette.inkSecondary, emphasize: false),
+            ]
+        case .idle:
+            var items: [HUDHotkeyItem] = [
+                HUDHotkeyItem(action: .commandBar, key: "⌥Space", label: "TYPE", accent: ResplendentPalette.violet, emphasize: false),
+                HUDHotkeyItem(action: .toggleVoice, key: "⌥⇧V", label: voiceLabel, accent: ResplendentPalette.statusSuccessInk, emphasize: telemetry.voiceActive),
+            ]
+            if hasOverlays {
+                items.append(HUDHotkeyItem(action: .clearOverlays, key: "⌥⇧X", label: "CLEAR", accent: ResplendentPalette.violet, emphasize: true))
+            } else {
+                items.append(HUDHotkeyItem(action: .clearOverlays, key: "⌥⇧X", label: "CLEAR", accent: ResplendentPalette.inkMuted, emphasize: false))
+            }
+            return items
+        }
+    }
+
+    private func hudHotkeySlots() -> [(item: HUDHotkeyItem, rect: CGRect)] {
+        let items = activeHUDHotkeys()
+        guard !items.isEmpty else { return [] }
+        let bar = hudHotkeyBarRect()
+        let padX: CGFloat = 5.0
+        let gap: CGFloat = 4.0
+        let innerW = bar.width - padX * 2 - gap * CGFloat(max(0, items.count - 1))
+        let slotW = innerW / CGFloat(items.count)
+        let slotH = bar.height - 6.0
+        let slotY = bar.minY + 3.0
+        return items.enumerated().map { idx, item in
+            let x = bar.minX + padX + CGFloat(idx) * (slotW + gap)
+            return (item, CGRect(x: x, y: slotY, width: slotW, height: slotH))
+        }
     }
 
     private func closeButtonRect(for card: AnimatedCard) -> CGRect {
@@ -2633,7 +2735,11 @@ public final class OverlayCanvasView: NSView {
 
         ctx.restoreGState()
 
-        // MARK: 2. Separate Fixed-Size Content Readout Tray Underneath (ALWAYS 468 x 32 pt, never resizes)
+        // MARK: 2. Fixed-Size Contextual Hotkeys Bar Docked Directly Under the Top Pill (ALWAYS 344 x 24 pt)
+        let hotkeyBar = hudHotkeyBarRect()
+        drawHUDHotkeyBar(in: hotkeyBar, ctx: ctx)
+
+        // MARK: 3. Separate Fixed-Size Content Readout Tray Underneath (ALWAYS 468 x 32 pt, never resizes)
         let isPassiveIdleCopy = !isVoiceSpeakingNow && !isActiveWork && telemetry.mode == .idle && !showDebugMask && !telemetry.dryRunMode && (
             rawStatus.isEmpty
                 || rawStatus.hasPrefix("Ready")
@@ -2675,7 +2781,7 @@ public final class OverlayCanvasView: NSView {
         // Constant readout tray geometry: fixed 468 x 32 pt (clamped only on ultra-narrow displays)
         let trayW: CGFloat = min(bounds.width - 80.0, 468.0)
         let trayH: CGFloat = 32.0
-        let trayRect = CGRect(x: (bounds.width - trayW) * 0.5, y: pillRect.maxY + 9.0, width: trayW, height: trayH)
+        let trayRect = CGRect(x: (bounds.width - trayW) * 0.5, y: hotkeyBar.maxY + 6.0, width: trayW, height: trayH)
         let trayR: CGFloat = 9.5
 
         ctx.saveGState()
@@ -2725,6 +2831,102 @@ public final class OverlayCanvasView: NSView {
     }
 
     // MARK: - Resplendent Tactile Hardware Primitives & 5x5 Voxel Matrix Renderer
+
+    /// Fixed-size tactile contextual hotkey bar docked right under the top pill, showing the exact actions
+    /// available right now (both readable at a glance and 1-click clickable).
+    private func drawHUDHotkeyBar(in barRect: CGRect, ctx: CGContext) {
+        let slots = hudHotkeySlots()
+        guard !slots.isEmpty else { return }
+
+        ctx.saveGState()
+        drawStandingKeyRect(
+            barRect,
+            radius: 8.0,
+            faceColor: ResplendentPalette.surfaceKey,
+            wallColor: ResplendentPalette.keyWallNeutral,
+            wallHeight: 1.8,
+            borderColor: ResplendentPalette.inkPrimary.withAlphaComponent(0.13),
+            alpha: 0.965,
+            shadowBlur: 8.0,
+            in: ctx
+        )
+
+        let keyFont = NSFont.monospacedSystemFont(ofSize: 8.6, weight: .bold)
+        let labelFont = NSFont.monospacedSystemFont(ofSize: 8.4, weight: .bold)
+
+        for slot in slots {
+            let isHovered = hoveredHUDControl == .hotkey(slot.item.action)
+            let rect = slot.rect
+            let slotR: CGFloat = 5.5
+
+            if isHovered {
+                let hoverPath = CGPath(roundedRect: rect, cornerWidth: slotR, cornerHeight: slotR, transform: nil)
+                ctx.addPath(hoverPath)
+                ctx.setFillColor(slot.item.accent.withAlphaComponent(0.12).cgColor)
+                ctx.fillPath()
+                ctx.addPath(hoverPath)
+                ctx.setStrokeColor(slot.item.accent.withAlphaComponent(0.45).cgColor)
+                ctx.setLineWidth(0.85)
+                ctx.strokePath()
+            } else if slot.item.emphasize {
+                let emphPath = CGPath(roundedRect: rect, cornerWidth: slotR, cornerHeight: slotR, transform: nil)
+                ctx.addPath(emphPath)
+                ctx.setFillColor(slot.item.accent.withAlphaComponent(0.07).cgColor)
+                ctx.fillPath()
+            }
+
+            let keyAttrs: [NSAttributedString.Key: Any] = [
+                .font: keyFont,
+                .foregroundColor: isHovered ? slot.item.accent : ResplendentPalette.inkPrimary,
+            ]
+            let labelAttrs: [NSAttributedString.Key: Any] = [
+                .font: labelFont,
+                .foregroundColor: isHovered
+                    ? slot.item.accent
+                    : (slot.item.emphasize ? slot.item.accent : ResplendentPalette.inkMuted),
+                .kern: 0.45,
+            ]
+
+            let nsKey = slot.item.key as NSString
+            let nsLabel = slot.item.label as NSString
+            let keySize = nsKey.size(withAttributes: keyAttrs)
+            let labelSize = nsLabel.size(withAttributes: labelAttrs)
+
+            let capPadX: CGFloat = 4.5
+            let capW = ceil(keySize.width) + capPadX * 2
+            let capH: CGFloat = 14.5
+            let innerGap: CGFloat = 4.5
+            let totalContentW = capW + innerGap + ceil(labelSize.width)
+            let startX = rect.midX - totalContentW * 0.5
+
+            // Mini standing Resplendent keycap
+            let capRect = CGRect(x: startX, y: rect.midY - capH * 0.5, width: capW, height: capH)
+            let capWallPath = CGPath(roundedRect: capRect.offsetBy(dx: 0, dy: 1.0), cornerWidth: 3.8, cornerHeight: 3.8, transform: nil)
+            ctx.addPath(capWallPath)
+            ctx.setFillColor(ResplendentPalette.keyWallNeutral.cgColor)
+            ctx.fillPath()
+
+            let capFacePath = CGPath(roundedRect: capRect, cornerWidth: 3.8, cornerHeight: 3.8, transform: nil)
+            ctx.addPath(capFacePath)
+            ctx.setFillColor((isHovered ? ResplendentPalette.surfaceKey : ResplendentPalette.sunkWell).cgColor)
+            ctx.fillPath()
+            ctx.addPath(capFacePath)
+            ctx.setStrokeColor((isHovered ? slot.item.accent.withAlphaComponent(0.55) : ResplendentPalette.inkPrimary.withAlphaComponent(0.13)).cgColor)
+            ctx.setLineWidth(0.75)
+            ctx.strokePath()
+
+            nsKey.draw(
+                at: CGPoint(x: capRect.midX - keySize.width * 0.5, y: capRect.midY - keySize.height * 0.5 + 0.1),
+                withAttributes: keyAttrs
+            )
+            nsLabel.draw(
+                at: CGPoint(x: capRect.maxX + innerGap, y: rect.midY - labelSize.height * 0.5 + 0.2),
+                withAttributes: labelAttrs
+            )
+        }
+
+        ctx.restoreGState()
+    }
 
     /// Compact tactile micro-keycap for the top HUD pill's Settings (gear) and Quit (X) controls.
     private func drawHUDMicroKey(
