@@ -367,6 +367,30 @@ private func firstPresent<T>(_ values: T?...) -> T? {
     return nil
 }
 
+/// Decodes a Double even when a model occasionally quotes numeric coordinates as strings (e.g. `{"x":"250","y":78}`).
+private func decodeFlexibleDouble<K: CodingKey>(from container: KeyedDecodingContainer<K>, key: K) -> Double? {
+    if let d = try? container.decodeIfPresent(Double.self, forKey: key) {
+        return d
+    }
+    if let s = try? container.decodeIfPresent(String.self, forKey: key) {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let d = Double(trimmed) { return d }
+    }
+    return nil
+}
+
+/// Decodes a `[Double]` array even if any elements were emitted as numeric strings (e.g. `["10","20","30","40"]`).
+private func decodeFlexibleDoubleArray<K: CodingKey>(from container: KeyedDecodingContainer<K>, key: K) -> [Double]? {
+    if let arr = try? container.decodeIfPresent([Double].self, forKey: key) {
+        return arr
+    }
+    if let strs = try? container.decodeIfPresent([String].self, forKey: key) {
+        let parsed = strs.compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return parsed.count == strs.count && !parsed.isEmpty ? parsed : nil
+    }
+    return nil
+}
+
 /// Decodes point lists flexibly whether the VLM emits `[[x, y], ...]`, `[{"x": ..., "y": ...}, ...]`, or flat `[x1, y1, x2, y2, ...]`.
 private func decodeFlexiblePoints<K: CodingKey>(from container: KeyedDecodingContainer<K>, key: K) -> [[Double]]? {
     if let nested = try? container.decodeIfPresent([[Double]].self, forKey: key) {
@@ -503,13 +527,13 @@ public struct DrawShapeSpec: Codable, Sendable {
         self.target = try c.decodeIfPresent(String.self, forKey: .target)
 
         let fromPair: [Double]? = firstPresent(
-            try? a.decodeIfPresent([Double].self, forKey: .from),
-            try? a.decodeIfPresent([Double].self, forKey: .start),
-            try? a.decodeIfPresent([Double].self, forKey: .center)
+            decodeFlexibleDoubleArray(from: a, key: .from),
+            decodeFlexibleDoubleArray(from: a, key: .start),
+            decodeFlexibleDoubleArray(from: a, key: .center)
         )
         let toPair: [Double]? = firstPresent(
-            try? a.decodeIfPresent([Double].self, forKey: .to),
-            try? a.decodeIfPresent([Double].self, forKey: .end)
+            decodeFlexibleDoubleArray(from: a, key: .to),
+            decodeFlexibleDoubleArray(from: a, key: .end)
         )
         let fromX: Double? = (fromPair != nil && fromPair!.count >= 2) ? fromPair![0] : nil
         let fromY: Double? = (fromPair != nil && fromPair!.count >= 2) ? fromPair![1] : nil
@@ -517,58 +541,58 @@ public struct DrawShapeSpec: Codable, Sendable {
         let toY: Double? = (toPair != nil && toPair!.count >= 2) ? toPair![1] : nil
 
         self.x = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .x),
-            try? a.decodeIfPresent(Double.self, forKey: .cx),
-            try? a.decodeIfPresent(Double.self, forKey: .x1),
-            try? a.decodeIfPresent(Double.self, forKey: .start_x),
+            decodeFlexibleDouble(from: c, key: .x),
+            decodeFlexibleDouble(from: a, key: .cx),
+            decodeFlexibleDouble(from: a, key: .x1),
+            decodeFlexibleDouble(from: a, key: .start_x),
             fromX
         )
         self.y = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .y),
-            try? a.decodeIfPresent(Double.self, forKey: .cy),
-            try? a.decodeIfPresent(Double.self, forKey: .y1),
-            try? a.decodeIfPresent(Double.self, forKey: .start_y),
+            decodeFlexibleDouble(from: c, key: .y),
+            decodeFlexibleDouble(from: a, key: .cy),
+            decodeFlexibleDouble(from: a, key: .y1),
+            decodeFlexibleDouble(from: a, key: .start_y),
             fromY
         )
         self.endX = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .endX),
-            try? a.decodeIfPresent(Double.self, forKey: .x2),
-            try? a.decodeIfPresent(Double.self, forKey: .to_x),
+            decodeFlexibleDouble(from: c, key: .endX),
+            decodeFlexibleDouble(from: a, key: .x2),
+            decodeFlexibleDouble(from: a, key: .to_x),
             toX
         )
         self.endY = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .endY),
-            try? a.decodeIfPresent(Double.self, forKey: .y2),
-            try? a.decodeIfPresent(Double.self, forKey: .to_y),
+            decodeFlexibleDouble(from: c, key: .endY),
+            decodeFlexibleDouble(from: a, key: .y2),
+            decodeFlexibleDouble(from: a, key: .to_y),
             toY
         )
 
         self.radius = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .radius),
-            try? a.decodeIfPresent(Double.self, forKey: .r)
+            decodeFlexibleDouble(from: c, key: .radius),
+            decodeFlexibleDouble(from: a, key: .r)
         )
         self.rx = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .rx),
-            try? a.decodeIfPresent(Double.self, forKey: .radius_x)
+            decodeFlexibleDouble(from: c, key: .rx),
+            decodeFlexibleDouble(from: a, key: .radius_x)
         )
         self.ry = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .ry),
-            try? a.decodeIfPresent(Double.self, forKey: .radius_y)
+            decodeFlexibleDouble(from: c, key: .ry),
+            decodeFlexibleDouble(from: a, key: .radius_y)
         )
         self.width = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .width),
-            try? a.decodeIfPresent(Double.self, forKey: .w)
+            decodeFlexibleDouble(from: c, key: .width),
+            decodeFlexibleDouble(from: a, key: .w)
         )
         self.height = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .height),
-            try? a.decodeIfPresent(Double.self, forKey: .h)
+            decodeFlexibleDouble(from: c, key: .height),
+            decodeFlexibleDouble(from: a, key: .h)
         )
 
         self.box = firstPresent(
-            try? c.decodeIfPresent([Double].self, forKey: .box),
-            try? a.decodeIfPresent([Double].self, forKey: .rect),
-            try? a.decodeIfPresent([Double].self, forKey: .bounds),
-            try? a.decodeIfPresent([Double].self, forKey: .bbox)
+            decodeFlexibleDoubleArray(from: c, key: .box),
+            decodeFlexibleDoubleArray(from: a, key: .rect),
+            decodeFlexibleDoubleArray(from: a, key: .bounds),
+            decodeFlexibleDoubleArray(from: a, key: .bbox)
         )
 
         self.points = firstPresent(
@@ -1034,13 +1058,13 @@ public struct AgentDecision: Codable, Sendable {
         self.modifiers = try? c.decodeIfPresent([String].self, forKey: .modifiers)
 
         let fromPair: [Double]? = firstPresent(
-            try? e.decodeIfPresent([Double].self, forKey: .from),
-            try? e.decodeIfPresent([Double].self, forKey: .start),
-            try? e.decodeIfPresent([Double].self, forKey: .center)
+            decodeFlexibleDoubleArray(from: e, key: .from),
+            decodeFlexibleDoubleArray(from: e, key: .start),
+            decodeFlexibleDoubleArray(from: e, key: .center)
         )
         let toPair: [Double]? = firstPresent(
-            try? e.decodeIfPresent([Double].self, forKey: .to),
-            try? e.decodeIfPresent([Double].self, forKey: .end)
+            decodeFlexibleDoubleArray(from: e, key: .to),
+            decodeFlexibleDoubleArray(from: e, key: .end)
         )
         let fromX: Double? = (fromPair != nil && fromPair!.count >= 2) ? fromPair![0] : nil
         let fromY: Double? = (fromPair != nil && fromPair!.count >= 2) ? fromPair![1] : nil
@@ -1048,33 +1072,33 @@ public struct AgentDecision: Codable, Sendable {
         let toY: Double? = (toPair != nil && toPair!.count >= 2) ? toPair![1] : nil
 
         self.x = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .x),
-            try? e.decodeIfPresent(Double.self, forKey: .cx),
-            try? e.decodeIfPresent(Double.self, forKey: .x1),
+            decodeFlexibleDouble(from: c, key: .x),
+            decodeFlexibleDouble(from: e, key: .cx),
+            decodeFlexibleDouble(from: e, key: .x1),
             fromX
         )
         self.y = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .y),
-            try? e.decodeIfPresent(Double.self, forKey: .cy),
-            try? e.decodeIfPresent(Double.self, forKey: .y1),
+            decodeFlexibleDouble(from: c, key: .y),
+            decodeFlexibleDouble(from: e, key: .cy),
+            decodeFlexibleDouble(from: e, key: .y1),
             fromY
         )
         self.endX = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .endX),
-            try? e.decodeIfPresent(Double.self, forKey: .x2),
+            decodeFlexibleDouble(from: c, key: .endX),
+            decodeFlexibleDouble(from: e, key: .x2),
             toX
         )
         self.endY = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .endY),
-            try? e.decodeIfPresent(Double.self, forKey: .y2),
+            decodeFlexibleDouble(from: c, key: .endY),
+            decodeFlexibleDouble(from: e, key: .y2),
             toY
         )
 
         self.box = firstPresent(
-            try? c.decodeIfPresent([Double].self, forKey: .box),
-            try? e.decodeIfPresent([Double].self, forKey: .rect),
-            try? e.decodeIfPresent([Double].self, forKey: .bounds),
-            try? e.decodeIfPresent([Double].self, forKey: .bbox)
+            decodeFlexibleDoubleArray(from: c, key: .box),
+            decodeFlexibleDoubleArray(from: e, key: .rect),
+            decodeFlexibleDoubleArray(from: e, key: .bounds),
+            decodeFlexibleDoubleArray(from: e, key: .bbox)
         )
 
         self.text = try? c.decodeIfPresent(String.self, forKey: .text)
@@ -1084,8 +1108,8 @@ public struct AgentDecision: Codable, Sendable {
         self.thenKeys = (try? c.decodeIfPresent([String].self, forKey: .thenKeys))
             ?? (try? c.decodeIfPresent(String.self, forKey: .thenKeys)).map { [$0] }
         self.scrollDirection = try? c.decodeIfPresent(String.self, forKey: .scrollDirection)
-        self.scrollDeltaY = try? c.decodeIfPresent(Double.self, forKey: .scrollDeltaY)
-        self.scrollDeltaX = try? c.decodeIfPresent(Double.self, forKey: .scrollDeltaX)
+        self.scrollDeltaY = decodeFlexibleDouble(from: c, key: .scrollDeltaY)
+        self.scrollDeltaX = decodeFlexibleDouble(from: c, key: .scrollDeltaX)
         self.windowPreset = try? c.decodeIfPresent(String.self, forKey: .windowPreset)
         self.dismissOverlays = firstPresent(
             try? c.decodeIfPresent([String].self, forKey: .dismissOverlays),
@@ -1095,13 +1119,13 @@ public struct AgentDecision: Codable, Sendable {
         self.speak = try? c.decodeIfPresent(String.self, forKey: .speak)
         self.explainPrompt = try? c.decodeIfPresent(String.self, forKey: .explainPrompt)
         self.timeoutSeconds = firstPresent(
-            try? c.decodeIfPresent(Double.self, forKey: .timeoutSeconds),
-            try? e.decodeIfPresent(Double.self, forKey: .seconds),
-            try? e.decodeIfPresent(Double.self, forKey: .wait_s),
-            try? e.decodeIfPresent(Double.self, forKey: .delay_s),
-            try? e.decodeIfPresent(Double.self, forKey: .timeout),
-            try? e.decodeIfPresent(Double.self, forKey: .sec),
-            try? e.decodeIfPresent(Double.self, forKey: .secs)
+            decodeFlexibleDouble(from: c, key: .timeoutSeconds),
+            decodeFlexibleDouble(from: e, key: .seconds),
+            decodeFlexibleDouble(from: e, key: .wait_s),
+            decodeFlexibleDouble(from: e, key: .delay_s),
+            decodeFlexibleDouble(from: e, key: .timeout),
+            decodeFlexibleDouble(from: e, key: .sec),
+            decodeFlexibleDouble(from: e, key: .secs)
         )
         self.wakeOnChange = firstPresent(
             try? c.decodeIfPresent(Bool.self, forKey: .wakeOnChange),

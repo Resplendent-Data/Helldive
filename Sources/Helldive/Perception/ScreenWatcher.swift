@@ -27,6 +27,10 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
     private var stream: SCStream?
     private var currentDisplay: DisplayGeometry?
     private var frameCounter: UInt64 = 0
+    private var lastFrameReceivedAt: CFAbsoluteTime = 0
+    private var isRestartingStream: Bool = false
+    private var screenChangeObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
 
     // Protected strictly by captureQueue
     private var latestPixelBuffer: CVPixelBuffer?
@@ -60,6 +64,29 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
 
     public override init() {
         super.init()
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            DiagnosticsLog.log("ScreenWatcher display configuration changed -> refreshing SCStream")
+            Task { await self.restartStream(targetDisplayID: nil, reason: "display_changed") }
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            DiagnosticsLog.log("ScreenWatcher system woke from sleep -> refreshing SCStream")
+            Task { await self.restartStream(targetDisplayID: nil, reason: "system_wake") }
+        }
+    }
+
+    deinit {
+        if let obs = screenChangeObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
     }
 
     public static func hasScreenRecordingPermission() -> Bool {
@@ -111,9 +138,22 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         let newStream = SCStream(filter: filter, configuration: config, delegate: self)
         try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
 
+        // Stop any prior stream cleanly before opening the new one
+        let oldStream: SCStream? = captureQueue.sync {
+            let s = self.stream
+            self.stream = nil
+            return s
+        }
+        if let oldStream {
+            try? await oldStream.stopCapture()
+        }
+
         captureQueue.sync {
             self.currentDisplay = geometry
             self.latestDisplay = geometry
+            self.latestPixelBuffer = nil
+            self.latestSnapshot = nil
+            self.lastFrameReceivedAt = 0
             self.isRunning = true
             self.lastEncodedLuma = nil
             self.lastSampleLuma = nil
@@ -125,6 +165,72 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             self.stream = newStream
         }
         DiagnosticsLog.log("ScreenWatcher started on display \(scDisplay.displayID) quartzBounds=\(quartzBounds) capture=\(captureW)x\(captureH) excludedApps=\(excludedApps.count)")
+    }
+
+    /// Restarts ScreenCaptureKit cleanly on `targetDisplayID` (defaulting to current main display)
+    /// and waits up to 450 ms for the first live pixel buffer to arrive.
+    public func restartStream(targetDisplayID: CGDirectDisplayID?, reason: String) async {
+        let shouldProceed: Bool = captureQueue.sync {
+            if self.isRestartingStream { return false }
+            self.isRestartingStream = true
+            return true
+        }
+        guard shouldProceed else { return }
+        defer { captureQueue.sync { self.isRestartingStream = false } }
+
+        do {
+            try await start(displayID: targetDisplayID)
+            let deadline = CFAbsoluteTimeGetCurrent() + 0.45
+            while CFAbsoluteTimeGetCurrent() < deadline {
+                let hasFrame = captureQueue.sync { self.latestPixelBuffer != nil }
+                if hasFrame { break }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+        } catch {
+            DiagnosticsLog.log("ScreenWatcher restart(\(reason)) failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Zero-overhead (<0.1ms fast-path) display & stream health guard called before each command step:
+    /// 1) If the active window sits on a DIFFERENT display than `currentDisplay`, switches `SCStream` to that display.
+    /// 2) If `SCStream` stopped, the captured display was unplugged/resized, or no pixel buffer exists,
+    ///    auto-restarts the stream cleanly (without false restarts on a static idle screen!).
+    public func ensureFreshStream(forWindowFrame windowFrame: CGRect?) async {
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        let activeDisplays: [CGDirectDisplayID] = (CGGetActiveDisplayList(16, &ids, &count) == .success && count > 0)
+            ? Array(ids.prefix(Int(count)))
+            : []
+
+        let desiredDisplayID: CGDirectDisplayID? = {
+            guard let wf = windowFrame, wf.width > 40, wf.height > 40, !activeDisplays.isEmpty else { return nil }
+            let center = CGPoint(x: wf.midX, y: wf.midY)
+            return activeDisplays.first(where: { CGDisplayBounds($0).contains(center) })
+        }()
+
+        let status: (needsRestart: Bool, targetID: CGDirectDisplayID?, reason: String) = captureQueue.sync {
+            if !self.isRunning || self.stream == nil || self.latestPixelBuffer == nil {
+                return (true, desiredDisplayID ?? CGMainDisplayID(), "stream_inactive")
+            }
+            if let cur = self.currentDisplay {
+                if !activeDisplays.isEmpty && !activeDisplays.contains(cur.displayID) {
+                    return (true, desiredDisplayID ?? CGMainDisplayID(), "display_disconnected")
+                }
+                if let want = desiredDisplayID, want != cur.displayID {
+                    return (true, want, "window_moved_display(\(cur.displayID)->\(want))")
+                }
+                let liveBounds = CGDisplayBounds(cur.displayID)
+                if liveBounds.width < 100 || liveBounds != cur.quartzBounds {
+                    return (true, desiredDisplayID ?? CGMainDisplayID(), "display_bounds_changed")
+                }
+            }
+            return (false, nil, "")
+        }
+
+        if status.needsRestart {
+            DiagnosticsLog.log("ScreenWatcher auto-recovering stream reason=\(status.reason)")
+            await restartStream(targetDisplayID: status.targetID, reason: status.reason)
+        }
     }
 
     public func stop() async {
@@ -364,8 +470,8 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         var latestDiffFromPre = 0.0
         var latestLocalDiffFromPre = 0.0
 
-        // Tiny initial yield (55ms) so OS delivers our synthetic click/keystroke to the app before first check
-        try? await Task.sleep(nanoseconds: 55_000_000)
+        // Tiny initial yield (35ms) so OS delivers our synthetic click/keystroke to the app before first check
+        try? await Task.sleep(nanoseconds: 35_000_000)
 
         while true {
             if Task.isCancelled || shouldCancel() {
@@ -439,7 +545,7 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
                 return (latestDiffFromPre, latestLocalDiffFromPre, ms, sawTitleChange, changedIdentity)
             }
 
-            try? await Task.sleep(nanoseconds: 45_000_000)
+            try? await Task.sleep(nanoseconds: 30_000_000)
         }
     }
 
@@ -1771,6 +1877,7 @@ extension ScreenWatcher: SCStreamOutput, SCStreamDelegate {
 
         // Always keep latest frame available on demand (zero-overhead pointer retain!)
         latestPixelBuffer = pixelBuffer
+        lastFrameReceivedAt = CFAbsoluteTimeGetCurrent()
 
         // In Pure-Vision mode (`backgroundPrewarmEnabled == false`), skip idle JPEG/OCR/oMLX spam completely!
         guard backgroundPrewarmEnabled else {
@@ -1815,7 +1922,16 @@ extension ScreenWatcher: SCStreamOutput, SCStreamDelegate {
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        let cb = onError
-        cb?("ScreenCaptureKit stopped: \(error.localizedDescription)")
+        DiagnosticsLog.log("ScreenCaptureKit stopped with error: \(error.localizedDescription) -> auto-restarting")
+        captureQueue.async {
+            if self.stream === stream {
+                self.stream = nil
+                self.isRunning = false
+            }
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            await self?.restartStream(targetDisplayID: nil, reason: "stream_error_recovery")
+        }
     }
 }

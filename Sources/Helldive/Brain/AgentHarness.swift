@@ -181,9 +181,9 @@ public final class HarnessSession: @unchecked Sendable {
         }
     }
 
-    /// Appends a completed turn to the FULL un-truncated session history (preserving reasoning tokens!).
-    /// Keeps raw image pixels only on the most recent prior turn (BEFORE + AFTER visual pair) while keeping
-    /// ALL earlier text observations, reasoning traces, JSON actions, and results intact until real compaction triggers.
+    /// Appends a completed turn to the append-only session history.
+    /// Historical turns are strictly text-only and immutable once appended (with a fixed reasoning cap)
+    /// so Ollama Cloud / oMLX KV prefix caches stay >90% hot across voice updates, app switches, and zooms!
     public func appendTurn(
         stepNumber: Int,
         observationHeader: String,
@@ -194,6 +194,7 @@ public final class HarnessSession: @unchecked Sendable {
         resultSummary: String,
         hadVisualChange: Bool?
     ) {
+        _ = frameBase64
         lastActivityAt = Date()
         if let changed = hadVisualChange {
             consecutiveNoChange = changed ? 0 : (consecutiveNoChange + 1)
@@ -201,16 +202,17 @@ public final class HarnessSession: @unchecked Sendable {
             consecutiveNoChange = 0
         }
 
-        for i in turnHistory.indices {
-            turnHistory[i].frameBase64 = nil
-        }
+        let trimmedThinking = assistantThinking.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cappedThinking = trimmedThinking.count > 2400
+            ? String(trimmedThinking.prefix(2400)) + "…"
+            : trimmedThinking
 
         turnHistory.append(HarnessTurnRecord(
             stepNumber: stepNumber,
             observationHeader: observationHeader,
-            frameBase64: frameBase64,
+            frameBase64: nil,
             userMessage: userMessage,
-            assistantThinking: assistantThinking.trimmingCharacters(in: .whitespacesAndNewlines),
+            assistantThinking: cappedThinking,
             assistantJSON: assistantJSON,
             resultSummary: resultSummary
         ))
@@ -279,8 +281,11 @@ public final class HarnessSession: @unchecked Sendable {
             return nil
         }()
 
+        // Keep `goal` strictly immutable (`originalGoal`) so Turn 0 never mutates when voice updates arrive
+        // (live user updates are recorded chronologically in each turn's `userMessage` / `liveUserMessages`),
+        // preserving 90%+ KV prefix cache hits across the entire session!
         return HarnessTurnContext(
-            goal: effectiveGoal,
+            goal: originalGoal,
             stepNumber: stepCount,
             stepBudget: stepBudget,
             plan: plan,
@@ -295,10 +300,10 @@ public final class HarnessSession: @unchecked Sendable {
         )
     }
 
-    /// Adaptive post-action settle window (perception hygiene only — waits for real UI paint before snapping the next frame).
+    /// Adaptive post-action settle window (perception hygiene only: fast exit on local UI, reactive settle on slow paints).
     public static func settleWindowMs(for decision: AgentDecision) -> (minMs: Int, maxMs: Int) {
         if decision.action == .focusApp {
-            return (95, 420)
+            return (70, 240)
         }
         let allKeys = (decision.keys ?? []) + (decision.thenKeys ?? []) + (decision.key.map { [$0] } ?? [])
         let hasSubmitKey = allKeys.contains { k in
@@ -306,12 +311,15 @@ public final class HarnessSession: @unchecked Sendable {
             return lc == "return" || lc == "enter" || lc == "numpadenter"
         }
         if hasSubmitKey {
-            return (260, 900)
+            return (180, 680)
+        }
+        if decision.action == .type || decision.action == .key || decision.action == .scroll {
+            return (65, 165)
         }
         if decision.action == .drag {
-            return (140, 380)
+            return (100, 240)
         }
-        return (110, 320)
+        return (80, 240)
     }
 }
 

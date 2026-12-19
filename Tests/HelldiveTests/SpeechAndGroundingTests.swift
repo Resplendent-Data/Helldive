@@ -176,11 +176,31 @@ struct SpeechActionRouterTests {
         #expect(alignedTypo == 2)
     }
 
-    @Test("Verbatim verification and high-risk action guardrails")
+    @Test("Verbatim verification allows leading spoken fillers and rejects hallucinations")
     func verbatimAndSafetyGuardrails() {
         let liveWords = SpeechActionRouter.tokenize("Open Gmail and email Kaira")
-        #expect(SpeechActionRouter.verifyVerbatimLeadingPrefix(chunk: "Open Gmail", against: liveWords) == 2)
+        let exact = SpeechActionRouter.verifyVerbatimLeadingPrefix(chunk: "Open Gmail", against: liveWords)
+        #expect(exact?.skipCount == 0 && exact?.matchedCount == 2)
         #expect(SpeechActionRouter.verifyVerbatimLeadingPrefix(chunk: "Launch Mail", against: liveWords) == nil)
+
+        // Real-world spoken fillers ("uh", "Yeah and I'll") that previously rejected 11/13 proactive commands
+        let uhOpen = SpeechActionRouter.tokenize("uh open Chrome and then hit sign with Google")
+        let m1 = SpeechActionRouter.verifyVerbatimLeadingPrefix(chunk: "open Chrome", against: uhOpen)
+        #expect(m1?.skipCount == 1 && m1?.matchedCount == 2)
+
+        let yeahInbox = SpeechActionRouter.tokenize("Yeah and I'll go to inbox and then look at Deborah")
+        let m2 = SpeechActionRouter.verifyVerbatimLeadingPrefix(chunk: "go to inbox", against: yeahInbox)
+        #expect(m2?.skipCount == 3 && m2?.matchedCount == 3)
+
+        // Still rejects hallucinated action even after fillers
+        #expect(SpeechActionRouter.verifyVerbatimLeadingPrefix(chunk: "delete inbox", against: yeahInbox) == nil)
+
+        // Pure backchannel filter
+        #expect(SpeechActionRouter.isPureBackchannel("Okay") == true)
+        #expect(SpeechActionRouter.isPureBackchannel("Uh huh") == true)
+        #expect(SpeechActionRouter.isPureBackchannel("All right") == true)
+        #expect(SpeechActionRouter.isPureBackchannel("Send the CSV") == false)
+        #expect(SpeechActionRouter.isPureBackchannel("The one uh yeah") == false)
 
         #expect(SpeechActionRouter.isSafeProactiveChunk(SpeechActionRouter.tokenize("Open Gmail")) == true)
         #expect(SpeechActionRouter.isSafeProactiveChunk(SpeechActionRouter.tokenize("Go to ClickUp")) == true)
@@ -349,5 +369,72 @@ struct BrainBackendURLTests {
 
         #expect(BrainBackendConfig.normalizedBaseURLString("  https://api.openai.com/v1/chat/completions/ ") == "https://api.openai.com/v1")
         #expect(BrainBackendConfig.normalizedBaseURLString("https://ollama.com///") == "https://ollama.com")
+    }
+}
+
+@Suite("Harness Speed, Decoding & Resume Reliability")
+struct HarnessSpeedAndReliabilityTests {
+    @Test("Decodes stringified coordinates in AgentDecision (e.g. x:\"250\")")
+    func decodesStringifiedCoordinates() throws {
+        let raw = #"{"x":"250","action":"drag","end_x":"23","end_y":139,"y":"78"}"#
+        let dec = try JSONDecoder().decode(AgentDecision.self, from: Data(raw.utf8))
+        #expect(dec.action == .drag)
+        #expect(dec.x == 250.0)
+        #expect(dec.y == 78.0)
+        #expect(dec.endX == 23.0)
+        #expect(dec.endY == 139.0)
+    }
+
+    @Test("Synthesizes 0-retry JSON from XML-tagged actions (<action>click</action> <x>960</x> <y>500</y>)")
+    func synthesizesXMLTaggedActions() throws {
+        let xmlClick = "<action>click</action> <x>960</x> <y>500</y> <target>Compose</target>"
+        let jsonStr = QwenOllamaClient.synthesizeJSONFromXMLTags(from: xmlClick)
+        #expect(jsonStr != nil)
+        let dec = try JSONDecoder().decode(AgentDecision.self, from: Data(jsonStr!.utf8))
+        #expect(dec.action == .click)
+        #expect(dec.x == 960.0)
+        #expect(dec.y == 500.0)
+        #expect(dec.target == "Compose")
+
+        let xmlType = "<action>type</action> <text>in:sent to:greg</text>"
+        let typeStr = QwenOllamaClient.synthesizeJSONFromXMLTags(from: xmlType)
+        #expect(typeStr != nil)
+        let typeDec = try JSONDecoder().decode(AgentDecision.self, from: Data(typeStr!.utf8))
+        #expect(typeDec.action == .type)
+        #expect(typeDec.text == "in:sent to:greg")
+    }
+
+    @Test("Turn 0 goal stays immutable across live voice updates and pause/resume finds pausedSession")
+    @MainActor
+    func immutableTurn0GoalAndPauseResume() {
+        let harness = AgentHarness()
+        let res = harness.resolveSession(for: "Open Chrome and check Wave", defaultReasoningEffort: "medium")
+        guard case let .fresh(session) = res else {
+            Issue.record("Expected fresh session")
+            return
+        }
+        session.stepCount = 3
+        session.enqueueUserMessage("Export November as CSV")
+
+        // Turn 0 goal MUST stay immutable (`originalGoal`) to preserve KV prefix cache hits!
+        let ctx = session.buildTurnContext(liveUserMessages: session.drainPendingUserMessages())
+        #expect(ctx.goal == "Open Chrome and check Wave")
+        #expect(ctx.liveUserMessages == ["Export November as CSV"])
+
+        // Pausing moves session to `pausedSession`, and resuming finds it cleanly!
+        let paused = harness.pauseActiveSession()
+        #expect(paused != nil)
+        #expect(harness.activeSession == nil)
+        #expect(harness.pausedSession?.id == session.id)
+
+        let resumed = harness.resolveSession(for: "continue", defaultReasoningEffort: "medium")
+        guard case let .resumed(resumedSession, steered) = resumed else {
+            Issue.record("Expected resumed session")
+            return
+        }
+        #expect(resumedSession.id == session.id)
+        #expect(steered == false)
+        #expect(harness.activeSession?.id == session.id)
+        #expect(harness.pausedSession == nil)
     }
 }

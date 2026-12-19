@@ -29,21 +29,53 @@ public enum WindowController {
         }
         let win = rawWin as! AXUIElement
 
+        // ALWAYS resolve the real physical display bounds (never `display.quartzBounds`, which is the cropped
+        // active window frame during Pure-Vision capture and would shrink the window inside itself!).
+        let physicalBounds: CGRect = {
+            var displayCount: UInt32 = 0
+            var activeDisplays = [CGDirectDisplayID](repeating: 0, count: 16)
+            if CGGetActiveDisplayList(16, &activeDisplays, &displayCount) == .success, displayCount > 0 {
+                let ids = Array(activeDisplays.prefix(Int(displayCount)))
+                if let winFrame = currentFrame(of: win) {
+                    let center = CGPoint(x: winFrame.midX, y: winFrame.midY)
+                    if let hit = ids.first(where: { CGDisplayBounds($0).contains(center) }) {
+                        return CGDisplayBounds(hit)
+                    }
+                    // Fallback: display with largest intersection area
+                    if let best = ids.max(by: {
+                        let a = CGDisplayBounds($0).intersection(winFrame)
+                        let b = CGDisplayBounds($1).intersection(winFrame)
+                        return (a.isNull ? 0 : a.width * a.height) < (b.isNull ? 0 : b.width * b.height)
+                    }), !CGDisplayBounds(best).intersection(winFrame).isNull {
+                        return CGDisplayBounds(best)
+                    }
+                }
+                if ids.contains(display.displayID) {
+                    return CGDisplayBounds(display.displayID)
+                }
+            }
+            let byID = CGDisplayBounds(display.displayID)
+            if byID.width >= 300, byID.height >= 200 {
+                return byID
+            }
+            return CGDisplayBounds(CGMainDisplayID())
+        }()
+
         // Current window frame
         let curFrame = currentFrame(of: win) ?? CGRect(
-            x: display.quartzBounds.origin.x + 120,
-            y: display.quartzBounds.origin.y + 80,
-            width: display.quartzBounds.width * 0.65,
-            height: display.quartzBounds.height * 0.72
+            x: physicalBounds.origin.x + 120,
+            y: physicalBounds.origin.y + 80,
+            width: physicalBounds.width * 0.65,
+            height: physicalBounds.height * 0.72
         )
 
         // Usable display bounds (below menu bar, slight margin)
         let menuBarH: CGFloat = 32
         let usable = CGRect(
-            x: display.quartzBounds.origin.x,
-            y: display.quartzBounds.origin.y + menuBarH,
-            width: display.quartzBounds.width,
-            height: display.quartzBounds.height - menuBarH
+            x: physicalBounds.origin.x,
+            y: physicalBounds.origin.y + menuBarH,
+            width: physicalBounds.width,
+            height: physicalBounds.height - menuBarH
         )
 
         let nextRect: CGRect

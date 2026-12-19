@@ -696,7 +696,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             handleInterrupt(mode: .humanOverride, message: msg, preferCustomMessage: true)
             return
         }
-        if let paused = harness.activeSession, paused.isPaused {
+        // `pauseActiveSession()` moves the session into `harness.pausedSession` (and clears `activeSession`),
+        // so check `pausedSession` (falling back to `recentSession` if HUD is still in `.paused`/`.humanOverride`).
+        let resumable = harness.pausedSession
+            ?? ((telemetry.mode == .paused || telemetry.mode == .humanOverride) ? harness.recentSession : nil)
+        if let paused = resumable {
             DiagnosticsLog.log("PAUSE_HOTKEY action=resume step=\(paused.stepCount)")
             handleUserCommand("continue", fromVoice: true)
             return
@@ -808,13 +812,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             trimmed
         ))
 
+        // Ignore pure backchannel murmurs ("Okay", "Cool", "Uh huh") while Helldive is actively executing
+        // so they never cancel an in-flight LLM step!
+        if activeCommandTask != nil && !isCorrection && SpeechActionRouter.isPureBackchannel(trimmed) {
+            DiagnosticsLog.log("VOICE_BACKCHANNEL_IGNORED running=true \"\(trimmed)\"")
+            return
+        }
+
         // Live mid-flight steering / proactive chaining while Helldive is actively working:
-        // - Additive same-utterance continuations (e.g. "email Kaira..." right after proactive "Open Gmail")
-        //   enqueue cleanly WITHOUT cancelling the in-flight "Open Gmail" step so zero proactive speedup is lost!
-        // - Brand-new utterances or explicit corrections pivot the in-flight think/wait step immediately!
+        // - Only cancel/pivot an in-flight LLM call on explicit corrections ("no", "actually", "don't", "wait", "instead").
+        // - Additive voice follow-ups enqueue cleanly onto the active session so the in-flight step finishes without
+        //   throwing away work, while passive waits still wake immediately via `session.hasPendingUserMessages`!
         if activeCommandTask != nil, let activeSession = harness.activeSession {
             activeSession.enqueueUserMessage(trimmed)
-            let shouldPivotNow = !isSameUtteranceContinuation || isCorrection
+            let shouldPivotNow = isCorrection
             let eventType = shouldPivotNow ? "voice_steer" : "voice_proactive_queue"
             DiagnosticsLog.log("VOICE_MIDFLIGHT_\(shouldPivotNow ? "PIVOT" : "QUEUE") step=\(activeSession.stepCount) msg=\"\(trimmed)\"")
             RunRecorder.shared.recordEvent(type: eventType, step: activeSession.stepCount, detail: trimmed)
@@ -919,6 +930,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 cachedCaretFrame = curAX.caretFrame
                 cachedWindowFrame = curAX.windowFrame
                 session.syncActiveApp(curAX.appName)
+
+                // Zero-cost freshness guard: auto-switches display or restarts SCStream if stale after monitor switch/wake
+                await screenWatcher.ensureFreshStream(forWindowFrame: curAX.windowFrame)
+                if Task.isCancelled || cursorDriver.isAbortRequested { return }
 
                 let stepPrefix = "Step \(step) · "
                 telemetry.statusMessage = "\(stepPrefix)Looking at \(curAX.appName)…"
@@ -1370,8 +1385,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     telemetry.statusMessage = "\(stepPrefix)\(actionSummary)"
                     overlay.updateTelemetry(telemetry)
 
-                    let isDoneFlag = decision.done ?? (decision.action == .point || decision.action == .hover || decision.action == .draw || decision.action == .clearDrawings)
-                    let isTerminalAction = decision.action == .done || decision.action == .annotate || decision.action == .dismissOverlays || decision.action == .clearDrawings || isDoneFlag
+                    let isDoneFlag = decision.done ?? (decision.action == .point || decision.action == .hover || decision.action == .draw)
+                    let isTerminalAction = decision.action == .done || decision.action == .annotate || decision.action == .dismissOverlays || isDoneFlag
 
                     let recPt: CGPoint? = {
                         if let mx = decision.x, let my = decision.y, (mx > 0 || my > 0) {
@@ -1476,9 +1491,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         return
                     }
 
-                    // Overlay-only steps (`draw` with `done: false`) don't alter target app pixels (Helldive is excluded from capture),
-                    // so advance immediately without wasting a settle window or logging a false no-change observation.
-                    if decision.action == .draw {
+                    // Overlay-only steps (`draw` / `clear_drawings` with `done: false`) don't alter target app pixels
+                    // (Helldive is excluded from capture), so advance immediately without wasting a settle window.
+                    if decision.action == .draw || decision.action == .clearDrawings {
                         session.appendTurn(
                             stepNumber: step,
                             observationHeader: stepObsHeader,
@@ -1503,8 +1518,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         preWindowIdentity: preWindowIdentity,
                         currentWindowIdentity: { [axInspector] in axInspector.currentWindowIdentity() },
                         initialWaitMs: settle.maxMs,
-                        maxSettleMs: 2600,
-                        quietPeriodMs: 190,
+                        maxSettleMs: 2000,
+                        quietPeriodMs: 110,
                         shouldCancel: { [cursorDriver, session] in cursorDriver.isAbortRequested || session.hasPendingUserMessages }
                     )
                     if Task.isCancelled || cursorDriver.isAbortRequested { return }
@@ -1620,7 +1635,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let wakeOnChange: Bool = {
             if decision.action == .waitForChange { return true }
             if let explicit = decision.wakeOnChange { return explicit }
-            return decision.box != nil
+            // Short waits (<=4s, usually page/UI load pauses) auto-wake the instant pixels or title change!
+            // Longer waits (>4s, e.g. terminal builds/apt upgrade) stay pure wake-up timers unless requested.
+            return decision.box != nil || clampedSeconds <= 4.0
         }()
         let watchRect: CGRect? = {
             if let box = decision.box, let r = usedDisplay.quartzRect(fromModelBox: box) {

@@ -347,8 +347,9 @@ public actor QwenOllamaClient {
         }()
         let observationHeader = "Step \(harnessContext.stepNumber)/\(harnessContext.stepBudget) | Active app: \(axSnapshot.appName)\(winTag)\(imgTag)\(cursorTag)"
 
-        // Assemble FULL deep-agent multi-turn conversation (preserving ALL reasoning tokens + BEFORE/AFTER screenshots):
-        // [system] -> [optional compacted summary + full turn history with preserved reasoning] -> [live screenshot turn]
+        // Assemble append-only immutable multi-turn conversation for >90% KV prefix cache hits:
+        // [system] -> [immutable prior turns 0..<N (text + assistant reasoning_content)] -> [live screenshot turn N]
+        // Historical turns NEVER mutate when voice updates arrive, apps switch, or viewports zoom!
         var messages: [[String: Any]] = [
             ["role": "system", "content": Self.systemPrompt],
         ]
@@ -364,14 +365,6 @@ public actor QwenOllamaClient {
                     }
                 } else {
                     let prev = harnessContext.recentTurns[idx - 1]
-                    if !prev.assistantThinking.isEmpty {
-                        let isRecent = (totalPriorTurns - idx) <= 4
-                        let cap: Int = isCloudBackend ? (isRecent ? 8000 : 2400) : (isRecent ? 2400 : 600)
-                        let th = prev.assistantThinking.count > cap
-                            ? String(prev.assistantThinking.prefix(cap)) + "…"
-                            : prev.assistantThinking
-                        userLines.append("Your reasoning on Step \(prev.stepNumber): \(th)")
-                    }
                     userLines.append("Result of Step \(prev.stepNumber): \(prev.resultSummary)")
                 }
                 if let um = turn.userMessage, !um.isEmpty {
@@ -380,29 +373,7 @@ public actor QwenOllamaClient {
                 userLines.append(turn.observationHeader)
                 let turnText = userLines.joined(separator: "\n")
 
-                // Only include a prior turn's raw screenshot when it matches BOTH the current active app
-                // and exact image pixel dimensions (prevents cross-app / cross-resolution vertical coordinate drift!).
-                let canAttachPriorImage: Bool = {
-                    guard turn.frameBase64 != nil, let curFrame = frame, curFrame.width > 0, curFrame.height > 0 else {
-                        return false
-                    }
-                    let expectedApp = " | Active app: \(axSnapshot.appName)"
-                    let expectedImg = " | Image: \(curFrame.width)x\(curFrame.height) px"
-                    let matchesApp = turn.observationHeader.contains(expectedApp + " |") || turn.observationHeader.hasSuffix(expectedApp)
-                    return matchesApp && turn.observationHeader.contains(expectedImg)
-                }()
-
-                if canAttachPriorImage, let prevB64 = turn.frameBase64 {
-                    messages.append([
-                        "role": "user",
-                        "content": [
-                            ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(prevB64)"]],
-                            ["type": "text", "text": turnText],
-                        ],
-                    ])
-                } else {
-                    messages.append(["role": "user", "content": turnText])
-                }
+                messages.append(["role": "user", "content": turnText])
                 var asstMsg: [String: Any] = ["role": "assistant", "content": turn.assistantJSON]
                 if !turn.assistantThinking.isEmpty {
                     asstMsg["reasoning_content"] = turn.assistantThinking
@@ -426,13 +397,6 @@ public actor QwenOllamaClient {
                 curLines.append("Recent commands: " + recentTurns.suffix(2).map { "\"\($0.command)\" -> \($0.outcome)" }.joined(separator: " | "))
             }
         } else if let lastTurn = harnessContext.recentTurns.last {
-            if !lastTurn.assistantThinking.isEmpty {
-                let cap = isCloudBackend ? 8000 : 2400
-                let th = lastTurn.assistantThinking.count > cap
-                    ? String(lastTurn.assistantThinking.prefix(cap)) + "…"
-                    : lastTurn.assistantThinking
-                curLines.append("Your reasoning on Step \(lastTurn.stepNumber): \(th)")
-            }
             curLines.append("Result of Step \(lastTurn.stepNumber): \(lastTurn.resultSummary)")
         }
         let desktopWindows = ScreenWatcher.visibleDesktopWindowsSummary(maxWindows: 5)
@@ -1068,6 +1032,13 @@ public actor QwenOllamaClient {
                     }
                 }
             }
+            // Zero-retry XML-tag fallback (handles occasional `<action>click</action> <x>960</x> <y>500</y>` emissions!)
+            if let xmlJSON = Self.synthesizeJSONFromXMLTags(from: trimmed),
+               let data = xmlJSON.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(T.self, from: data) {
+                DiagnosticsLog.log("XML_ACTION_ADAPTED -> 0-retry JSON: \(xmlJSON.prefix(120))")
+                return decoded
+            }
             if let err = lastError {
                 throw NSError(
                     domain: "Helldive.Parse",
@@ -1097,6 +1068,46 @@ public actor QwenOllamaClient {
                 userInfo: [NSLocalizedDescriptionKey: "JSON parse failed: \(error.localizedDescription) | raw: \(cleaned.prefix(160))"]
             )
         }
+    }
+
+    /// Zero-retry adapter for occasional XML-style tool outputs (e.g. `<action>click</action> <x>960</x> <y>500</y>`
+    /// or `<action>type</action> <text>in:sent</text>`), avoiding a 1.5s retry round-trip!
+    public static func synthesizeJSONFromXMLTags(from text: String) -> String? {
+        guard text.contains("<action>") && text.contains("</action>") else { return nil }
+        let pattern = "<([a-zA-Z_][a-zA-Z0-9_]*)>([\\s\\S]*?)</\\1>"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return nil }
+
+        let numericKeys: Set<String> = ["x", "y", "end_x", "end_y", "radius", "rx", "ry", "width", "height", "seconds", "timeout_s", "duration_s", "scroll_dy", "scroll_dx"]
+        let boolKeys: Set<String> = ["done", "refine", "sticky", "clear_region", "wake_on_change", "append", "filled", "dashed", "closed", "brackets", "clear_existing"]
+
+        var obj: [String: Any] = [:]
+        for m in matches {
+            guard m.numberOfRanges >= 3 else { continue }
+            let key = ns.substring(with: m.range(at: 1)).lowercased()
+            let val = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if numericKeys.contains(key), let num = Double(val) {
+                obj[key] = num
+            } else if boolKeys.contains(key) {
+                if val.lowercased() == "true" { obj[key] = true }
+                else if val.lowercased() == "false" { obj[key] = false }
+            } else if (key == "keys" || key == "then_keys" || key == "box" || key == "modifiers" || key == "dismiss_overlays"),
+                      val.hasPrefix("["),
+                      let arrData = val.data(using: .utf8),
+                      let arr = try? JSONSerialization.jsonObject(with: arrData) {
+                obj[key] = arr
+            } else {
+                obj[key] = val
+            }
+        }
+        guard obj["action"] != nil,
+              let outData = try? JSONSerialization.data(withJSONObject: obj),
+              let outStr = String(data: outData, encoding: .utf8) else {
+            return nil
+        }
+        return outStr
     }
 
     /// Extracts every top-level balanced `{...}` JSON substring, respecting string quotes and backslash escapes.

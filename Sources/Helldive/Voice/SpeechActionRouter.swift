@@ -408,12 +408,12 @@ public final class SpeechActionRouter {
         )
         let clauseWords = Array(uncommittedWords.dropFirst(glueSkip))
 
-        guard let matchedCount = Self.verifyVerbatimLeadingPrefix(chunk: proposedChunk, against: clauseWords) else {
+        guard let match = Self.verifyVerbatimLeadingPrefix(chunk: proposedChunk, against: clauseWords) else {
             DiagnosticsLog.log("VOICE_PROACTIVE_REJECTED id=\(utteranceID) source=\(source) chunk=\"\(proposedChunk)\" reason=prefix_mismatch")
             return
         }
 
-        let matchedWords = Array(clauseWords.prefix(matchedCount))
+        let matchedWords = Array(clauseWords[match.skipCount..<(match.skipCount + match.matchedCount)])
         guard Self.isSafeProactiveChunk(matchedWords) else {
             DiagnosticsLog.log("VOICE_PROACTIVE_HELD id=\(utteranceID) source=\(source) chunk=\"\(proposedChunk)\" reason=incomplete_or_high_risk")
             return
@@ -423,8 +423,8 @@ public final class SpeechActionRouter {
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.;:-")))
         guard !verbatimChunk.isEmpty else { return }
 
-        // Commit BOTH any leading glue word(s) and the matched clause words so the cursor advances contiguously
-        let totalConsumed = glueSkip + matchedCount
+        // Commit glue + skipped spoken fillers ("uh", "yeah and I'll") + matched clause words contiguously
+        let totalConsumed = glueSkip + match.skipCount + match.matchedCount
         committedTokens.append(contentsOf: uncommittedWords.prefix(totalConsumed).map(\.normalized))
         dispatchedChunks.append(verbatimChunk)
         lastEvaluatedTailKey = ""
@@ -557,7 +557,17 @@ public final class SpeechActionRouter {
         "drop", "destroy", "terminate", "uninstall", "format", "wipe",
     ]
     private static let correctionLeadWords: Set<String> = [
-        "actually", "instead", "no", "wait", "stop", "dont", "never", "nevermind", "cancel", "change", "scratch",
+        "actually", "instead", "no", "nope", "wrong", "wait", "stop", "dont", "never", "nevermind", "cancel", "change", "scratch",
+    ]
+    private static let leadingSpokenFillers: Set<String> = [
+        "uh", "um", "er", "ah", "hmm", "mm", "mhm",
+        "yeah", "yep", "yes", "okay", "ok", "alright", "right",
+        "so", "well", "like", "hey", "now", "and", "then", "also",
+        "ill", "lets", "we", "i", "just", "please", "can", "could", "would", "you",
+    ]
+    private static let pureBackchannelPhrases: Set<String> = [
+        "okay", "ok", "uh", "um", "hmm", "mm", "mhm", "uh huh", "cool", "nice",
+        "alright", "all right", "got it", "thanks", "thank you", "oh", "ah",
     ]
     private static let clauseBoundaryWords: Set<String> = [
         "and", "then", "so", "also", "after", "but", "now", "next",
@@ -775,10 +785,21 @@ public final class SpeechActionRouter {
         return dictationCues.contains(where: { lower.contains($0) })
     }
 
+    public static func isPureBackchannel(_ text: String) -> Bool {
+        let norms = tokenize(text).map(\.normalized)
+        guard !norms.isEmpty, norms.count <= 3 else { return false }
+        let phrase = norms.joined(separator: " ")
+        return pureBackchannelPhrases.contains(phrase)
+    }
+
     public static func isCorrectionLeadIn(_ words: [SpokenWord]) -> Bool {
         guard let first = words.first?.normalized else { return false }
         if correctionLeadWords.contains(first) { return true }
         if words.count >= 2 && first == "do" && words[1].normalized == "not" { return true }
+        // Catch filler + correction (e.g. "uh no ...", "oh wait ...", "yeah don't ...")
+        if words.count >= 2 && leadingSpokenFillers.contains(first) && correctionLeadWords.contains(words[1].normalized) {
+            return true
+        }
         return false
     }
 
@@ -844,27 +865,42 @@ public final class SpeechActionRouter {
         return matched
     }
 
-    /// Verifies that a model-proposed `chunk` is an exact verbatim leading prefix of `clauseWords`
-    /// (preventing any LLM hallucination or paraphrasing from advancing the committed cursor).
-    public static func verifyVerbatimLeadingPrefix(chunk: String, against clauseWords: [SpokenWord]) -> Int? {
+    /// Verifies that a model-proposed `chunk` matches a verbatim leading prefix of `clauseWords`,
+    /// allowing leading spoken fillers (`"uh"`, `"um"`, `"yeah and I'll"`, `"can you"`) right before the action
+    /// while still strictly rejecting any paraphrasing or hallucination!
+    public static func verifyVerbatimLeadingPrefix(
+        chunk: String,
+        against clauseWords: [SpokenWord]
+    ) -> (skipCount: Int, matchedCount: Int)? {
         let chunkWords = tokenize(chunk)
         guard !chunkWords.isEmpty, !clauseWords.isEmpty else { return nil }
         let chunkNorms = chunkWords.map(\.normalized)
         let clauseNorms = clauseWords.map(\.normalized)
-
-        // Exact token-by-token prefix
-        if clauseNorms.count >= chunkNorms.count && Array(clauseNorms.prefix(chunkNorms.count)) == chunkNorms {
-            return chunkNorms.count
-        }
-
-        // Compact concatenation prefix (e.g. model normalized "G mail" -> "Gmail" while live partial has "G mail")
         let chunkCompact = chunkNorms.joined()
-        var running = ""
-        for k in 0..<min(clauseNorms.count, chunkNorms.count + 2) {
-            running += clauseNorms[k]
-            if running == chunkCompact {
-                return k + 1
+
+        // Allow skipping up to 5 contiguous leading spoken fillers ("uh", "yeah and I'll", "okay can you")
+        let maxSkip = min(5, clauseNorms.count - 1)
+        var startIdx = 0
+        while startIdx <= maxSkip {
+            let tail = Array(clauseNorms.dropFirst(startIdx))
+
+            // 1. Exact token-by-token prefix at `startIdx`
+            if tail.count >= chunkNorms.count && Array(tail.prefix(chunkNorms.count)) == chunkNorms {
+                return (startIdx, chunkNorms.count)
             }
+
+            // 2. Compact concatenation prefix (e.g. model normalized "G mail" -> "Gmail")
+            var running = ""
+            for k in 0..<min(tail.count, chunkNorms.count + 2) {
+                running += tail[k]
+                if running == chunkCompact {
+                    return (startIdx, k + 1)
+                }
+            }
+
+            // Only advance past `startIdx` if `clauseNorms[startIdx]` is genuinely a spoken filler word!
+            guard leadingSpokenFillers.contains(clauseNorms[startIdx]) else { break }
+            startIdx += 1
         }
         return nil
     }
