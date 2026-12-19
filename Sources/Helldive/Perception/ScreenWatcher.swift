@@ -1348,6 +1348,8 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
         let isFormControlTarget = !cleanTargetTokens.isDisjoint(with: formControlWords)
         let effectiveMaxShiftPt: CGFloat = isFormControlTarget ? 72.0 : min(maxShiftPt, 88.0)
         let effectiveMaxShiftY: CGFloat = isFormControlTarget ? 20.0 : 65.0
+        let exactSameRowMaxShiftX: CGFloat = isFormControlTarget ? effectiveMaxShiftPt : max(effectiveMaxShiftPt, 145.0)
+        let exactSameRowMaxShiftY: CGFloat = 28.0
 
         var bestCombined: Double = -Double.infinity
         var bestPoint: CGPoint?
@@ -1367,9 +1369,14 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             let qRect = cand.quartzRect
             let pt = CGPoint(x: qRect.midX, y: qRect.midY)
             let signedShiftY = pt.y - quartzCenter.y
+            let dx = abs(pt.x - quartzCenter.x)
             let dy = abs(signedShiftY)
-            let dist = hypot(pt.x - quartzCenter.x, dy)
-            guard dist <= effectiveMaxShiftPt, dy <= effectiveMaxShiftY else { continue }
+            let dist = hypot(dx, dy)
+            let isExactSameRowMatch = !isFormControlTarget
+                && candPhrase == targetPhrase
+                && dx <= exactSameRowMaxShiftX
+                && dy <= exactSameRowMaxShiftY
+            guard (dist <= effectiveMaxShiftPt && dy <= effectiveMaxShiftY) || isExactSameRowMatch else { continue }
 
             // Guard against snapping UPWARD out of an input box onto an external field label positioned above it
             // (e.g. clicking inside the CVC box with target="Security code CVC field" and snapping -8pt up to "Security code").
@@ -1440,8 +1447,8 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
     public func locateTextTargetInCrop(
         aroundQuartz quartzCenter: CGPoint,
         target: String,
-        cropWidthPx: CGFloat = 340,
-        cropHeightPx: CGFloat = 200,
+        cropWidthPx: CGFloat = 460,
+        cropHeightPx: CGFloat = 220,
         maxShiftPt: CGFloat = 88
     ) -> (point: CGPoint, quartzRect: CGRect, matchedText: String, latencyMs: Double)? {
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -1451,13 +1458,16 @@ public final class ScreenWatcher: NSObject, @unchecked Sendable {
             let fullH = CGFloat(CVPixelBufferGetHeight(pb))
             guard fullW > 0, fullH > 0, disp.quartzBounds.width > 0, disp.quartzBounds.height > 0 else { return nil }
 
+            let scaleX = fullW / disp.quartzBounds.width
+            let scaleY = fullH / disp.quartzBounds.height
             let normX = (quartzCenter.x - disp.quartzBounds.origin.x) / disp.quartzBounds.width
             let normY = (quartzCenter.y - disp.quartzBounds.origin.y) / disp.quartzBounds.height
             let pxX = normX * fullW
             let pxYTop = normY * fullH
 
-            let w = min(cropWidthPx, fullW)
-            let h = min(cropHeightPx, fullH)
+            // Guarantee at least +-165pt horizontal and +-105pt vertical search coverage on both 1x and 2x Retina displays
+            let w = min(max(cropWidthPx, ceil(330.0 * scaleX)), fullW)
+            let h = min(max(cropHeightPx, ceil(210.0 * scaleY)), fullH)
             let left = min(max(pxX - w * 0.5, 0), fullW - w)
             let top = min(max(pxYTop - h * 0.5, 0), fullH - h)
 

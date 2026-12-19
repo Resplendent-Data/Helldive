@@ -233,6 +233,75 @@ public final class AppFrecencyRegistry {
         return (targetName, launchedApp ?? frontApp)
     }
 
+    /// Gracefully terminates one or more running regular macOS applications by name (`NSRunningApplication.terminate()`).
+    /// Never terminates Helldive itself or core macOS shell processes (Finder / Dock / WindowServer / loginwindow).
+    @MainActor
+    public func quitApplications(named queries: [String]) async -> (quit: [String], notRunning: [String]) {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let protectedBundleIDs: Set<String> = [
+            "com.apple.finder",
+            "com.apple.dock",
+            "com.apple.loginwindow",
+            "com.apple.systemuiserver",
+            Bundle.main.bundleIdentifier ?? "com.helldive.app",
+        ]
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let running = NSWorkspace.shared.runningApplications.filter { app in
+            app.activationPolicy == .regular
+                && app.processIdentifier != myPID
+                && !app.isTerminated
+                && !protectedBundleIDs.contains((app.bundleIdentifier ?? "").lowercased())
+        }
+
+        var matchedApps: [(name: String, app: NSRunningApplication)] = []
+        var seenPIDs: Set<pid_t> = []
+        var notRunning: [String] = []
+
+        for rawQuery in queries {
+            let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !q.isEmpty else { continue }
+            let lower = q.lowercased()
+            let resolvedRec = resolveApp(matching: q)
+
+            // Exact running localized name first -> exact resolved registry bundleID -> substring fallback
+            let match: NSRunningApplication? = {
+                if let exactRun = running.first(where: { ($0.localizedName ?? "").lowercased() == lower }) {
+                    return exactRun
+                }
+                if let rec = resolvedRec {
+                    return running.first(where: { $0.bundleIdentifier == rec.bundleID })
+                }
+                return running.first(where: { ($0.localizedName ?? "").lowercased().contains(lower) })
+                    ?? running.first(where: { ($0.bundleIdentifier ?? "").lowercased().contains(lower) })
+            }()
+
+            if let app = match {
+                if seenPIDs.insert(app.processIdentifier).inserted {
+                    let displayName = app.localizedName ?? resolvedRec?.name ?? q
+                    _ = app.terminate()
+                    matchedApps.append((displayName, app))
+                }
+            } else {
+                notRunning.append(q)
+            }
+        }
+
+        // Wait briefly (up to 450ms) for graceful termination so subsequent observations reflect closed apps
+        if !matchedApps.isEmpty {
+            for _ in 0..<15 {
+                if matchedApps.allSatisfy({ $0.app.isTerminated }) {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
+        }
+
+        let quitNames = matchedApps.map(\.name)
+        let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+        DiagnosticsLog.log("QUIT_APP requested=[\(queries.joined(separator: ", "))] quit=[\(quitNames.joined(separator: ", "))] notRunning=[\(notRunning.joined(separator: ", "))] in \(ms)ms")
+        return (quitNames, notRunning)
+    }
+
     /// Zero-LLM (<1 ms) detector for commands that explicitly target another installed/running app
     /// (e.g. "open YouTube Music and press play", "in Blender add a cube", "switch to Chrome").
     /// Returns `(appName, isPureSwitch)` only when the matched app is NOT already frontmost.

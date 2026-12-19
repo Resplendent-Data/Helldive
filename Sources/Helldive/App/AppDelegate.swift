@@ -1027,7 +1027,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 let captureMaxH: CGFloat? = {
                     switch brainConfig.backendKind {
                     case .cloud: return 1000.0
-                    case .ollama: return 800.0
+                    case .ollama: return brainConfig.effectiveOllamaMaxImageHeight
                     case .local: return nil
                     }
                 }()
@@ -1122,9 +1122,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         decideTask.cancel()
                     }
 
-                    // Layer 2 — Mid-Thinking Stale-Frame Invalidation (0% GPU @ ~6 Hz, pure perception hygiene):
-                    // If a slow page/modal finishes painting (diff >= 0.055) or the frontmost app switches mid-thought,
-                    // cancel stale inference, let pixels settle, and hand the model the fresh screen.
+                    // Layer 2: Mid-Thinking Stale-Frame Invalidation (0% GPU @ ~6 Hz, pure perception hygiene).
+                    // On local Ollama (where cancelling mid-prefill leaves MLX draining the GPU queue for several seconds),
+                    // require a larger visual shift (>= 0.14) before aborting prefill while still aborting immediately on app switch!
+                    let stalePixelDiffThreshold: Double = (brainConfig.backendKind == .ollama) ? 0.14 : 0.055
                     let staleWatchdog: Task<Void, Never>? = (staleRestartsForCurrentState < 2 && thinkBaseSig != nil)
                         ? Task { @MainActor in
                             while !Task.isCancelled {
@@ -1134,7 +1135,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 let diff = ScreenWatcher.lumaSignatureDiff(thinkBaseSig, curSig)
                                 let curId = self.axInspector.currentWindowIdentity()
                                 let appSwitched = ScreenWatcher.isAppSwitch(from: thinkBaseIdentity, to: curId)
-                                if diff >= 0.055 || appSwitched {
+                                if diff >= stalePixelDiffThreshold || appSwitched {
                                     staleFlag.triggered = true
                                     staleFlag.idChanged = appSwitched
                                     staleFlag.reason = appSwitched
@@ -1417,7 +1418,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     //     inside a 380x240 native crop around the model's rough `(x, y)` (0.0px accuracy, never hallucinates!).
                     // (b) Explicit opt-in (`refine: true` for pure icons without text): falls back to reasoned 440x440 VLM zoom.
                     let targetLabel = decision.target?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let isClickLike = [.click, .doubleClick, .rightClick, .middleClick].contains(decision.action)
+                    let isClickLike = [.click, .doubleClick, .rightClick, .middleClick, .type].contains(decision.action)
                     var foveatedLockNote = ""
                     if isClickLike, session.activeInspectRegionQuartz == nil, let mx = decision.x, let my = decision.y {
                         let roughPt = usedDisplay.quartzPoint(fromModelX: mx, y: my)
@@ -1466,7 +1467,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             decision = AgentDecision(
                                 action: decision.action, done: decision.done, refine: false,
                                 target: decision.target,
-                                targetId: nil, app: decision.app, button: decision.button,
+                                targetId: nil, app: decision.app, apps: decision.apps, button: decision.button,
                                 modifiers: decision.modifiers,
                                 x: Double(pxRefined.x), y: Double(pxRefined.y),
                                 endX: decision.endX, endY: decision.endY,
@@ -1508,10 +1509,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let recBox: CGRect? = decision.box.flatMap { usedDisplay.quartzRect(fromModelBox: $0) }
                     recordVisualStep(decision, recPt, recEndPt, recBox)
 
-                    let isAppSwitch = (decision.action == .focusApp)
+                    let isAppSwitch = (decision.action == .focusApp || decision.action == .quitApp)
                     let effectRegion: CGRect? = isAppSwitch ? nil : (session.activeInspectRegionQuartz ?? curAX.windowFrame)
                     let localClickRegion: CGRect? = {
-                        guard let pt = recPt, [.click, .doubleClick, .rightClick, .middleClick].contains(decision.action) else { return nil }
+                        guard let pt = recPt, [.click, .doubleClick, .rightClick, .middleClick, .type].contains(decision.action) else { return nil }
                         return CGRect(x: pt.x - 95, y: pt.y - 95, width: 190, height: 190)
                     }()
                     let preActionSig = screenWatcher.captureRegionLumaSignature(regionQuartz: effectRegion)
@@ -1653,11 +1654,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     // Record objective execution + visual delta into real multi-turn history (with BEFORE frame!)
                     let visualChanged: Bool? = {
-                        if decision.action == .focusApp || decision.action == .wait { return nil }
+                        if decision.action == .focusApp || decision.action == .quitApp || decision.action == .wait { return nil }
                         return diff >= 0.0025 || localDiff >= 0.015 || settleRes.titleChanged
                     }()
                     let resultSummary: String = {
-                        if decision.action == .focusApp {
+                        if decision.action == .focusApp || decision.action == .quitApp {
                             return "Executed \(execReport) (settled in \(settleRes.waitedMs)ms)."
                         }
                         if decision.action == .wait {

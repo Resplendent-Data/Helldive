@@ -15,8 +15,8 @@ public struct BrainBackendConfig: Codable, Sendable {
 
     public static let defaultOllamaBaseURL = "http://127.0.0.1:11434"
     public static let defaultOllamaModel = "muse-glimmer-1.5:30b-nvfp4"
-    public static let defaultOllamaContextWindowTokens = 65_536
-    public static let defaultOllamaMaxImageWidth = 1280
+    public static let defaultOllamaContextWindowTokens = 20_480
+    public static let defaultOllamaMaxImageWidth = 1024
 
     public var backend: String // "cloud" | "ollama" | "local"
     public var baseURL: String?
@@ -97,6 +97,11 @@ public struct BrainBackendConfig: Codable, Sendable {
     public var effectiveOllamaMaxImageWidth: CGFloat {
         let raw = ollamaMaxImageWidth ?? Self.defaultOllamaMaxImageWidth
         return CGFloat(min(max(raw, 640), 1920))
+    }
+
+    public var effectiveOllamaMaxImageHeight: CGFloat {
+        let scaled = (effectiveOllamaMaxImageWidth * 0.625).rounded()
+        return min(max(scaled, 512), 1000)
     }
 
     public var isGeminiModel: Bool {
@@ -256,11 +261,12 @@ public actor QwenOllamaClient {
     - click | double_click | right_click | middle_click: {x, y, target?, refine?, modifiers?, then_keys?} (set concise "target" e.g. "Confirm squash and merge" for fast 10ms visual text lock-on; set refine:true for icon-only crop zoom)
     - drag: {x, y, end_x, end_y, button?, modifiers?}
     - hover | point: {x, y}
-    - type: {text, then_keys?}
+    - type: {text, x?, y?, target?, then_keys?} (if x,y provided, clicks to focus before typing)
     - key: {key? | keys: ["cmd+t","type:example.com","return"]}
     - scroll: {scroll_dir: "down|up|left|right|page_down|page_up|top|bottom", x?, y?}
     - window_action: {window_preset: "maximize|left_half|right_half|top_half|bottom_half|center|wider|narrower|taller|shorter"}
     - focus_app: {app, then_keys?} (launches or focuses any macOS app by name)
+    - quit_app: {app? | apps?: ["App1","App2"]} (gracefully quits one or more running macOS apps)
     - inspect_region: {box: [x1,y1,x2,y2], sticky?} (zoom into a sub-region)
     - clear_region (no extra fields; zoom back out to active window)
     - full_screen (no extra fields; capture the full desktop on the next turn)
@@ -1469,7 +1475,7 @@ public actor QwenOllamaClient {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let validActions: Set<String> = [
             "click", "double_click", "right_click", "middle_click", "drag", "hover", "point",
-            "type", "key", "scroll", "window_action", "focus_app", "wait_for_change",
+            "type", "key", "scroll", "window_action", "focus_app", "quit_app", "wait_for_change",
             "inspect_region", "clear_region", "full_screen", "write_notes",
             "draw", "clear_drawings",
             "dismiss_overlays", "annotate", "explain", "wait", "done",
@@ -1501,6 +1507,8 @@ public actor QwenOllamaClient {
                     obj["action"] = "wait"
                 } else if ["wait_change", "watch"].contains(loweredName) {
                     obj["action"] = "wait_for_change"
+                } else if ["quit", "close_app", "kill_app", "terminate_app", "quit_apps", "close_apps"].contains(loweredName) {
+                    obj["action"] = "quit_app"
                 } else if ["clear_draw", "clear_shapes", "clear_markup", "erase", "erase_drawings"].contains(loweredName) {
                     obj["action"] = "clear_drawings"
                 } else if obj["shapes"] != nil || obj["shape"] != nil || obj["points"] != nil || obj["radius"] != nil || obj["r"] != nil || obj["rx"] != nil || obj["ry"] != nil {
@@ -1511,6 +1519,8 @@ public actor QwenOllamaClient {
                     obj["action"] = "key"
                 } else if obj["end_x"] != nil || obj["end_y"] != nil {
                     obj["action"] = "drag"
+                } else if obj["apps"] != nil {
+                    obj["action"] = "quit_app"
                 } else if obj["app"] != nil {
                     obj["action"] = "focus_app"
                 } else if obj["scroll_dir"] != nil || obj["scroll_dy"] != nil || obj["scroll_dx"] != nil {
@@ -1641,7 +1651,7 @@ public actor QwenOllamaClient {
             } else if boolKeys.contains(key) {
                 if val.lowercased() == "true" { obj[key] = true }
                 else if val.lowercased() == "false" { obj[key] = false }
-            } else if (key == "keys" || key == "then_keys" || key == "box" || key == "modifiers" || key == "dismiss_overlays"),
+            } else if (key == "keys" || key == "then_keys" || key == "box" || key == "modifiers" || key == "dismiss_overlays" || key == "apps"),
                       val.hasPrefix("["),
                       let arrData = val.data(using: .utf8),
                       let arr = try? JSONSerialization.jsonObject(with: arrData) {

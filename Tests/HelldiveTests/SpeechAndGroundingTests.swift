@@ -112,6 +112,42 @@ struct VisionTextLockTests {
         )
         #expect(hit?.matchedText == "Sign in with Google")
     }
+
+    @Test("Locks onto exact same-row toolbar tab up to 145pt horizontally (e.g. 'Memory' +100pt from 'CPU') while rejecting off-row or fuzzy distant matches")
+    func locksExactSameRowToolbarTab() {
+        let roughClickOnCPU = CGPoint(x: 1754, y: 528)
+        let candidates = [
+            ScreenWatcher.OCRTargetCandidate(text: "CPU", quartzRect: CGRect(x: 1740, y: 518, width: 32, height: 18)),
+            ScreenWatcher.OCRTargetCandidate(text: "Memory", quartzRect: CGRect(x: 1825, y: 514, width: 60, height: 18)), // mid=(1855, 523) -> shift=(+101, -5)
+            ScreenWatcher.OCRTargetCandidate(text: "Energy", quartzRect: CGRect(x: 1910, y: 514, width: 56, height: 18)),
+        ]
+        let hit = ScreenWatcher.selectBestTextTargetMatch(
+            target: "Memory",
+            quartzCenter: roughClickOnCPU,
+            candidates: candidates
+        )
+        #expect(hit?.matchedText == "Memory")
+
+        // Exact match on a DIFFERENT row (dy = 48pt > 28pt) at +101pt MUST still be rejected
+        let offRow = ScreenWatcher.selectBestTextTargetMatch(
+            target: "Memory",
+            quartzCenter: roughClickOnCPU,
+            candidates: [
+                ScreenWatcher.OCRTargetCandidate(text: "Memory", quartzRect: CGRect(x: 1825, y: 567, width: 60, height: 18)),
+            ]
+        )
+        #expect(offRow == nil)
+
+        // Fuzzy non-exact text at +110pt MUST still be rejected
+        let fuzzyFar = ScreenWatcher.selectBestTextTargetMatch(
+            target: "Memory",
+            quartzCenter: roughClickOnCPU,
+            candidates: [
+                ScreenWatcher.OCRTargetCandidate(text: "Memory Pressure", quartzRect: CGRect(x: 1824, y: 518, width: 100, height: 18)),
+            ]
+        )
+        #expect(fuzzyFar == nil)
+    }
 }
 
 @Suite("Real-Time Speech Barge-In & Action Segregator")
@@ -396,7 +432,9 @@ struct BrainBackendURLTests {
         #expect(switched.isOllama == true)
         #expect(switched.isCloud == false)
         #expect(switched.apiKey == "test-key") // Cloud API key preserved!
-        #expect(switched.effectiveContextWindowTokens == 65_536)
+        #expect(switched.effectiveContextWindowTokens == 20_480)
+        #expect(switched.effectiveOllamaMaxImageWidth == 1024)
+        #expect(switched.effectiveOllamaMaxImageHeight == 640)
 
         // Muse Glimmer thinking level mapping
         #expect(QwenOllamaClient.normalizedOllamaEffortLabel("max", model: "muse-glimmer-1.5:30b-nvfp4") == "xhigh")
@@ -480,6 +518,28 @@ struct HarnessSpeedAndReliabilityTests {
         let typeDec = try JSONDecoder().decode(AgentDecision.self, from: Data(typeStr!.utf8))
         #expect(typeDec.action == .type)
         #expect(typeDec.text == "in:sent to:greg")
+    }
+
+    @Test("Decodes quit_app batch and atomic click+type actions cleanly")
+    func decodesQuitAppAndAtomicType() throws {
+        let batchQuit = #"{"action":"quit_app","apps":["Zed","Firefox","YouTube"],"done":false,"speak":"Quitting Zed, Firefox, and YouTube."}"#
+        let q1 = try JSONDecoder().decode(AgentDecision.self, from: Data(batchQuit.utf8))
+        #expect(q1.action == .quitApp)
+        #expect(q1.apps == ["Zed", "Firefox", "YouTube"])
+
+        let aliasQuit = #"{"action":"close_app","app":"Firefox"}"#
+        let q2 = try JSONDecoder().decode(AgentDecision.self, from: Data(aliasQuit.utf8))
+        #expect(q2.action == .quitApp)
+        #expect(q2.app == "Firefox")
+
+        let atomicType = #"{"action":"type","x":700,"y":730,"target":"Ask anything","text":"Hello world","then_keys":["return"]}"#
+        let t1 = try JSONDecoder().decode(AgentDecision.self, from: Data(atomicType.utf8))
+        #expect(t1.action == .type)
+        #expect(t1.x == 700)
+        #expect(t1.y == 730)
+        #expect(t1.target == "Ask anything")
+        #expect(t1.text == "Hello world")
+        #expect(t1.thenKeys == ["return"])
     }
 
     @Test("Turn 0 goal stays immutable across live voice updates and pause/resume finds pausedSession")

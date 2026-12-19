@@ -779,6 +779,7 @@ public enum AgentActionKind: String, Codable, Sendable {
     case scroll
     case windowAction = "window_action"
     case focusApp = "focus_app"
+    case quitApp = "quit_app"
     case waitForChange = "wait_for_change"
     case inspectRegion = "inspect_region"
     case clearRegion = "clear_region"
@@ -826,6 +827,8 @@ public enum AgentActionKind: String, Codable, Sendable {
             self = .type
         case "open_app", "switch_app", "launch_app", "activate_app":
             self = .focusApp
+        case "quit", "close_app", "kill_app", "terminate_app", "quit_apps", "close_apps":
+            self = .quitApp
         case "sleep", "timer", "wake_timer", "set_timer", "delay", "wait_timer":
             self = .wait
         case "wait_change", "watch":
@@ -850,6 +853,7 @@ public struct AgentDecision: Codable, Sendable {
     public let target: String?
     public let targetId: String?
     public let app: String?
+    public let apps: [String]?
     public let button: String?         // "left" | "right" | "middle" (for drag)
     public let modifiers: [String]?    // e.g. ["shift"], ["cmd"], ["opt"] (for drag/click)
     public let x: Double?
@@ -905,6 +909,7 @@ public struct AgentDecision: Codable, Sendable {
         target: String? = nil,
         targetId: String? = nil,
         app: String? = nil,
+        apps: [String]? = nil,
         button: String? = nil,
         modifiers: [String]? = nil,
         x: Double? = nil,
@@ -957,6 +962,7 @@ public struct AgentDecision: Codable, Sendable {
         self.target = target
         self.targetId = targetId
         self.app = app
+        self.apps = apps
         self.button = button
         self.modifiers = modifiers
         self.x = x
@@ -1007,7 +1013,7 @@ public struct AgentDecision: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case action, done, refine, target
         case targetId = "target_id"
-        case app, button, modifiers
+        case app, apps, button, modifiers
         case x, y
         case endX = "end_x"
         case endY = "end_y"
@@ -1054,6 +1060,8 @@ public struct AgentDecision: Codable, Sendable {
         self.target = try? c.decodeIfPresent(String.self, forKey: .target)
         self.targetId = try? c.decodeIfPresent(String.self, forKey: .targetId)
         self.app = try? c.decodeIfPresent(String.self, forKey: .app)
+        self.apps = (try? c.decodeIfPresent([String].self, forKey: .apps))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .apps)).map { [$0] }
         self.button = try? c.decodeIfPresent(String.self, forKey: .button)
         self.modifiers = try? c.decodeIfPresent([String].self, forKey: .modifiers)
 
@@ -1210,6 +1218,8 @@ public struct AgentDecision: Codable, Sendable {
             self.action = explicitAction
         } else if self.shapes != nil || self.shape != nil || self.points != nil || self.radius != nil || self.rx != nil || self.ry != nil {
             self.action = .draw
+        } else if let a = self.apps, !a.isEmpty {
+            self.action = .quitApp
         } else if self.app != nil {
             self.action = .focusApp
         } else if self.keys != nil || self.key != nil {

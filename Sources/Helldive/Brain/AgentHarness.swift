@@ -302,7 +302,7 @@ public final class HarnessSession: @unchecked Sendable {
 
     /// Adaptive post-action settle window (perception hygiene only: fast exit on local UI, reactive settle on slow paints).
     public static func settleWindowMs(for decision: AgentDecision) -> (minMs: Int, maxMs: Int) {
-        if decision.action == .focusApp {
+        if decision.action == .focusApp || decision.action == .quitApp {
             return (70, 240)
         }
         let allKeys = (decision.keys ?? []) + (decision.thenKeys ?? []) + (decision.key.map { [$0] } ?? [])

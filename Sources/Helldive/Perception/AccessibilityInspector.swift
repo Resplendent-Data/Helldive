@@ -217,6 +217,16 @@ public final class AccessibilityInspector: @unchecked Sendable {
 
     // MARK: - AX Attribute Helpers
 
+    /// Returns `true` when the frontmost application's focused AX element is a password / secure text field.
+    public func isFocusedElementSecureTextField() -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        guard let focused = copyElement(appEl, attribute: kAXFocusedUIElementAttribute) else { return false }
+        let role = copyString(focused, attribute: kAXRoleAttribute) ?? ""
+        let subrole = copyString(focused, attribute: kAXSubroleAttribute) ?? ""
+        return role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    }
+
     private func extractFocusedCaretFrame(appElement: AXUIElement) -> CGRect? {
         guard let focused = copyElement(appElement, attribute: kAXFocusedUIElementAttribute) else {
             return nil

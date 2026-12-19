@@ -481,7 +481,12 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             }
             if isAbortRequested { return "Aborted by human takeover" }
             if !dryRun, !text.isEmpty {
-                postUnicodeString(text)
+                let isSecureField = axInspector.isFocusedElementSecureTextField()
+                if text.count > 40 && !isSecureField {
+                    await pasteUnicodeString(text)
+                } else {
+                    postUnicodeString(text)
+                }
             }
             if let chain = decision.thenKeys, !chain.isEmpty {
                 try? await Task.sleep(nanoseconds: 75_000_000)
@@ -595,6 +600,36 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                 return "Clicked \(name) at (\(Int(pt.x)), \(Int(pt.y)))"
             }
             return "Could not find app \"\(name)\""
+
+        case .quitApp:
+            let requested: [String] = {
+                if let list = decision.apps, !list.isEmpty { return list }
+                if let single = decision.app?.trimmingCharacters(in: .whitespacesAndNewlines), !single.isEmpty { return [single] }
+                if let txt = decision.text?.trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty { return [txt] }
+                return []
+            }()
+            guard !requested.isEmpty else {
+                return "No app name specified to quit"
+            }
+            if dryRun {
+                return "Dry-run quit apps: \(requested.joined(separator: ", "))"
+            }
+            let result = await appRegistry.quitApplications(named: requested)
+            let badgeText = result.quit.isEmpty
+                ? "Not running: \(requested.joined(separator: ", "))"
+                : "Quit \(result.quit.joined(separator: ", "))"
+            overlay.moveCursor(
+                toQuartz: CGPoint(x: display.quartzBounds.midX, y: display.quartzBounds.minY + 110),
+                badge: String(badgeText.prefix(36))
+            )
+            var parts: [String] = []
+            if !result.quit.isEmpty {
+                parts.append("Quit \(result.quit.joined(separator: ", "))")
+            }
+            if !result.notRunning.isEmpty {
+                parts.append("not running: \(result.notRunning.joined(separator: ", "))")
+            }
+            return parts.joined(separator: "; ")
 
         case .draw:
             let specs = decision.resolvedDrawSpecs()
@@ -1048,6 +1083,57 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         return true
     }
 
+    /// Instant (~120ms) clipboard-paste path for long text (`> 40` chars), preserving and restoring
+    /// the user's previous pasteboard items cleanly so typing long prompts/messages takes 0.15s instead of 7+ seconds.
+    private func pasteUnicodeString(_ string: String) async {
+        let pb = NSPasteboard.general
+        var savedItems: [[NSPasteboard.PasteboardType: Data]] = []
+        if let items = pb.pasteboardItems {
+            for item in items {
+                var snapshot: [NSPasteboard.PasteboardType: Data] = [:]
+                for t in item.types {
+                    if let d = item.data(forType: t) {
+                        snapshot[t] = d
+                    }
+                }
+                if !snapshot.isEmpty {
+                    savedItems.append(snapshot)
+                }
+            }
+        }
+
+        pb.clearContents()
+        pb.setString(string, forType: .string)
+        let expectedChangeCount = pb.changeCount
+
+        if let src = CGEventSource(stateID: .privateState),
+           let down = tag(CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true)), // ANSI 'v'
+           let up = tag(CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false)) {
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            down.post(tap: .cghidEventTap)
+            usleep(6_000)
+            up.post(tap: .cghidEventTap)
+        }
+        DiagnosticsLog.log("TYPE_FAST_PASTE chars=\(string.count)")
+
+        // Give the target app time to read NSPasteboard before restoring the user's clipboard
+        try? await Task.sleep(nanoseconds: 130_000_000)
+        if pb.changeCount == expectedChangeCount {
+            pb.clearContents()
+            if !savedItems.isEmpty {
+                let restored: [NSPasteboardItem] = savedItems.map { dict in
+                    let item = NSPasteboardItem()
+                    for (t, d) in dict {
+                        item.setData(d, forType: t)
+                    }
+                    return item
+                }
+                pb.writeObjects(restored)
+            }
+        }
+    }
+
     private func postUnicodeString(_ string: String) {
         // Use `.privateState` so prior synthetic hotkeys (like `cmd+t` / `cmd+l`) NEVER leak Command flags into typing,
         // AND send genuine macOS ANSI virtual keycodes (Chrome's native Omnibox drops `virtualKey: 0` unicode-only events!).
@@ -1063,9 +1149,9 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                     down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
                     up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
                     down.post(tap: .cghidEventTap)
-                    usleep(6_000)
+                    usleep(3_000)
                     up.post(tap: .cghidEventTap)
-                    usleep(8_000)
+                    usleep(4_000)
                 }
             } else {
                 // Non-ASCII Unicode fallback (emoji, CJK, accented letters)
@@ -1078,9 +1164,9 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
                         down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &codeUnit)
                         up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &codeUnit)
                         down.post(tap: .cghidEventTap)
-                        usleep(6_000)
+                        usleep(3_000)
                         up.post(tap: .cghidEventTap)
-                        usleep(8_000)
+                        usleep(4_000)
                     }
                 }
             }
