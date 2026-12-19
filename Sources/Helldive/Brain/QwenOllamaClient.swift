@@ -1470,7 +1470,7 @@ public actor QwenOllamaClient {
 
     /// Adapts an OpenAI `delta.tool_calls` emission (`name` + `arguments` JSON) back into our unified action JSON.
     /// When a model names the tool `"action"` (generic wrapper), infers the real `AgentActionKind` cleanly from the fields.
-    private static func synthesizeJSONFromToolCall(name: String, arguments: String) -> String? {
+    public static func synthesizeJSONFromToolCall(name: String, arguments: String) -> String? {
         let trimmedArgs = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let validActions: Set<String> = [
@@ -1532,7 +1532,14 @@ public actor QwenOllamaClient {
                 } else if obj["box"] != nil {
                     obj["action"] = "inspect_region"
                 } else if obj["x"] != nil && obj["y"] != nil {
-                    obj["action"] = (obj["text"] != nil) ? "annotate" : "click"
+                    if obj["text"] != nil {
+                        let isDoneTrue = (obj["done"] as? Bool) == true
+                        let looksLikeAnnotate = (obj["duration_s"] != nil || obj["duration"] != nil || obj["box"] != nil || obj["tag"] != nil)
+                            || (isDoneTrue && obj["then_keys"] == nil && obj["target"] == nil)
+                        obj["action"] = looksLikeAnnotate ? "annotate" : "type"
+                    } else {
+                        obj["action"] = "click"
+                    }
                 } else if obj["text"] != nil {
                     obj["action"] = "type"
                 } else if obj["done"] as? Bool == true {

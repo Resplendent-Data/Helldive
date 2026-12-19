@@ -38,6 +38,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hudMenuItem: NSMenuItem?
     private var debugMaskMenuItem: NSMenuItem?
     private var annotationTimerMenuItems: [AnnotationTimerPreset: NSMenuItem] = [:]
+    private var soundEffectsMenuItem: NSMenuItem?
     private var brainModeMenuItem: NSMenuItem?
     private var brainConfig: BrainBackendConfig = BrainBackendConfig.load()
 
@@ -225,6 +226,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         timerParent.submenu = timerSubmenu
         menu.addItem(timerParent)
 
+        let soundItem = NSMenuItem(title: "Tactile Switch Sounds", action: #selector(toggleTactileSoundsMenu), keyEquivalent: "")
+        soundItem.target = self
+        soundItem.state = TactileSoundEngine.isEnabled ? .on : .off
+        soundEffectsMenuItem = soundItem
+        menu.addItem(soundItem)
+
         menu.addItem(.separator())
 
         let dryItem = NSMenuItem(title: "Dry-Run Mode (Preview Only)", action: #selector(toggleDryRunMenu), keyEquivalent: "")
@@ -326,10 +333,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.openSettingsWindow()
         }
 
+        settingsWindow.onSoundEffectsChanged = { [weak self] enabled in
+            self?.soundEffectsMenuItem?.state = enabled ? .on : .off
+        }
+
         settingsWindow.onSaveConfig = { [weak self] updated in
             guard let self else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.soundEffectsMenuItem?.state = TactileSoundEngine.isEnabled ? .on : .off
                 await self.applyBrainBackendConfig(updated)
                 switch updated.backendKind {
                 case .cloud:
@@ -702,6 +714,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleVoiceMode() {
         if voiceEngine.isActiveOrStarting || isVoiceModeEnabled {
+            TactileSoundEngine.shared.play(.switchToggleOff)
             let wasSpeaking = telemetry.voiceListening
             // Commit-on-mute: flush any speech spoken right before pressing ⌥⇧V while keeping any running task going!
             voiceEngine.stop(flushPendingSpeech: true)
@@ -718,6 +731,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             overlay.updateTelemetry(telemetry)
         } else {
+            TactileSoundEngine.shared.play(.switchToggleOn)
             isVoiceModeEnabled = true
             voiceModeMenuItem?.state = .on
             commandBar.setVoiceActive(true)
@@ -748,11 +762,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let resumable = harness.pausedSession
             ?? ((telemetry.mode == .paused || telemetry.mode == .humanOverride) ? harness.recentSession : nil)
         if let paused = resumable {
+            TactileSoundEngine.shared.play(.switchToggleOn)
             DiagnosticsLog.log("PAUSE_HOTKEY action=resume step=\(paused.stepCount)")
             handleUserCommand("continue", fromVoice: true)
             return
         }
         if telemetry.mode == .idle {
+            TactileSoundEngine.shared.play(.softDismiss)
             telemetry.statusMessage = "Nothing running to pause · ⌥⇧V voice · ⌥Space type"
             overlay.updateTelemetry(telemetry)
         }
@@ -1576,6 +1592,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         telemetry.mode = .idle
                         telemetry.statusMessage = String(format: "✓ %@ (%.1fs)", actionSummary, elapsed)
                         overlay.updateTelemetry(telemetry)
+                        if decision.action != .dismissOverlays && decision.action != .clearDrawings {
+                            TactileSoundEngine.shared.play(.jobComplete)
+                        }
                         // Silent visual reply via non-occluding annotation card (unless the model already placed an `annotate` card,
                         // dismissed overlays, or the user is actively mid-sentence streaming the next clause!)
                         if !telemetry.voiceListening && decision.action != .annotate && decision.action != .dismissOverlays && decision.action != .clearDrawings,
@@ -1693,6 +1712,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 } catch {
                     DiagnosticsLog.log("STEP[\(step)/\(session.stepBudget)] ERROR: \(error.localizedDescription)")
                     RunRecorder.shared.recordEvent(type: "step_error", step: step, detail: error.localizedDescription)
+                    TactileSoundEngine.shared.play(.error)
                     telemetry.mode = .error
                     telemetry.statusMessage = "Error: \(error.localizedDescription)"
                     overlay.updateTelemetry(telemetry)
@@ -1843,6 +1863,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             telemetry.mode = .idle
             telemetry.statusMessage = String(format: "✓ %@ (%.1fs)", finalSummary, elapsed)
             overlay.updateTelemetry(telemetry)
+            TactileSoundEngine.shared.play(.jobComplete)
             if !cleanSpeak.isEmpty {
                 showReplyCard(
                     title: "Helldive",
@@ -1924,9 +1945,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 telemetry.mode = .idle
                 telemetry.statusMessage = String(format: "Placed %d note(s) in %.1fs (layout %.1fms)", annotations.count, metrics.totalMs / 1000.0, telemetry.lastLayoutMs)
                 overlay.updateTelemetry(telemetry)
+                TactileSoundEngine.shared.play(.jobComplete)
             } catch is CancellationError {
                 // Aborted cleanly
             } catch {
+                TactileSoundEngine.shared.play(.error)
                 telemetry.mode = .error
                 telemetry.statusMessage = "Explainer failed: \(error.localizedDescription)"
                 overlay.updateTelemetry(telemetry)
@@ -1948,11 +1971,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await brain.cancelActiveRequests() }
         overlay.hideCursor()
         if mode == .aborted {
+            TactileSoundEngine.shared.play(.softDismiss)
             harness.clearAllSessions()
             overlay.clearAllOverlays()
             telemetry.mode = mode
             telemetry.statusMessage = message
         } else if mode == .humanOverride, let paused = harness.pauseActiveSession() {
+            TactileSoundEngine.shared.play(.switchToggleOff)
             telemetry.mode = .paused
             telemetry.statusMessage = preferCustomMessage
                 ? message
@@ -2060,6 +2085,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func clearOverlays() {
+        TactileSoundEngine.shared.play(.softDismiss)
         overlay.clearAllOverlays()
         overlay.hideCursor()
         if telemetry.mode == .idle {
@@ -2288,11 +2314,31 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow.show(config: latest)
     }
 
+    @objc private func toggleTactileSoundsMenu() {
+        let next = !TactileSoundEngine.isEnabled
+        if next {
+            TactileSoundEngine.isEnabled = true
+            TactileSoundEngine.shared.play(.switchToggleOn)
+        } else {
+            TactileSoundEngine.shared.play(.switchToggleOff, ignoreEnabledFlag: true)
+            TactileSoundEngine.isEnabled = false
+        }
+        soundEffectsMenuItem?.state = next ? .on : .off
+        telemetry.statusMessage = next ? "Tactile switch sounds ON" : "Tactile switch sounds OFF"
+        overlay.updateTelemetry(telemetry)
+    }
+
     @objc private func openSettingsMenu() {
         openSettingsWindow()
     }
 
     @objc private func quitApp() {
-        NSApp.terminate(nil)
+        if TactileSoundEngine.isEnabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) {
+                NSApp.terminate(nil)
+            }
+        } else {
+            NSApp.terminate(nil)
+        }
     }
 }

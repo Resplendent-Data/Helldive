@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import Foundation
 import Testing
@@ -540,6 +541,83 @@ struct HarnessSpeedAndReliabilityTests {
         #expect(t1.target == "Ask anything")
         #expect(t1.text == "Hello world")
         #expect(t1.thenKeys == ["return"])
+    }
+
+    @Test("Unwraps stringified JSON arrays in keys (Step 4 regression) and distinguishes type vs annotate with x,y (Step 8 regression)")
+    func fixesStringifiedKeysAndTypeVsAnnotate() throws {
+        // Exact Step 4 regression payload from DeepSeek tool_call
+        let badKeysJSON = """
+        {"action":"key","keys":"[\\"cmd+a\\", \\"type:We need really satisfying physical switch sounds.\\"],\\n\\"speak\\": \\"Replacing text.\\"\\n"}
+        """
+        let keyDec = try JSONDecoder().decode(AgentDecision.self, from: Data(badKeysJSON.utf8))
+        #expect(keyDec.action == .key)
+        #expect(keyDec.keys == ["cmd+a", "type:We need really satisfying physical switch sounds."])
+
+        // Exact Step 8 regression payload: generic tool_call(name="action", {x, y, text}) without duration_s -> type
+        let typeTool = QwenOllamaClient.synthesizeJSONFromToolCall(
+            name: "action",
+            arguments: #"{"x":800,"y":870,"text":"We need physical switch sounds."}"#
+        )
+        #expect(typeTool != nil)
+        let typeDec = try JSONDecoder().decode(AgentDecision.self, from: Data(typeTool!.utf8))
+        #expect(typeDec.action == .type)
+        #expect(typeDec.x == 800)
+        #expect(typeDec.y == 870)
+
+        // Generic tool_call(name="action", {x, y, text, speak}) without done:true/duration_s -> still type!
+        let typeWithSpeak = QwenOllamaClient.synthesizeJSONFromToolCall(
+            name: "action",
+            arguments: #"{"x":800,"y":870,"text":"We need physical switch sounds.","speak":"Typing message."}"#
+        )
+        #expect(typeWithSpeak != nil)
+        let typeSpeakDec = try JSONDecoder().decode(AgentDecision.self, from: Data(typeWithSpeak!.utf8))
+        #expect(typeSpeakDec.action == .type)
+
+        // Explicit annotate fields (duration_s or terminal done:true without then_keys/target) still infer annotate
+        let annTool = QwenOllamaClient.synthesizeJSONFromToolCall(
+            name: "action",
+            arguments: #"{"x":600,"y":750,"text":"48 GB RAM used","duration_s":12}"#
+        )
+        #expect(annTool != nil)
+        let annDec = try JSONDecoder().decode(AgentDecision.self, from: Data(annTool!.utf8))
+        #expect(annDec.action == .annotate)
+
+        let annDoneTool = QwenOllamaClient.synthesizeJSONFromToolCall(
+            name: "action",
+            arguments: #"{"x":520,"y":120,"text":"Antigravity is open.","done":true}"#
+        )
+        #expect(annDoneTool != nil)
+        let annDoneDec = try JSONDecoder().decode(AgentDecision.self, from: Data(annDoneTool!.utf8))
+        #expect(annDoneDec.action == .annotate)
+    }
+
+    @Test("TactileSoundEngine synthesizes valid, audible, non-clipping 48kHz stereo PCM WAVs playable by AVAudioPlayer")
+    func synthesizesValidTactileSwitchWAVs() throws {
+        for effect in TactileSoundEngine.SoundEffect.allCases {
+            let wav = TactileSoundEngine.synthesizeWAVData(for: effect, variant: 0)
+            #expect(wav.count > 1000)
+            #expect(String(data: wav.prefix(4), encoding: .ascii) == "RIFF")
+            #expect(String(data: wav.subdata(in: 8..<12), encoding: .ascii) == "WAVE")
+            // Verify non-silent, non-clipping audio payload
+            let pcm = wav.dropFirst(44)
+            var peak: Int32 = 0
+            pcm.withUnsafeBytes { raw in
+                let samples = raw.bindMemory(to: Int16.self)
+                for s in samples {
+                    peak = max(peak, abs(Int32(s)))
+                }
+            }
+            #expect(peak >= 2500)
+            #expect(peak <= 32767)
+            // Verify AVFoundation decodes the exact in-memory WAV cleanly
+            let player = try AVAudioPlayer(data: wav)
+            #expect(player.duration > 0.02)
+            #expect(player.numberOfChannels == 2)
+        }
+        // Verify switchClick variants differ subtly so repeated clicks feel organic
+        let v0 = TactileSoundEngine.synthesizeWAVData(for: .switchClick, variant: 0)
+        let v1 = TactileSoundEngine.synthesizeWAVData(for: .switchClick, variant: 1)
+        #expect(v0 != v1)
     }
 
     @Test("Turn 0 goal stays immutable across live voice updates and pause/resume finds pausedSession")

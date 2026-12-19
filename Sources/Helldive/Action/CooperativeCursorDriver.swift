@@ -986,6 +986,7 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
     private func postMouseClick(at point: CGPoint, kind: AgentActionKind, modifiers: CGEventFlags = []) {
         guard let src = CGEventSource(stateID: .hidSystemState) else { return }
         let savedUserMouse = CGEvent(source: nil)?.location
+        TactileSoundEngine.shared.play(.desktopClick)
 
         if let move = tag(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)) {
             move.flags = modifiers
@@ -1081,6 +1082,29 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
         }
         restoreUserMouseCursor(to: savedUserMouse)
         return true
+    }
+
+    private static func isFrontmostFocusedSecureField() -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef,
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let el = focused as! AXUIElement
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success,
+           let role = roleRef as? String, role == "AXSecureTextField" {
+            return true
+        }
+        var subroleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+           let subrole = subroleRef as? String, subrole == "AXSecureTextField" {
+            return true
+        }
+        return false
     }
 
     /// Instant (~120ms) clipboard-paste path for long text (`> 40` chars), preserving and restoring
@@ -1315,7 +1339,11 @@ public final class CooperativeCursorDriver: @unchecked Sendable {
             if lower.hasPrefix("type:") {
                 let text = String(trimmed.dropFirst(5))
                 if !text.isEmpty {
-                    postUnicodeString(text)
+                    if text.count > 40 && !Self.isFrontmostFocusedSecureField() {
+                        await pasteUnicodeString(text)
+                    } else {
+                        postUnicodeString(text)
+                    }
                     executed.append("typed:\"\(text.prefix(24))\"")
                 }
             } else if lower.hasPrefix("wait:") {

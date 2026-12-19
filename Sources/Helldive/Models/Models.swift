@@ -379,6 +379,66 @@ private func decodeFlexibleDouble<K: CodingKey>(from container: KeyedDecodingCon
     return nil
 }
 
+/// Decodes a `[String]` array even if a model emitted a single string OR a stringified/malformed JSON array
+/// (e.g. `keys: "[\"cmd+a\", \"type:hello\"],\n\"speak\": \"...\""` from broken tool-call arguments).
+private func decodeFlexibleStringArray<K: CodingKey>(from container: KeyedDecodingContainer<K>, key: K) -> [String]? {
+    if let arr = try? container.decodeIfPresent([String].self, forKey: key) {
+        return arr
+    }
+    guard let raw = try? container.decodeIfPresent(String.self, forKey: key) else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let parsed = extractLeadingJSONStringArray(from: trimmed) {
+        return parsed
+    }
+    return [trimmed]
+}
+
+/// Extracts and decodes the first balanced `[...]` JSON string array from a stringified array payload,
+/// ignoring any stray trailing text (such as `,\n"speak": "..."`).
+private func extractLeadingJSONStringArray(from text: String) -> [String]? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.hasPrefix("[") else { return nil }
+    var depth = 0
+    var inString = false
+    var escaped = false
+    var endIdx: String.Index?
+
+    var idx = trimmed.startIndex
+    while idx < trimmed.endIndex {
+        let ch = trimmed[idx]
+        if inString {
+            if escaped {
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                inString = false
+            }
+        } else {
+            if ch == "\"" {
+                inString = true
+            } else if ch == "[" {
+                depth += 1
+            } else if ch == "]" {
+                depth -= 1
+                if depth == 0 {
+                    endIdx = idx
+                    break
+                }
+            }
+        }
+        idx = trimmed.index(after: idx)
+    }
+    guard let close = endIdx,
+          let data = String(trimmed[trimmed.startIndex...close]).data(using: .utf8),
+          let decoded = try? JSONDecoder().decode([String].self, from: data),
+          !decoded.isEmpty else {
+        return nil
+    }
+    return decoded
+}
+
 /// Decodes a `[Double]` array even if any elements were emitted as numeric strings (e.g. `["10","20","30","40"]`).
 private func decodeFlexibleDoubleArray<K: CodingKey>(from container: KeyedDecodingContainer<K>, key: K) -> [Double]? {
     if let arr = try? container.decodeIfPresent([Double].self, forKey: key) {
@@ -1060,10 +1120,9 @@ public struct AgentDecision: Codable, Sendable {
         self.target = try? c.decodeIfPresent(String.self, forKey: .target)
         self.targetId = try? c.decodeIfPresent(String.self, forKey: .targetId)
         self.app = try? c.decodeIfPresent(String.self, forKey: .app)
-        self.apps = (try? c.decodeIfPresent([String].self, forKey: .apps))
-            ?? (try? c.decodeIfPresent(String.self, forKey: .apps)).map { [$0] }
+        self.apps = decodeFlexibleStringArray(from: c, key: .apps)
         self.button = try? c.decodeIfPresent(String.self, forKey: .button)
-        self.modifiers = try? c.decodeIfPresent([String].self, forKey: .modifiers)
+        self.modifiers = decodeFlexibleStringArray(from: c, key: .modifiers)
 
         let fromPair: [Double]? = firstPresent(
             decodeFlexibleDoubleArray(from: e, key: .from),
@@ -1111,17 +1170,14 @@ public struct AgentDecision: Codable, Sendable {
 
         self.text = try? c.decodeIfPresent(String.self, forKey: .text)
         self.key = try? c.decodeIfPresent(String.self, forKey: .key)
-        self.keys = (try? c.decodeIfPresent([String].self, forKey: .keys))
-            ?? (try? c.decodeIfPresent(String.self, forKey: .keys)).map { [$0] }
-        self.thenKeys = (try? c.decodeIfPresent([String].self, forKey: .thenKeys))
-            ?? (try? c.decodeIfPresent(String.self, forKey: .thenKeys)).map { [$0] }
+        self.keys = decodeFlexibleStringArray(from: c, key: .keys)
+        self.thenKeys = decodeFlexibleStringArray(from: c, key: .thenKeys)
         self.scrollDirection = try? c.decodeIfPresent(String.self, forKey: .scrollDirection)
         self.scrollDeltaY = decodeFlexibleDouble(from: c, key: .scrollDeltaY)
         self.scrollDeltaX = decodeFlexibleDouble(from: c, key: .scrollDeltaX)
         self.windowPreset = try? c.decodeIfPresent(String.self, forKey: .windowPreset)
         self.dismissOverlays = firstPresent(
-            try? c.decodeIfPresent([String].self, forKey: .dismissOverlays),
-            (try? c.decodeIfPresent(String.self, forKey: .dismissOverlays)).map { [$0] },
+            decodeFlexibleStringArray(from: c, key: .dismissOverlays),
             try? e.decodeIfPresent([String].self, forKey: .tags)
         )
         self.speak = try? c.decodeIfPresent(String.self, forKey: .speak)
@@ -1235,7 +1291,13 @@ public struct AgentDecision: Codable, Sendable {
         } else if self.clearRegion == true {
             self.action = .clearRegion
         } else if self.x != nil && self.y != nil {
-            self.action = (self.text != nil) ? .annotate : .click
+            if self.text != nil {
+                let looksLikeAnnotate = (self.durationSeconds != nil || self.box != nil || self.tag != nil)
+                    || (self.done == true && self.thenKeys == nil && self.target == nil)
+                self.action = looksLikeAnnotate ? .annotate : .type
+            } else {
+                self.action = .click
+            }
         } else if self.text != nil {
             self.action = .type
         } else if self.done == true {

@@ -77,6 +77,7 @@ private final class SettingsModel: ObservableObject {
     @Published var localReasoningEffort: String = "minimal"
     @Published var discoveredOllamaModels: [String] = []
     @Published var ollamaOnline: Bool? = nil
+    @Published var tactileSoundsEnabled: Bool = TactileSoundEngine.isEnabled
     @Published var revealAPIKey: Bool = false
     @Published var errorMessage: String? = nil
     @Published var focusRequestID: Int = 0
@@ -241,10 +242,16 @@ private struct TactileSegmentKey: View {
     let label: String
     let isActive: Bool
     let accentColor: Color
+    var clickSound: TactileSoundEngine.SoundEffect? = .switchClick
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        Button(action: {
+            if let s = clickSound {
+                TactileSoundEngine.shared.play(s)
+            }
+            action()
+        }) {
             HStack(spacing: 6) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(isActive ? accentColor : SettingsTheme.hairline)
@@ -328,6 +335,7 @@ private struct RecessedInputWell<Content: View>: View {
 private struct SettingsWindowView: View {
     @ObservedObject var model: SettingsModel
     let onRefreshOllama: () -> Void
+    let onSoundEffectsChanged: (Bool) -> Void
     let onSave: () -> Void
     let onClose: () -> Void
 
@@ -364,7 +372,10 @@ private struct SettingsWindowView: View {
 
                     Spacer()
 
-                    Button(action: onClose) {
+                    Button(action: {
+                        TactileSoundEngine.shared.play(.softDismiss)
+                        onClose()
+                    }) {
                         Image(systemName: "xmark")
                             .font(.system(size: 10.0, weight: .bold))
                             .foregroundStyle(SettingsTheme.inkSecondary)
@@ -484,7 +495,10 @@ private struct SettingsWindowView: View {
                                 }
                                 .frame(height: 22)
 
-                                Button(action: { model.revealAPIKey.toggle() }) {
+                                Button(action: {
+                                    TactileSoundEngine.shared.play(.switchClick)
+                                    model.revealAPIKey.toggle()
+                                }) {
                                     Text(model.revealAPIKey ? "HIDE" : "SHOW")
                                         .font(.system(size: 8.8, weight: .bold, design: .monospaced))
                                         .tracking(0.5)
@@ -549,7 +563,10 @@ private struct SettingsWindowView: View {
                                 )
                                 .frame(height: 22)
 
-                                Button(action: onRefreshOllama) {
+                                Button(action: {
+                                    TactileSoundEngine.shared.play(.switchClick)
+                                    onRefreshOllama()
+                                }) {
                                     Text("SCAN")
                                         .font(.system(size: 8.8, weight: .bold, design: .monospaced))
                                         .tracking(0.5)
@@ -602,7 +619,10 @@ private struct SettingsWindowView: View {
                                     HStack(spacing: 6) {
                                         ForEach(model.discoveredOllamaModels, id: \.self) { name in
                                             let selected = model.ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines) == name
-                                            Button(action: { model.ollamaModel = name }) {
+                                            Button(action: {
+                                                TactileSoundEngine.shared.play(.switchClick)
+                                                model.ollamaModel = name
+                                            }) {
                                                 HStack(spacing: 5) {
                                                     Circle()
                                                         .fill(selected ? SettingsTheme.statusSuccess : SettingsTheme.hairline)
@@ -692,6 +712,72 @@ private struct SettingsWindowView: View {
                         }
                     }
 
+                    // Tactile switch & completion audio row
+                    HStack(spacing: 10) {
+                        Text("SWITCH SOUNDS")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .tracking(0.85)
+                            .foregroundStyle(SettingsTheme.inkSecondary)
+                            .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 0.8)
+
+                        HStack(spacing: 6) {
+                            TactileSegmentKey(
+                                label: "ON",
+                                isActive: model.tactileSoundsEnabled,
+                                accentColor: SettingsTheme.statusSuccess,
+                                clickSound: nil,
+                                action: {
+                                    model.tactileSoundsEnabled = true
+                                    TactileSoundEngine.isEnabled = true
+                                    TactileSoundEngine.shared.play(.switchToggleOn)
+                                    onSoundEffectsChanged(true)
+                                }
+                            )
+                            .frame(width: 62)
+
+                            TactileSegmentKey(
+                                label: "OFF",
+                                isActive: !model.tactileSoundsEnabled,
+                                accentColor: SettingsTheme.inkMuted,
+                                clickSound: nil,
+                                action: {
+                                    TactileSoundEngine.shared.play(.switchToggleOff, ignoreEnabledFlag: true)
+                                    model.tactileSoundsEnabled = false
+                                    TactileSoundEngine.isEnabled = false
+                                    onSoundEffectsChanged(false)
+                                }
+                            )
+                            .frame(width: 62)
+                        }
+
+                        Spacer()
+
+                        Button(action: {
+                            TactileSoundEngine.shared.play(.jobComplete, ignoreEnabledFlag: true)
+                        }) {
+                            Text("TEST CHIME")
+                                .font(.system(size: 9.2, weight: .bold, design: .monospaced))
+                                .tracking(0.55)
+                                .foregroundStyle(SettingsTheme.violetDeep)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                            .fill(SettingsTheme.keyWall)
+                                            .offset(y: 1.5)
+                                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                            .fill(SettingsTheme.surfaceKey)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                                    .strokeBorder(SettingsTheme.violet.opacity(0.32), lineWidth: 0.85)
+                                            )
+                                    }
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     // Tactile Hotkeys reference card
                     VStack(alignment: .leading, spacing: 6) {
                         Text("HOTKEYS")
@@ -777,7 +863,10 @@ private struct SettingsWindowView: View {
 
                     Spacer()
 
-                    Button(action: onClose) {
+                    Button(action: {
+                        TactileSoundEngine.shared.play(.softDismiss)
+                        onClose()
+                    }) {
                         Text("CANCEL")
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .tracking(0.65)
@@ -849,7 +938,7 @@ private struct SettingsWindowView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(SettingsTheme.ink.opacity(0.16), lineWidth: 1.0)
         )
-        .frame(width: 520, height: 596)
+        .frame(width: 520, height: 644)
     }
 
     @ViewBuilder
@@ -887,6 +976,7 @@ private struct SettingsWindowView: View {
 @MainActor
 public final class SettingsWindowController: NSObject {
     public var onSaveConfig: ((BrainBackendConfig) -> Void)?
+    public var onSoundEffectsChanged: ((Bool) -> Void)?
 
     private let panel: SettingsKeyablePanel
     private let model = SettingsModel()
@@ -896,7 +986,7 @@ public final class SettingsWindowController: NSObject {
 
     public override init() {
         let width: CGFloat = 520
-        let height: CGFloat = 596
+        let height: CGFloat = 644
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let origin = NSPoint(
             x: screenFrame.midX - width * 0.5,
@@ -927,6 +1017,7 @@ public final class SettingsWindowController: NSObject {
         let rootView = SettingsWindowView(
             model: model,
             onRefreshOllama: { [weak self] in self?.refreshOllamaModels() },
+            onSoundEffectsChanged: { [weak self] enabled in self?.onSoundEffectsChanged?(enabled) },
             onSave: { [weak self] in self?.validateAndSave() },
             onClose: { [weak self] in self?.hide() }
         )
@@ -952,6 +1043,7 @@ public final class SettingsWindowController: NSObject {
         model.ollamaReasoningEffort = ["none", "low", "medium", "high", "max"].contains(mappedOllamaEffort) ? mappedOllamaEffort : "low"
         let rawLocalEffort = (config.localReasoningEffort ?? "minimal").lowercased()
         model.localReasoningEffort = ["none", "minimal", "low", "medium", "high", "max"].contains(rawLocalEffort) ? rawLocalEffort : "minimal"
+        model.tactileSoundsEnabled = TactileSoundEngine.isEnabled
         model.revealAPIKey = false
         model.errorMessage = nil
 
@@ -1010,14 +1102,17 @@ public final class SettingsWindowController: NSObject {
                   (scheme == "http" || scheme == "https"),
                   parsed.host?.isEmpty == false else {
                 model.errorMessage = "Enter a valid http:// or https:// API URL."
+                TactileSoundEngine.shared.play(.error)
                 return
             }
             guard !trimmedKey.isEmpty else {
                 model.errorMessage = "Enter an API key to use Cloud API mode."
+                TactileSoundEngine.shared.play(.error)
                 return
             }
             guard !trimmedCloudModel.isEmpty else {
                 model.errorMessage = "Enter a model name (for example deepseek-v4.1-flash:1214)."
+                TactileSoundEngine.shared.play(.error)
                 return
             }
         case .ollama:
@@ -1027,16 +1122,19 @@ public final class SettingsWindowController: NSObject {
                   (scheme == "http" || scheme == "https"),
                   parsed.host?.isEmpty == false else {
                 model.errorMessage = "Enter a valid Ollama URL (for example http://127.0.0.1:11434)."
+                TactileSoundEngine.shared.play(.error)
                 return
             }
             guard !trimmedOllamaModel.isEmpty else {
                 model.errorMessage = "Enter an Ollama model tag (for example muse-glimmer-1.5:30b-nvfp4)."
+                TactileSoundEngine.shared.play(.error)
                 return
             }
         case .local:
             break
         }
 
+        TactileSoundEngine.shared.play(.primaryPress)
         var updated = loadedConfig
         updated.backend = model.backend.rawValue
         updated.baseURL = normalizedCloudURL.isEmpty ? updated.baseURL : normalizedCloudURL

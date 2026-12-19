@@ -506,6 +506,7 @@ private struct CommandBarView: View {
                         tickColor: ResplendentTheme.statusWarning,
                         action: {
                             model.dryRun.toggle()
+                            TactileSoundEngine.shared.play(model.dryRun ? .switchToggleOn : .switchToggleOff)
                             onToggleDryRun(model.dryRun)
                         }
                     )
@@ -516,11 +517,12 @@ private struct CommandBarView: View {
                         tickColor: ResplendentTheme.violet,
                         action: {
                             model.showMask.toggle()
+                            TactileSoundEngine.shared.play(model.showMask ? .switchToggleOn : .switchToggleOff)
                             onToggleMask(model.showMask)
                         }
                     )
 
-                    // Momentary standing white clear key
+                    // Momentary standing white clear key (AppDelegate.clearOverlays plays .softDismiss once)
                     Button(action: onClearOverlays) {
                         Text("CLR")
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
@@ -547,7 +549,10 @@ private struct CommandBarView: View {
                     .buttonStyle(.plain)
 
                     // Momentary standing white settings key
-                    Button(action: onOpenSettings) {
+                    Button(action: {
+                        TactileSoundEngine.shared.play(.switchClick)
+                        onOpenSettings()
+                    }) {
                         Text("CFG")
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .tracking(0.6)
@@ -642,13 +647,17 @@ public final class CommandBarController: NSObject, NSWindowDelegate {
 
         p.delegate = self
         p.onEscape = { [weak self] in
+            TactileSoundEngine.shared.play(.softDismiss)
             self?.hide()
         }
 
         let rootView = CommandBarView(
             model: model,
             onSubmit: { [weak self] in self?.submitCurrentText() },
-            onCancel: { [weak self] in self?.hide() },
+            onCancel: { [weak self] in
+                TactileSoundEngine.shared.play(.softDismiss)
+                self?.hide()
+            },
             onToggleVoice: { [weak self] in self?.onToggleVoiceMode?() },
             onToggleDryRun: { [weak self] enabled in self?.onToggleDryRun?(enabled) },
             onToggleMask: { [weak self] enabled in self?.onToggleMask?(enabled) },
@@ -715,6 +724,7 @@ public final class CommandBarController: NSObject, NSWindowDelegate {
     private func submitCurrentText() {
         let cmd = model.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cmd.isEmpty else { return }
+        TactileSoundEngine.shared.play(.primaryPress)
         model.text = ""
         hide()
         onSubmitCommand?(cmd)

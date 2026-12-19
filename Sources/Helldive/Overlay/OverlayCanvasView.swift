@@ -542,12 +542,14 @@ public final class OverlayCanvasView: NSView {
         let local = convert(event.locationInWindow, from: nil)
         if showHUD {
             if hudSettingsButtonRect().insetBy(dx: -3, dy: -5).contains(local) {
+                TactileSoundEngine.shared.play(.switchClick)
                 hoveredHUDControl = nil
                 setNeedsDisplay(hudDirtyRect)
                 onOpenSettingsRequested?()
                 return
             }
             if hudQuitButtonRect().insetBy(dx: -3, dy: -5).contains(local) {
+                TactileSoundEngine.shared.play(.softDismiss)
                 hoveredHUDControl = nil
                 setNeedsDisplay(hudDirtyRect)
                 onQuitRequested?()
@@ -558,6 +560,7 @@ public final class OverlayCanvasView: NSView {
                 setNeedsDisplay(hudDirtyRect)
                 switch slot.item.action {
                 case .commandBar:
+                    TactileSoundEngine.shared.play(.switchClick)
                     onToggleCommandBarRequested?()
                 case .toggleVoice:
                     onToggleVoiceRequested?()
@@ -579,6 +582,7 @@ public final class OverlayCanvasView: NSView {
                 if event.modifierFlags.contains(.option) {
                     onClearAllRequested?()
                 } else {
+                    TactileSoundEngine.shared.play(.softDismiss)
                     cards[i].isDismissing = true
                     cards[i].targetAlpha = 0.0
                     if hoveredCloseCardID == card.annotation.id { hoveredCloseCardID = nil }
