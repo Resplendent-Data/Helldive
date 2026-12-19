@@ -59,32 +59,57 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyBrainBackendConfig(_ cfg: BrainBackendConfig) async {
         brainConfig = cfg
         speechRouter.updateBrainConfig(cfg)
-        if cfg.isCloud, let urlStr = cfg.baseURL, let url = URL(string: urlStr), let key = cfg.apiKey, let model = cfg.model {
-            await omlxServer.stop()
-            await brain.configure(
-                baseURL: url,
-                apiKey: key,
-                model: model,
-                isCloud: true,
-                contextWindowTokens: cfg.effectiveContextWindowTokens
-            )
-            let effortTag = cfg.defaultReasoningEffort ?? "max"
-            telemetry.cacheStatus = "CLOUD · \(model) (\(effortTag))"
-            telemetry.statusMessage = "Ready (\(model) · \(effortTag)) · ⌥Space type · ⌥⇧V voice"
-            brainModeMenuItem?.title = "Brain: Cloud (\(model) · \(effortTag)) - Switch to Local oMLX"
-            commandBar.setBrainLabel("CLOUD · \(effortTag.uppercased())")
-            overlay.updateTelemetry(telemetry)
-            return
+        switch cfg.backendKind {
+        case .cloud:
+            if let urlStr = cfg.baseURL, let url = URL(string: urlStr), let key = cfg.apiKey, let model = cfg.model {
+                await omlxServer.stop()
+                await brain.configure(
+                    baseURL: url,
+                    apiKey: key,
+                    model: model,
+                    backendKind: .cloud,
+                    contextWindowTokens: cfg.effectiveContextWindowTokens
+                )
+                let effortTag = cfg.defaultReasoningEffort ?? "max"
+                telemetry.cacheStatus = "CLOUD · \(model) (\(effortTag))"
+                telemetry.statusMessage = "Ready (\(model) · \(effortTag)) · ⌥Space type · ⌥⇧V voice"
+                brainModeMenuItem?.title = "Brain: Cloud (\(model) · \(effortTag)) - Switch Backend"
+                commandBar.setBrainLabel("CLOUD · \(effortTag.uppercased())")
+                overlay.updateTelemetry(telemetry)
+                return
+            }
+        case .ollama:
+            if let url = URL(string: cfg.effectiveOllamaBaseURLString) {
+                let model = cfg.effectiveOllamaModel
+                let effortTag = QwenOllamaClient.normalizedOllamaEffortLabel(cfg.effectiveOllamaReasoningEffort, model: model)
+                await omlxServer.stop()
+                await brain.configure(
+                    baseURL: url,
+                    apiKey: "ollama",
+                    model: model,
+                    backendKind: .ollama,
+                    contextWindowTokens: cfg.effectiveContextWindowTokens
+                )
+                let shortModel = model.components(separatedBy: ":").first ?? model
+                telemetry.cacheStatus = "OLLAMA · \(model) (\(effortTag))"
+                telemetry.statusMessage = "Ready (Ollama \(shortModel) · \(effortTag)) · ⌥Space type · ⌥⇧V voice"
+                brainModeMenuItem?.title = "Brain: Local Ollama (\(model) · \(effortTag)) - Switch Backend"
+                commandBar.setBrainLabel("OLLAMA · \(effortTag.uppercased())")
+                overlay.updateTelemetry(telemetry)
+                return
+            }
+        case .local:
+            break
         }
 
         await brain.configure(
             baseURL: URL(string: "http://127.0.0.1:11436")!,
             apiKey: "helldive-local",
             model: "Inkling-2-Mini-oQ4e-mtp",
-            isCloud: false,
+            backendKind: .local,
             contextWindowTokens: cfg.effectiveContextWindowTokens
         )
-        brainModeMenuItem?.title = "Brain: Local (Inkling-2-Mini) - Switch to Cloud"
+        brainModeMenuItem?.title = "Brain: Local oMLX (Inkling-2-Mini) - Switch Backend"
         commandBar.setBrainLabel("LOCAL · INKLING")
         await omlxServer.startIfNeeded { [weak self] status in
             Task { @MainActor [weak self] in
@@ -103,17 +128,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleBrainBackendMenu() {
         var next = BrainBackendConfig.load()
-        if next.isCloud {
-            next.backend = "local"
-            next.save()
-        } else if (next.baseURL?.isEmpty == false), (next.apiKey?.isEmpty == false), (next.model?.isEmpty == false) {
-            next.backend = "cloud"
-            next.save()
-        } else {
-            telemetry.statusMessage = "No cloud config in ~/Library/Application Support/Helldive/brain-config.json"
-            overlay.updateTelemetry(telemetry)
-            return
+        let hasCloud = (next.baseURL?.isEmpty == false) && (next.apiKey?.isEmpty == false) && (next.model?.isEmpty == false)
+        switch next.backendKind {
+        case .cloud:
+            next.backend = "ollama"
+        case .ollama:
+            next.backend = hasCloud ? "cloud" : "local"
+        case .local:
+            next.backend = hasCloud ? "cloud" : "ollama"
         }
+        next.save()
         Task { [weak self] in
             guard let self else { return }
             await self.applyBrainBackendConfig(next)
@@ -233,10 +257,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         prewarmItem.target = self
         menu.addItem(prewarmItem)
 
+        let brainTitle: String = {
+            switch brainConfig.backendKind {
+            case .cloud:
+                return "Brain: Cloud (\(brainConfig.model ?? "cloud")) - Switch Backend"
+            case .ollama:
+                return "Brain: Local Ollama (\(brainConfig.effectiveOllamaModel)) - Switch Backend"
+            case .local:
+                return "Brain: Local oMLX (Inkling-2-Mini) - Switch Backend"
+            }
+        }()
         let brainItem = NSMenuItem(
-            title: brainConfig.isCloud
-                ? "Brain: Cloud (\(brainConfig.model ?? "cloud")) - Switch to Local oMLX"
-                : "Brain: Local (Inkling-2-Mini) - Switch to Cloud",
+            title: brainTitle,
             action: #selector(toggleBrainBackendMenu),
             keyEquivalent: ""
         )
@@ -299,9 +331,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.applyBrainBackendConfig(updated)
-                if updated.isCloud {
+                switch updated.backendKind {
+                case .cloud:
                     self.telemetry.statusMessage = "Saved API settings · \(updated.model ?? "cloud")"
-                } else {
+                case .ollama:
+                    self.telemetry.statusMessage = "Saved Local Ollama · \(updated.effectiveOllamaModel)"
+                case .local:
                     self.telemetry.statusMessage = "Saved settings · Local oMLX"
                 }
                 self.overlay.updateTelemetry(self.telemetry)
@@ -892,9 +927,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             cursorDriver.beginCommandSession()
 
-            let defaultEffort = brainConfig.isCloud
-                ? (brainConfig.defaultReasoningEffort ?? "max")
-                : (brainConfig.localReasoningEffort ?? "minimal")
+            let defaultEffort: String = {
+                switch brainConfig.backendKind {
+                case .cloud: return brainConfig.defaultReasoningEffort ?? "max"
+                case .ollama: return brainConfig.effectiveOllamaReasoningEffort
+                case .local: return brainConfig.localReasoningEffort ?? "minimal"
+                }
+            }()
+            let activeModelName: String = {
+                switch brainConfig.backendKind {
+                case .cloud: return brainConfig.model ?? "cloud"
+                case .ollama: return brainConfig.effectiveOllamaModel
+                case .local: return "Inkling-2-Mini-oQ4e-mtp"
+                }
+            }()
+            let activeHostURL: String = {
+                switch brainConfig.backendKind {
+                case .cloud: return brainConfig.baseURL ?? ""
+                case .ollama: return brainConfig.effectiveOllamaBaseURLString
+                case .local: return "http://127.0.0.1:11436"
+                }
+            }()
             let resolution = harness.resolveSession(for: command, defaultReasoningEffort: defaultEffort, preferContinuity: true)
             let session: HarnessSession
             let isResumedSession: Bool
@@ -912,7 +965,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 isResumedSession = false
                 telemetry.mode = .thinkingFast
                 telemetry.statusMessage = "Working on “\(command.prefix(46))”…"
-                RunRecorder.shared.startRun(sessionID: s.id.uuidString, goal: command)
+                RunRecorder.shared.startRun(
+                    sessionID: s.id.uuidString,
+                    goal: command,
+                    backend: brainConfig.backendKind.rawValue,
+                    model: activeModelName,
+                    host: activeHostURL,
+                    reasoningEffort: defaultEffort,
+                    contextWindowTokens: brainConfig.effectiveContextWindowTokens
+                )
             }
             overlay.updateTelemetry(telemetry)
             if let mouseLoc = CGEvent(source: nil)?.location {
@@ -956,9 +1017,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 let captureRegion: CGRect? = captureFullScreen ? nil : session.activeInspectRegionQuartz
                 session.useFullScreenNextStep = false
 
-                let captureMaxW: CGFloat? = brainConfig.isCloud ? 1680.0 : nil
-                let captureMaxH: CGFloat? = brainConfig.isCloud ? 1000.0 : nil
-                let captureAlign: CGFloat? = brainConfig.isCloud ? 2.0 : nil
+                let captureMaxW: CGFloat? = {
+                    switch brainConfig.backendKind {
+                    case .cloud: return 1680.0
+                    case .ollama: return brainConfig.effectiveOllamaMaxImageWidth
+                    case .local: return nil
+                    }
+                }()
+                let captureMaxH: CGFloat? = {
+                    switch brainConfig.backendKind {
+                    case .cloud: return 1000.0
+                    case .ollama: return 800.0
+                    case .local: return nil
+                    }
+                }()
+                let captureAlign: CGFloat? = (brainConfig.backendKind == .local) ? nil : 2.0
                 guard let curFrame = screenWatcher.captureActiveWindowSnapshot(
                     windowFrame: captureWindowFrame,
                     overrideRegionQuartz: captureRegion,
@@ -977,10 +1050,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 let curAppProfile = appRegistry.compactPromptSummary()
 
                 // Deep-Agent Context Compaction: compact only when approaching configured context window
-                // (400,000+ tokens on Cloud / Gemini models; 8,000 tokens on local oMLX)
+                // (400,000+ tokens on Cloud / Gemini, 65,536 on Local Ollama, 8,000 on local oMLX)
                 let compactThreshold = brainConfig.effectiveContextWindowTokens
                 if session.needsCompaction(thresholdTokens: compactThreshold) {
-                    let keepRecent = (brainConfig.isCloud || brainConfig.isGeminiModel) ? 16 : 6
+                    let keepRecent: Int = {
+                        if brainConfig.isCloud || brainConfig.isGeminiModel { return 16 }
+                        if brainConfig.isOllama { return 12 }
+                        return 6
+                    }()
                     let oldTurns = session.oldestTurnsForCompaction(keepRecent: keepRecent)
                     if !oldTurns.isEmpty {
                         telemetry.statusMessage = "\(stepPrefix)Compacting session context…"
@@ -1138,6 +1215,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
 
                     // Helper to record annotated Flight Recorder frame for this step (0 ms hot-path overhead!)
+                    var preLockModelXY: [Double]? = nil
+                    var preLockQuartzPt: CGPoint? = nil
+                    var visionLockShiftPt: CGPoint? = nil
+                    var visionLockDiagNote: String? = nil
                     let recordVisualStep: (AgentDecision, CGPoint?, CGPoint?, CGRect?) -> Void = { dec, qPt, qEnd, qBox in
                         RunRecorder.shared.recordStep(
                             step: step,
@@ -1152,7 +1233,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             metrics: metrics,
                             targetQuartzPoint: qPt,
                             endQuartzPoint: qEnd,
-                            targetQuartzRect: qBox
+                            targetQuartzRect: qBox,
+                            preLockModelXY: preLockModelXY,
+                            preLockQuartzPoint: preLockQuartzPt,
+                            visionLockShiftPt: visionLockShiftPt,
+                            visionLockNote: visionLockDiagNote
                         )
                     }
 
@@ -1344,6 +1429,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             let shiftY = ocrHit.point.y - roughPt.y
                             let pxRefined = usedDisplay.modelPoint(fromQuartz: ocrHit.point)
                             lockedPt = ocrHit.point
+                            preLockModelXY = [mx, my]
+                            preLockQuartzPt = roughPt
+                            visionLockShiftPt = CGPoint(x: shiftX, y: shiftY)
+                            visionLockDiagNote = "ocr:\(ocrHit.matchedText.prefix(28))"
                             foveatedLockNote = " [vision-lock \"\(ocrHit.matchedText.prefix(28))\" -> (\(pxRefined.x),\(pxRefined.y))]"
                             DiagnosticsLog.log(String(
                                 format: "VISION_TEXT_LOCK %.0fms target=\"%@\" matched=\"%@\" shift=(%+.0f,%+.0f)pt",
@@ -1363,6 +1452,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 ) {
                                     let pxRefined = usedDisplay.modelPoint(fromQuartz: refinedPt)
                                     lockedPt = refinedPt
+                                    preLockModelXY = [mx, my]
+                                    preLockQuartzPt = roughPt
+                                    visionLockShiftPt = CGPoint(x: refinedPt.x - roughPt.x, y: refinedPt.y - roughPt.y)
+                                    visionLockDiagNote = "foveated:\(desc.prefix(28))"
                                     foveatedLockNote = " [foveated lock -> (\(pxRefined.x),\(pxRefined.y))]"
                                 }
                             }
@@ -1598,6 +1691,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 } catch {
                     DiagnosticsLog.log("STEP[\(step)/\(session.stepBudget)] ERROR: \(error.localizedDescription)")
+                    RunRecorder.shared.recordEvent(type: "step_error", step: step, detail: error.localizedDescription)
                     telemetry.mode = .error
                     telemetry.statusMessage = "Error: \(error.localizedDescription)"
                     overlay.updateTelemetry(telemetry)

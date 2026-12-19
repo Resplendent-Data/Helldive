@@ -369,6 +369,84 @@ struct BrainBackendURLTests {
 
         #expect(BrainBackendConfig.normalizedBaseURLString("  https://api.openai.com/v1/chat/completions/ ") == "https://api.openai.com/v1")
         #expect(BrainBackendConfig.normalizedBaseURLString("https://ollama.com///") == "https://ollama.com")
+        #expect(BrainBackendConfig.normalizedBaseURLString("http://127.0.0.1:11434/api/chat/") == "http://127.0.0.1:11434")
+
+        #expect(BrainBackendConfig.ollamaChatURL(from: URL(string: "http://127.0.0.1:11434")!).absoluteString == "http://127.0.0.1:11434/api/chat")
+        #expect(BrainBackendConfig.ollamaChatURL(from: URL(string: "http://127.0.0.1:11434/v1")!).absoluteString == "http://127.0.0.1:11434/api/chat")
+        #expect(BrainBackendConfig.ollamaChatURL(from: URL(string: "http://127.0.0.1:11434/api/chat")!).absoluteString == "http://127.0.0.1:11434/api/chat")
+        #expect(BrainBackendConfig.ollamaTagsURL(from: URL(string: "http://127.0.0.1:11434")!).absoluteString == "http://127.0.0.1:11434/api/tags")
+    }
+
+    @Test("Local Ollama backend preserves cloud credentials, maps Muse Glimmer think levels, and converts messages")
+    func localOllamaBackendConfigAndConversion() throws {
+        // Backward-compatible decode of old config without ollama* fields
+        let legacyJSON = #"{"backend":"cloud","baseURL":"https://ollama.com","apiKey":"test-key","model":"deepseek-v4.1-flash:1214"}"#
+        let legacy = try JSONDecoder().decode(BrainBackendConfig.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.backendKind == .cloud)
+        #expect(legacy.isCloud == true)
+        #expect(legacy.isOllama == false)
+        #expect(legacy.effectiveContextWindowTokens == 400_000)
+
+        var switched = legacy
+        switched.backend = "ollama"
+        switched.ollamaBaseURL = "http://127.0.0.1:11434"
+        switched.ollamaModel = "muse-glimmer-1.5:30b-nvfp4"
+        switched.ollamaReasoningEffort = "low"
+        #expect(switched.backendKind == .ollama)
+        #expect(switched.isOllama == true)
+        #expect(switched.isCloud == false)
+        #expect(switched.apiKey == "test-key") // Cloud API key preserved!
+        #expect(switched.effectiveContextWindowTokens == 65_536)
+
+        // Muse Glimmer thinking level mapping
+        #expect(QwenOllamaClient.normalizedOllamaEffortLabel("max", model: "muse-glimmer-1.5:30b-nvfp4") == "xhigh")
+        #expect(QwenOllamaClient.normalizedOllamaEffortLabel("max", model: "qwen3-vl:8b") == "high")
+        #expect(QwenOllamaClient.normalizedOllamaEffortLabel("minimal", model: "muse-glimmer-1.5:30b-nvfp4") == "low")
+        #expect((QwenOllamaClient.ollamaThinkParameter(for: "none", model: "muse-glimmer-1.5:30b-nvfp4") as? Bool) == false)
+        #expect((QwenOllamaClient.ollamaThinkParameter(for: "low", model: "muse-glimmer-1.5:30b-nvfp4") as? String) == "low")
+
+        // Multimodal OpenAI -> native Ollama /api/chat message conversion
+        let openAIMsgs: [[String: Any]] = [
+            ["role": "system", "content": "sys"],
+            ["role": "assistant", "content": "{\"action\":\"wait\"}", "reasoning_content": "thinking trace"],
+            [
+                "role": "user",
+                "content": [
+                    ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,AAAA1234"]],
+                    ["type": "text", "text": "Click OK"],
+                ],
+            ],
+        ]
+        let ollamaMsgs = QwenOllamaClient.convertMessagesForOllama(openAIMsgs)
+        #expect(ollamaMsgs.count == 3)
+        #expect((ollamaMsgs[1]["thinking"] as? String) == "thinking trace")
+        #expect((ollamaMsgs[2]["content"] as? String) == "Click OK")
+        #expect((ollamaMsgs[2]["images"] as? [String]) == ["AAAA1234"])
+    }
+
+    @Test("SpeechActionRouter uses local boundary mode (zero GPU contention) when backend is ollama")
+    @MainActor
+    func speechRouterAvoidsOllamaGPUContention() {
+        let ollamaCfg = BrainBackendConfig(
+            backend: "ollama",
+            baseURL: "https://ollama.com",
+            apiKey: "unused-cloud-key",
+            model: "deepseek-v4.1-flash:1214",
+            ollamaBaseURL: "http://127.0.0.1:11434",
+            ollamaModel: "muse-glimmer-1.5:30b-nvfp4",
+            ollamaReasoningEffort: "low"
+        )
+        #expect(ollamaCfg.isOllama == true)
+        #expect(ollamaCfg.isCloud == false)
+
+        let router = SpeechActionRouter(brainConfig: ollamaCfg)
+        var proactive: [String] = []
+        router.isAgentBusyProvider = { false }
+        router.onProactiveActionChunk = { chunk, _ in proactive.append(chunk) }
+
+        router.beginUtterance(id: 99)
+        router.handlePartial(utteranceID: 99, transcript: "Open Chrome and check my calendar")
+        #expect(proactive == ["Open Chrome"])
     }
 }
 

@@ -2,15 +2,62 @@ import CoreGraphics
 import Foundation
 
 /// Local-only JSON config loaded from `~/Library/Application Support/Helldive/brain-config.json` (never committed to Git).
-/// Allows instant switching between local zero-Ollama `oMLX` (`Inkling-2-Mini`) and a frontier cloud benchmark VLM (e.g. Ollama Cloud).
+/// Supports seamless switching between:
+/// - `"cloud"`: Frontier cloud OpenAI-compatible VLM (e.g. Ollama Cloud `deepseek-v4.1-flash:1214`)
+/// - `"ollama"`: Local Ollama daemon (`http://127.0.0.1:11434`) via native `/api/chat` (e.g. `muse-glimmer-1.5:30b-nvfp4`)
+/// - `"local"`: Embedded zero-Ollama `oMLX` (`Inkling-2-Mini-oQ4e-mtp`)
 public struct BrainBackendConfig: Codable, Sendable {
-    public var backend: String // "local" | "cloud"
+    public enum BackendKind: String, Sendable, Equatable {
+        case cloud
+        case ollama
+        case local
+    }
+
+    public static let defaultOllamaBaseURL = "http://127.0.0.1:11434"
+    public static let defaultOllamaModel = "muse-glimmer-1.5:30b-nvfp4"
+    public static let defaultOllamaContextWindowTokens = 65_536
+    public static let defaultOllamaMaxImageWidth = 1280
+
+    public var backend: String // "cloud" | "ollama" | "local"
     public var baseURL: String?
     public var apiKey: String?
     public var model: String?
     public var defaultReasoningEffort: String?
     public var localReasoningEffort: String?
     public var contextWindowTokens: Int?
+    public var ollamaBaseURL: String?
+    public var ollamaModel: String?
+    public var ollamaReasoningEffort: String?
+    public var ollamaContextWindowTokens: Int?
+    public var ollamaMaxImageWidth: Int?
+
+    public init(
+        backend: String = "local",
+        baseURL: String? = nil,
+        apiKey: String? = nil,
+        model: String? = nil,
+        defaultReasoningEffort: String? = nil,
+        localReasoningEffort: String? = nil,
+        contextWindowTokens: Int? = nil,
+        ollamaBaseURL: String? = nil,
+        ollamaModel: String? = nil,
+        ollamaReasoningEffort: String? = nil,
+        ollamaContextWindowTokens: Int? = nil,
+        ollamaMaxImageWidth: Int? = nil
+    ) {
+        self.backend = backend
+        self.baseURL = baseURL
+        self.apiKey = apiKey
+        self.model = model
+        self.defaultReasoningEffort = defaultReasoningEffort
+        self.localReasoningEffort = localReasoningEffort
+        self.contextWindowTokens = contextWindowTokens
+        self.ollamaBaseURL = ollamaBaseURL
+        self.ollamaModel = ollamaModel
+        self.ollamaReasoningEffort = ollamaReasoningEffort
+        self.ollamaContextWindowTokens = ollamaContextWindowTokens
+        self.ollamaMaxImageWidth = ollamaMaxImageWidth
+    }
 
     public var isCloud: Bool {
         backend.lowercased() == "cloud"
@@ -19,21 +66,60 @@ public struct BrainBackendConfig: Codable, Sendable {
             && (model?.isEmpty == false)
     }
 
-    public var isGeminiModel: Bool {
-        (model?.lowercased().contains("gemini") == true)
+    public var isOllama: Bool {
+        backend.lowercased() == "ollama"
+            && !effectiveOllamaModel.isEmpty
+            && URL(string: effectiveOllamaBaseURLString) != nil
     }
 
-    /// Normalizes a user-supplied OpenAI-compatible API base URL (trims whitespace, trailing slashes,
-    /// and any accidental trailing `/chat/completions` suffix) while preserving versioned paths like `/api/v1`.
+    public var backendKind: BackendKind {
+        if isCloud { return .cloud }
+        if isOllama { return .ollama }
+        return .local
+    }
+
+    public var effectiveOllamaBaseURLString: String {
+        let raw = ollamaBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !raw.isEmpty else { return Self.defaultOllamaBaseURL }
+        return Self.normalizedBaseURLString(raw)
+    }
+
+    public var effectiveOllamaModel: String {
+        let raw = ollamaModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? Self.defaultOllamaModel : raw
+    }
+
+    public var effectiveOllamaReasoningEffort: String {
+        let raw = ollamaReasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return raw.isEmpty ? "low" : raw
+    }
+
+    public var effectiveOllamaMaxImageWidth: CGFloat {
+        let raw = ollamaMaxImageWidth ?? Self.defaultOllamaMaxImageWidth
+        return CGFloat(min(max(raw, 640), 1920))
+    }
+
+    public var isGeminiModel: Bool {
+        let activeModel = isOllama ? effectiveOllamaModel : (model ?? "")
+        return activeModel.lowercased().contains("gemini")
+    }
+
+    /// Normalizes a user-supplied API base URL (trims whitespace, trailing slashes,
+    /// and any accidental trailing `/chat/completions`, `/api/chat`, or `/api/tags` suffix)
+    /// while preserving versioned paths like `/api/v1`.
     public static func normalizedBaseURLString(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasSuffix("/") {
             s.removeLast()
         }
+        let suffixes = ["/chat/completions", "/api/chat", "/api/tags"]
         let lower = s.lowercased()
-        if lower.hasSuffix("/chat/completions") {
-            s = String(s.dropLast("/chat/completions".count))
-            while s.hasSuffix("/") { s.removeLast() }
+        for suffix in suffixes {
+            if lower.hasSuffix(suffix) {
+                s = String(s.dropLast(suffix.count))
+                while s.hasSuffix("/") { s.removeLast() }
+                break
+            }
         }
         return s
     }
@@ -56,13 +142,54 @@ public struct BrainBackendConfig: Codable, Sendable {
         return baseURL.appendingPathComponent("v1/chat/completions")
     }
 
-    /// Effective context window / compaction threshold in tokens.
-    /// Defaults to at least 400,000 tokens for Cloud and Gemini models, and 8,000 tokens for local oMLX.
-    public var effectiveContextWindowTokens: Int {
-        if let explicit = contextWindowTokens, explicit > 0 {
-            return (isCloud || isGeminiModel) ? max(explicit, 400_000) : explicit
+    /// Builds Ollama's native `/api/chat` endpoint from any host/base URL format:
+    /// - `http://127.0.0.1:11434` -> `http://127.0.0.1:11434/api/chat`
+    /// - `http://127.0.0.1:11434/v1` -> `http://127.0.0.1:11434/api/chat`
+    /// - `http://127.0.0.1:11434/api/chat` -> `http://127.0.0.1:11434/api/chat`
+    public static func ollamaChatURL(from baseURL: URL) -> URL {
+        var s = baseURL.absoluteString
+        while s.hasSuffix("/") { s.removeLast() }
+        let lower = s.lowercased()
+        if lower.hasSuffix("/api/chat") {
+            return URL(string: s) ?? baseURL
         }
-        return (isCloud || isGeminiModel) ? 400_000 : 8_000
+        if lower.hasSuffix("/v1/chat/completions") {
+            s = String(s.dropLast("/v1/chat/completions".count))
+        } else if lower.hasSuffix("/v1") {
+            s = String(s.dropLast("/v1".count))
+        } else if lower.hasSuffix("/api") {
+            s = String(s.dropLast("/api".count))
+        }
+        while s.hasSuffix("/") { s.removeLast() }
+        return URL(string: s + "/api/chat") ?? baseURL.appendingPathComponent("api/chat")
+    }
+
+    /// Builds Ollama's native `/api/tags` endpoint to list locally pulled models.
+    public static func ollamaTagsURL(from baseURL: URL) -> URL {
+        let chatURL = ollamaChatURL(from: baseURL)
+        return chatURL.deletingLastPathComponent().appendingPathComponent("tags")
+    }
+
+    /// Effective context window / compaction threshold in tokens.
+    /// Defaults to at least 400,000 tokens for Cloud and Gemini models, 65,536 for Local Ollama, and 8,000 for local oMLX.
+    public var effectiveContextWindowTokens: Int {
+        switch backendKind {
+        case .cloud:
+            if let explicit = contextWindowTokens, explicit > 0 {
+                return max(explicit, 400_000)
+            }
+            return 400_000
+        case .ollama:
+            if let explicit = ollamaContextWindowTokens, explicit > 0 {
+                return explicit
+            }
+            return Self.defaultOllamaContextWindowTokens
+        case .local:
+            if let explicit = contextWindowTokens, explicit > 0 {
+                return isGeminiModel ? max(explicit, 400_000) : explicit
+            }
+            return isGeminiModel ? 400_000 : 8_000
+        }
     }
 
     public static var configURL: URL {
@@ -73,7 +200,7 @@ public struct BrainBackendConfig: Codable, Sendable {
     public static func load() -> BrainBackendConfig {
         guard let data = try? Data(contentsOf: configURL),
               let cfg = try? JSONDecoder().decode(BrainBackendConfig.self, from: data) else {
-            return BrainBackendConfig(backend: "local", baseURL: nil, apiKey: nil, model: nil, defaultReasoningEffort: nil, localReasoningEffort: nil, contextWindowTokens: nil)
+            return BrainBackendConfig(backend: "local")
         }
         return cfg
     }
@@ -90,14 +217,17 @@ public struct BrainBackendConfig: Codable, Sendable {
     }
 }
 
-/// Unified OpenAI-compatible VLM Brain client supporting both:
-/// - Local zero-Ollama `oMLX` (`mlx-community/Inkling-2-Mini-oQ4e-mtp`)
-/// - Optional frontier cloud ceiling benchmarks (e.g. Ollama Cloud `deepseek-v4.1-flash:1214`) via `brain-config.json`.
+/// Unified VLM Brain client supporting:
+/// - Cloud OpenAI-compatible APIs (e.g. Ollama Cloud `deepseek-v4.1-flash:1214`)
+/// - Local Ollama daemon (`http://127.0.0.1:11434`) via native `/api/chat` (e.g. `muse-glimmer-1.5:30b-nvfp4`)
+/// - Embedded local `oMLX` (`mlx-community/Inkling-2-Mini-oQ4e-mtp`)
 public actor QwenOllamaClient {
     public private(set) var baseURL: URL
     public private(set) var apiKey: String
     public private(set) var model: String
-    public private(set) var isCloudBackend: Bool
+    public private(set) var backendKind: BrainBackendConfig.BackendKind
+    public var isCloudBackend: Bool { backendKind == .cloud }
+    public var isOllamaBackend: Bool { backendKind == .ollama }
     public private(set) var numCtx: Int
 
     private let session: URLSession
@@ -157,38 +287,78 @@ public actor QwenOllamaClient {
         baseURL: URL = URL(string: "http://127.0.0.1:11436")!,
         apiKey: String = "helldive-local",
         model: String = "Inkling-2-Mini-oQ4e-mtp",
-        isCloudBackend: Bool = false,
+        backendKind: BrainBackendConfig.BackendKind = .local,
         numCtx: Int = 8192
     ) {
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.model = model
-        self.isCloudBackend = isCloudBackend
+        self.backendKind = backendKind
         self.numCtx = numCtx
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 180
+        cfg.timeoutIntervalForRequest = 180
+        cfg.timeoutIntervalForResource = 300
         self.session = URLSession(configuration: cfg)
     }
 
-    public func configure(baseURL: URL, apiKey: String, model: String, isCloud: Bool, contextWindowTokens: Int? = nil) {
+    public func configure(
+        baseURL: URL,
+        apiKey: String,
+        model: String,
+        backendKind: BrainBackendConfig.BackendKind,
+        contextWindowTokens: Int? = nil
+    ) {
         cancelActiveRequests()
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.model = model
-        self.isCloudBackend = isCloud
+        self.backendKind = backendKind
         let isGemini = model.lowercased().contains("gemini")
-        if let ctx = contextWindowTokens, ctx > 0 {
-            self.numCtx = (isCloud || isGemini) ? max(ctx, 400_000) : ctx
-        } else {
-            self.numCtx = (isCloud || isGemini) ? 400_000 : 8_192
+        switch backendKind {
+        case .cloud:
+            if let ctx = contextWindowTokens, ctx > 0 {
+                self.numCtx = max(ctx, 400_000)
+            } else {
+                self.numCtx = 400_000
+            }
+        case .ollama:
+            if let ctx = contextWindowTokens, ctx > 0 {
+                self.numCtx = ctx
+            } else {
+                self.numCtx = BrainBackendConfig.defaultOllamaContextWindowTokens
+            }
+        case .local:
+            if let ctx = contextWindowTokens, ctx > 0 {
+                self.numCtx = isGemini ? max(ctx, 400_000) : ctx
+            } else {
+                self.numCtx = isGemini ? 400_000 : 8_192
+            }
         }
         self.hasSeededSystemPrefix = false
-        DiagnosticsLog.log("BRAIN_CONFIG backend=\(isCloud ? "cloud" : "local") model=\(model) ctx=\(self.numCtx) host=\(baseURL.host ?? "unknown")")
+        DiagnosticsLog.log("BRAIN_CONFIG backend=\(backendKind.rawValue) model=\(model) ctx=\(self.numCtx) url=\(baseURL.absoluteString)")
+    }
+
+    /// Queries a local Ollama server's `/api/tags` endpoint to list installed models for Settings & diagnostics.
+    public static func fetchLocalOllamaModels(baseURL: URL) async -> [String] {
+        let tagsURL = BrainBackendConfig.ollamaTagsURL(from: baseURL)
+        var req = URLRequest(url: tagsURL)
+        req.timeoutInterval = 2.5
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = obj["models"] as? [[String: Any]] else {
+            return []
+        }
+        return models.compactMap { $0["name"] as? String }.filter { !$0.isEmpty }
     }
 
     public func backendDisplayLabel() -> String {
-        isCloudBackend ? "Cloud · \(model)" : "Local · \(model)"
+        switch backendKind {
+        case .cloud: return "Cloud · \(model)"
+        case .ollama: return "Ollama · \(model)"
+        case .local: return "Local · \(model)"
+        }
     }
 
     public func cachedSnapshot() -> ScreenFrameSnapshot? {
@@ -196,11 +366,15 @@ public actor QwenOllamaClient {
     }
 
     public func cacheStatusDescription() -> String {
-        if isCloudBackend { return "CLOUD · \(model)" }
-        if isPrewarming { return "PRE-WARMING..." }
-        guard let f = cachedFrame else { return "READY · \(model)" }
-        let age = Date().timeIntervalSince(f.timestamp)
-        return String(format: "WARM %dx%d · %.1fs ago", f.width, f.height, age)
+        switch backendKind {
+        case .cloud: return "CLOUD · \(model)"
+        case .ollama: return "OLLAMA · \(model)"
+        case .local:
+            if isPrewarming { return "PRE-WARMING..." }
+            guard let f = cachedFrame else { return "READY · \(model)" }
+            let age = Date().timeIntervalSince(f.timestamp)
+            return String(format: "WARM %dx%d · %.1fs ago", f.width, f.height, age)
+        }
     }
 
     public func beginCommandSession() {
@@ -233,7 +407,7 @@ public actor QwenOllamaClient {
     /// (`[{"role":"system","content":systemPrompt}]` with no user turn). Because `Inkling-2-Mini` is a hybrid/looped
     /// model, this single 500ms call unlocks ~100% system-prefix cache hits on EVERY fresh VLM screenshot & text step!
     public func seedSystemPrefix() async {
-        if isCloudBackend || hasSeededSystemPrefix || isCommandSessionActive || isBusyWithCommand { return }
+        if backendKind != .local || hasSeededSystemPrefix || isCommandSessionActive || isBusyWithCommand { return }
         do {
             let result = try await streamChat(
                 messages: [["role": "system", "content": Self.systemPrompt]],
@@ -257,7 +431,7 @@ public actor QwenOllamaClient {
         onStateChange: (@Sendable (Bool, Double?) -> Void)? = nil
     ) {
         // Never cancel an in-flight prewarm for another background prewarm, and enforce cooldown during video playback
-        if isCommandSessionActive || isBusyWithCommand || isPrewarming { return }
+        if backendKind == .cloud || isCommandSessionActive || isBusyWithCommand || isPrewarming { return }
         if Date().timeIntervalSince(lastPrewarmFinishedAt) < minPrewarmCooldownSeconds { return }
 
         isPrewarming = true
@@ -268,19 +442,19 @@ public actor QwenOllamaClient {
 
         activePrewarmTask = Task {
             do {
-                if !self.hasSeededSystemPrefix {
+                if self.backendKind == .local && !self.hasSeededSystemPrefix {
                     await self.seedSystemPrefix()
                 }
                 let result = try await self.streamChat(
                     messages: prewarmMessages,
-                    reasoningEffort: "minimal",
-                    thinkingBudget: 1,
+                    reasoningEffort: self.backendKind == .ollama ? "none" : "minimal",
+                    thinkingBudget: self.backendKind == .local ? 1 : nil,
                     maxTokens: 2,
                     formatJSON: true
                 )
                 if !Task.isCancelled {
                     self.finishPrewarm(snapshot: snapshot, durationMs: result.metrics.totalMs)
-                    DiagnosticsLog.log(String(format: "oMLX prewarm frame=#%llu total=%.0fms prompt=%d cached=%d", snapshot.id, result.metrics.totalMs, result.metrics.promptTokens, result.cachedTokens))
+                    DiagnosticsLog.log(String(format: "%@ prewarm frame=#%llu total=%.0fms load=%.0fms prompt=%d cached=%d", self.backendKind.rawValue, snapshot.id, result.metrics.totalMs, result.metrics.loadMs, result.metrics.promptTokens, result.cachedTokens))
                     onStateChange?(false, result.metrics.totalMs)
                 }
             } catch {
@@ -313,7 +487,7 @@ public actor QwenOllamaClient {
         isBusyWithCommand = true
         defer { isBusyWithCommand = false }
 
-        if !isCloudBackend && !hasSeededSystemPrefix {
+        if backendKind == .local && !hasSeededSystemPrefix {
             do {
                 let seed = try await streamChat(
                     messages: [["role": "system", "content": Self.systemPrompt]],
@@ -338,7 +512,7 @@ public actor QwenOllamaClient {
         let winTag = axSnapshot.windowTitle.isEmpty ? "" : " | Window: \"\(axSnapshot.windowTitle.prefix(128))\""
         let imgTag: String = {
             guard let f = frame, f.width > 0, f.height > 0 else { return "" }
-            return " | Image: \(f.width)x\(f.height) px"
+            return " | Image: \(f.width)x\(f.height) px (exact pixel coords x:0..\(f.width), y:0..\(f.height))"
         }()
         let cursorTag: String = {
             guard display.quartzBounds.contains(axSnapshot.mousePosition) else { return "" }
@@ -455,9 +629,24 @@ public actor QwenOllamaClient {
             messages.append(["role": "user", "content": currentTurnText])
         }
 
-        // Let the model think freely — the SOLE controller on reasoning depth is `reasoning_effort`!
-        let effort = (!isCloudBackend && harnessContext.reasoningEffort == "max") ? "high" : harnessContext.reasoningEffort
-        let maxTokens = isCloudBackend ? 8192 : 2048
+        // Let the model think freely: the SOLE controller on reasoning depth is `reasoning_effort` / Ollama `think`!
+        let effort: String = {
+            switch backendKind {
+            case .cloud:
+                return harnessContext.reasoningEffort
+            case .ollama:
+                return Self.normalizedOllamaEffortLabel(harnessContext.reasoningEffort, model: model)
+            case .local:
+                return (harnessContext.reasoningEffort == "max") ? "high" : harnessContext.reasoningEffort
+            }
+        }()
+        let maxTokens: Int = {
+            switch backendKind {
+            case .cloud: return 8192
+            case .ollama: return 4096
+            case .local: return 2048
+            }
+        }()
         var result: StreamResult
         var preservedThinking = ""
         do {
@@ -472,7 +661,7 @@ public actor QwenOllamaClient {
             )
             if result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 preservedThinking = result.thinking.trimmingCharacters(in: .whitespacesAndNewlines)
-                DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] empty content (finish=\(result.finishReason) rc=\(preservedThinking.count)) -> finalizing JSON WITH preserved reasoning!")
+                DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] empty content (backend=\(backendKind.rawValue) finish=\(result.finishReason) rc=\(preservedThinking.count)) -> finalizing JSON WITH preserved reasoning!")
                 throw ThinkingSpiralError.emptyContent
             }
         } catch is ThinkingSpiralError {
@@ -500,11 +689,15 @@ public actor QwenOllamaClient {
                 rec.thinking = preservedThinking
                 rec.metrics.thinkingChars = preservedThinking.count
             }
+            rec.metrics.recoveryNote = "empty_content_recovered"
             result = rec
         }
         result.metrics.usedVisionCache = result.cachedTokens > 250
+        result.metrics.backend = backendKind.rawValue
+        result.metrics.model = model
+        result.metrics.reasoningEffort = effort
 
-        if !isCloudBackend && hasSeededSystemPrefix && result.cachedTokens == 0 && result.metrics.promptTokens > 300 {
+        if backendKind == .local && hasSeededSystemPrefix && result.cachedTokens == 0 && result.metrics.promptTokens > 300 {
             hasSeededSystemPrefix = false
             DiagnosticsLog.log("oMLX prefix cache evicted (cached=0) -> will auto-reseed system prefix on next turn")
         }
@@ -515,21 +708,25 @@ public actor QwenOllamaClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRaw = result.content.replacingOccurrences(of: "\n", with: " ")
         DiagnosticsLog.log(String(
-            format: "STEP[%d/%d] effort=%@ turns=%d frame=#%llu (%dx%d) prompt=%d cached=%d ttft=%.0fms total=%.0fms tok/s=%.1f rc=%d raw=%@",
-            harnessContext.stepNumber, harnessContext.stepBudget, effort, harnessContext.recentTurns.count, frame?.id ?? 0,
+            format: "STEP[%d/%d] backend=%@ model=%@ effort=%@ turns=%d frame=#%llu (%dx%d) prompt=%d cached=%d load=%.0fms pe=%.0fms ttft=%.0fms total=%.0fms ev=%d tok/s=%.1f finish=%@ rc=%d raw=%@",
+            harnessContext.stepNumber, harnessContext.stepBudget, backendKind.rawValue, model, effort, harnessContext.recentTurns.count, frame?.id ?? 0,
             frame?.width ?? 0, frame?.height ?? 0,
-            result.metrics.promptTokens, result.cachedTokens, result.metrics.ttftMs, result.metrics.totalMs,
-            result.metrics.decodeTokPerSec, result.metrics.thinkingChars, cleanRaw
+            result.metrics.promptTokens, result.cachedTokens, result.metrics.loadMs, result.metrics.promptEvalMs,
+            result.metrics.ttftMs, result.metrics.totalMs, result.metrics.decodeTokens,
+            result.metrics.decodeTokPerSec, result.finishReason, result.metrics.thinkingChars, cleanRaw
         ))
         if !cleanThink.isEmpty {
             DiagnosticsLog.log("THINK[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] \(cleanThink.prefix(360))")
         }
 
         do {
-            let decision = try parseJSON(AgentDecision.self, from: result.content)
+            let (decision, adaptedXML) = try parseJSONWithMeta(AgentDecision.self, from: result.content)
+            if adaptedXML && result.metrics.recoveryNote == nil {
+                result.metrics.recoveryNote = "xml_adapted"
+            }
             return (decision, result.metrics, display, result.thinking, cleanRaw, observationHeader)
         } catch {
-            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] JSON parse fallback -> retrying once with preserved reasoning")
+            DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] JSON parse fallback (backend=\(backendKind.rawValue) rawLen=\(result.content.count)) -> retrying once with preserved reasoning")
             var retryMessages = messages
             if !cleanThink.isEmpty {
                 let snippet = cleanThink.count > 2400 ? "…" + String(cleanThink.suffix(2400)) : cleanThink
@@ -548,6 +745,10 @@ public actor QwenOllamaClient {
                 onThinkingUpdate: nil
             )
             retry.metrics.usedVisionCache = retry.cachedTokens > 250
+            retry.metrics.backend = backendKind.rawValue
+            retry.metrics.model = model
+            retry.metrics.reasoningEffort = effort
+            retry.metrics.recoveryNote = "json_retry"
             let retryRaw = retry.content.replacingOccurrences(of: "\n", with: " ")
             DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] RETRY raw=\(retryRaw)")
             let decision = try parseJSON(AgentDecision.self, from: retry.content)
@@ -643,11 +844,26 @@ public actor QwenOllamaClient {
             let y: Double
         }
         do {
+            let refineEffort: String = {
+                switch backendKind {
+                case .cloud: return "max"
+                case .ollama: return "low"
+                case .local: return "minimal"
+                }
+            }()
+            let refineBudget: Int? = (backendKind == .local) ? 24 : nil
+            let refineMaxTokens: Int = {
+                switch backendKind {
+                case .cloud: return 1200
+                case .ollama: return 640
+                case .local: return 180
+                }
+            }()
             let result = try await streamChat(
                 messages: messages,
-                reasoningEffort: isCloudBackend ? "max" : "minimal",
-                thinkingBudget: isCloudBackend ? nil : 24,
-                maxTokens: isCloudBackend ? 1200 : 180,
+                reasoningEffort: refineEffort,
+                thinkingBudget: refineBudget,
+                maxTokens: refineMaxTokens,
                 formatJSON: true
             )
             let pt = try parseJSON(PointJSON.self, from: result.content)
@@ -711,7 +927,16 @@ public actor QwenOllamaClient {
             "content": "\(Self.deepOverlayPrompt)\nOCR: \(ocrText)\nAX: \(axText)\nTASK: \(prompt)",
         ])
 
-        let result = try await streamChat(messages: messages, reasoningEffort: "minimal", thinkingBudget: 180, maxTokens: 900, formatJSON: true)
+        let overlayEffort = (backendKind == .ollama) ? "low" : "minimal"
+        let overlayBudget: Int? = (backendKind == .local) ? 180 : nil
+        let overlayMaxTokens = (backendKind == .local) ? 900 : 1400
+        let result = try await streamChat(
+            messages: messages,
+            reasoningEffort: overlayEffort,
+            thinkingBudget: overlayBudget,
+            maxTokens: overlayMaxTokens,
+            formatJSON: true
+        )
         DiagnosticsLog.log("EXPLAIN prompt=\(prompt) total=\(Int(result.metrics.totalMs))ms raw=\(result.content.replacingOccurrences(of: "\n", with: " "))")
         struct CardsWrapper: Decodable { let cards: [OverlayPlanItem] }
         let items: [OverlayPlanItem]
@@ -723,16 +948,99 @@ public actor QwenOllamaClient {
         return (items, result.metrics, display)
     }
 
-    // MARK: - OpenAI-Compatible oMLX Prefix & SSE Streaming
+    // MARK: - Native Ollama & OpenAI-Compatible Streaming
 
-    private static func mapReasoningEffort(_ level: String) -> String {
-        switch level.lowercased() {
-        case "off", "none", "false": return "none"
-        case "minimal", "low": return "minimal"
-        case "medium": return "low"
-        case "high": return "medium"
-        default: return "minimal"
+    /// Maps Helldive effort strings (`none`, `minimal`, `low`, `medium`, `high`, `max`, `xhigh`) to a clean display label
+    /// matching local Ollama model capabilities (e.g. `muse-glimmer-1.5` supports `low`, `medium`, `high`, `xhigh`, plus `false`).
+    public static func normalizedOllamaEffortLabel(_ level: String, model: String) -> String {
+        switch level.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "off", "none", "false":
+            return "none"
+        case "minimal", "low":
+            return "low"
+        case "medium", "med":
+            return "medium"
+        case "high":
+            return "high"
+        case "max", "xhigh":
+            return model.lowercased().contains("muse-glimmer") ? "xhigh" : "high"
+        default:
+            return "low"
         }
+    }
+
+    /// Produces the exact JSON value for Ollama `/api/chat`'s `think` field (`Bool` `false` or level `String`).
+    public static func ollamaThinkParameter(for level: String, model: String) -> Any {
+        let label = normalizedOllamaEffortLabel(level, model: model)
+        if label == "none" { return false }
+        return label
+    }
+
+    /// Converts OpenAI-style multimodal messages (`content: [{type:image_url}, {type:text}]`, `reasoning_content`)
+    /// into Ollama's native `/api/chat` message format (`images: [base64]`, `content: String`, `thinking: String`).
+    public static func convertMessagesForOllama(_ messages: [[String: Any]]) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        out.reserveCapacity(messages.count)
+        for msg in messages {
+            let role = (msg["role"] as? String) ?? "user"
+            var converted: [String: Any] = ["role": role]
+
+            if let textContent = msg["content"] as? String {
+                converted["content"] = textContent
+            } else if let parts = msg["content"] as? [[String: Any]] {
+                var textPieces: [String] = []
+                var images: [String] = []
+                for part in parts {
+                    let pType = (part["type"] as? String) ?? ""
+                    if pType == "text", let t = part["text"] as? String {
+                        textPieces.append(t)
+                    } else if pType == "image_url",
+                              let imgObj = part["image_url"] as? [String: Any],
+                              let urlStr = imgObj["url"] as? String {
+                        if let commaIdx = urlStr.firstIndex(of: ","), urlStr.hasPrefix("data:") {
+                            images.append(String(urlStr[urlStr.index(after: commaIdx)...]))
+                        } else if !urlStr.isEmpty {
+                            images.append(urlStr)
+                        }
+                    }
+                }
+                converted["content"] = textPieces.joined(separator: "\n")
+                if !images.isEmpty {
+                    converted["images"] = images
+                }
+            } else {
+                converted["content"] = ""
+            }
+
+            if let reasoning = (msg["reasoning_content"] as? String) ?? (msg["thinking"] as? String),
+               !reasoning.isEmpty {
+                converted["thinking"] = reasoning
+            }
+            out.append(converted)
+        }
+        return out
+    }
+
+    private static func readErrorBodyPreview(from bytes: URLSession.AsyncBytes, maxBytes: Int = 800) async -> String {
+        var data = Data()
+        do {
+            for try await b in bytes {
+                data.append(b)
+                if data.count >= maxBytes { break }
+            }
+        } catch {}
+        guard let text = String(data: data, encoding: .utf8) else { return "" }
+        let cleaned = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let jsonData = text.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+            if let errStr = obj["error"] as? String, !errStr.isEmpty {
+                return errStr
+            }
+            if let errObj = obj["error"] as? [String: Any], let msg = errObj["message"] as? String, !msg.isEmpty {
+                return msg
+            }
+        }
+        return String(cleaned.prefix(320))
     }
 
     private func buildCachedPrefixMessages(for snapshot: ScreenFrameSnapshot) -> [[String: Any]] {
@@ -763,6 +1071,229 @@ public actor QwenOllamaClient {
     }
 
     private func streamChat(
+        messages: [[String: Any]],
+        reasoningEffort: String,
+        thinkingBudget: Int? = nil,
+        maxTokens: Int,
+        formatJSON: Bool = true,
+        maxThinkingChars: Int = 0,
+        onThinkingUpdate: (@Sendable (String) -> Void)? = nil
+    ) async throws -> StreamResult {
+        if backendKind == .ollama {
+            return try await streamOllamaChat(
+                messages: messages,
+                reasoningEffort: reasoningEffort,
+                maxTokens: maxTokens,
+                maxThinkingChars: maxThinkingChars,
+                onThinkingUpdate: onThinkingUpdate
+            )
+        }
+        return try await streamOpenAIChat(
+            messages: messages,
+            reasoningEffort: reasoningEffort,
+            thinkingBudget: thinkingBudget,
+            maxTokens: maxTokens,
+            formatJSON: formatJSON,
+            maxThinkingChars: maxThinkingChars,
+            onThinkingUpdate: onThinkingUpdate
+        )
+    }
+
+    /// Native local Ollama `/api/chat` NDJSON streaming lane.
+    /// Exposes exact `options.num_ctx`, `keep_alive`, model-aware `think` levels, and full Ollama hardware telemetry
+    /// (`load_duration`, `prompt_eval_count`, `prompt_eval_cached_count`, `prompt_eval_duration`, `eval_count`, `eval_duration`).
+    private func streamOllamaChat(
+        messages: [[String: Any]],
+        reasoningEffort: String,
+        maxTokens: Int,
+        maxThinkingChars: Int = 0,
+        onThinkingUpdate: (@Sendable (String) -> Void)? = nil
+    ) async throws -> StreamResult {
+        let url = BrainBackendConfig.ollamaChatURL(from: baseURL)
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Helldive/1.0", forHTTPHeaderField: "User-Agent")
+        if !apiKey.isEmpty && apiKey != "helldive-local" && apiKey != "ollama" {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        let ollamaMessages = Self.convertMessagesForOllama(messages)
+        let thinkParam = Self.ollamaThinkParameter(for: reasoningEffort, model: model)
+        let payload: [String: Any] = [
+            "model": model,
+            "messages": ollamaMessages,
+            "stream": true,
+            "think": thinkParam,
+            "keep_alive": "15m",
+            "options": [
+                "num_ctx": numCtx,
+                "temperature": 0.1,
+                "num_predict": maxTokens,
+            ],
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: req)
+        } catch let err as URLError where err.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            DiagnosticsLog.log("OLLAMA_CONNECT_ERROR url=\(url.absoluteString) model=\(model) err=\(error.localizedDescription)")
+            throw NSError(
+                domain: "Helldive.Ollama",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Cannot reach local Ollama at \(url.absoluteString): \(error.localizedDescription)"]
+            )
+        }
+
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            let bodyPreview = await Self.readErrorBodyPreview(from: bytes)
+            let detail = bodyPreview.isEmpty ? "HTTP \(http.statusCode)" : "HTTP \(http.statusCode): \(bodyPreview)"
+            DiagnosticsLog.log("OLLAMA_HTTP_ERROR url=\(url.absoluteString) model=\(model) \(detail)")
+            throw NSError(
+                domain: "Helldive.Ollama",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "Ollama returned \(detail)"]
+            )
+        }
+
+        var ttftMs: Double?
+        var content = ""
+        var thinking = ""
+        var finishReason = "unknown"
+        var toolCallName = ""
+        var toolCallArgs = ""
+        var recoveryNote: String? = nil
+        var lastSnippetEmit = 0.0
+        var promptTokens = 0
+        var cachedTokens = 0
+        var completionTokens = 0
+        var loadMs = 0.0
+        var promptEvalMs = 0.0
+        var evalMs = 0.0
+
+        do {
+            for try await rawLine in bytes.lines {
+                try Task.checkCancellation()
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty,
+                      let data = trimmed.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    continue
+                }
+
+                if let errMsg = obj["error"] as? String, !errMsg.isEmpty {
+                    DiagnosticsLog.log("OLLAMA_STREAM_ERROR model=\(model) err=\(errMsg)")
+                    throw NSError(
+                        domain: "Helldive.Ollama",
+                        code: 500,
+                        userInfo: [NSLocalizedDescriptionKey: "Ollama error: \(errMsg)"]
+                    )
+                }
+
+                if let msg = obj["message"] as? [String: Any] {
+                    let th = (msg["thinking"] as? String) ?? ""
+                    let ct = (msg["content"] as? String) ?? ""
+                    if let tcs = msg["tool_calls"] as? [[String: Any]], let firstTC = tcs.first,
+                       let fn = firstTC["function"] as? [String: Any] {
+                        if let name = fn["name"] as? String, !name.isEmpty {
+                            toolCallName = name
+                        }
+                        if let argsStr = fn["arguments"] as? String, !argsStr.isEmpty {
+                            toolCallArgs.append(argsStr)
+                        } else if let argsDict = fn["arguments"] as? [String: Any],
+                                  let argsData = try? JSONSerialization.data(withJSONObject: argsDict),
+                                  let argsJSON = String(data: argsData, encoding: .utf8) {
+                            toolCallArgs = argsJSON
+                        }
+                    }
+
+                    if ttftMs == nil, (!th.isEmpty || !ct.isEmpty || !toolCallName.isEmpty || !toolCallArgs.isEmpty) {
+                        ttftMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    }
+                    if !th.isEmpty {
+                        thinking.append(th)
+                        if maxThinkingChars > 0 && content.isEmpty && thinking.count > maxThinkingChars {
+                            throw ThinkingSpiralError.exceededThinkingBudget
+                        }
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if let cb = onThinkingUpdate, now - lastSnippetEmit >= 0.45 {
+                            lastSnippetEmit = now
+                            let snippet = Self.extractLiveThinkingSnippet(from: thinking)
+                            if !snippet.isEmpty {
+                                cb(snippet)
+                            }
+                        }
+                    }
+                    if !ct.isEmpty {
+                        content.append(ct)
+                    }
+                }
+
+                if (obj["done"] as? Bool) == true {
+                    if let dr = obj["done_reason"] as? String, !dr.isEmpty {
+                        finishReason = dr
+                    } else {
+                        finishReason = "stop"
+                    }
+                    promptTokens = (obj["prompt_eval_count"] as? Int) ?? promptTokens
+                    cachedTokens = (obj["prompt_eval_cached_count"] as? Int) ?? cachedTokens
+                    completionTokens = (obj["eval_count"] as? Int) ?? completionTokens
+                    if let loadNs = obj["load_duration"] as? NSNumber {
+                        loadMs = loadNs.doubleValue / 1_000_000.0
+                    }
+                    if let peNs = obj["prompt_eval_duration"] as? NSNumber {
+                        promptEvalMs = peNs.doubleValue / 1_000_000.0
+                    }
+                    if let evNs = obj["eval_duration"] as? NSNumber {
+                        evalMs = evNs.doubleValue / 1_000_000.0
+                    }
+                    break
+                }
+            }
+        } catch let err as URLError where err.code == .cancelled {
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
+
+        if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           (!toolCallArgs.isEmpty || !toolCallName.isEmpty) {
+            if let synthesized = Self.synthesizeJSONFromToolCall(name: toolCallName, arguments: toolCallArgs) {
+                DiagnosticsLog.log("TOOL_CALL_ADAPTED backend=ollama name=\(toolCallName) argsLen=\(toolCallArgs.count) -> 0-retry JSON")
+                content = synthesized
+                recoveryNote = "tool_call_adapted"
+            }
+        }
+
+        let totalMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let firstMs = ttftMs ?? totalMs
+        let decodeSec = evalMs > 1.0 ? (evalMs / 1000.0) : max((totalMs - firstMs) / 1000.0, 0.001)
+        let effectivePE = promptEvalMs > 0 ? promptEvalMs : firstMs
+        let metrics = LatencyMetrics(
+            ttftMs: firstMs,
+            totalMs: totalMs,
+            promptEvalMs: effectivePE,
+            loadMs: loadMs,
+            promptTokens: promptTokens,
+            cachedTokens: cachedTokens,
+            decodeTokens: completionTokens,
+            decodeTokPerSec: completionTokens > 0 ? Double(completionTokens) / decodeSec : 0,
+            thinkingChars: thinking.count,
+            usedVisionCache: cachedTokens > 250,
+            finishReason: finishReason,
+            backend: backendKind.rawValue,
+            model: model,
+            reasoningEffort: Self.normalizedOllamaEffortLabel(reasoningEffort, model: model),
+            recoveryNote: recoveryNote
+        )
+        return StreamResult(content: content, thinking: thinking, finishReason: finishReason, cachedTokens: cachedTokens, metrics: metrics)
+    }
+
+    private func streamOpenAIChat(
         messages: [[String: Any]],
         reasoningEffort: String,
         thinkingBudget: Int? = nil,
@@ -805,10 +1336,14 @@ public actor QwenOllamaClient {
         }
 
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            let bodyPreview = await Self.readErrorBodyPreview(from: bytes)
+            let label = isCloudBackend ? "Cloud API" : "oMLX"
+            let detail = bodyPreview.isEmpty ? "HTTP \(http.statusCode)" : "HTTP \(http.statusCode): \(bodyPreview)"
+            DiagnosticsLog.log("API_HTTP_ERROR backend=\(backendKind.rawValue) url=\(url.absoluteString) model=\(model) \(detail)")
             throw NSError(
-                domain: "Helldive.oMLX",
+                domain: isCloudBackend ? "Helldive.CloudAPI" : "Helldive.oMLX",
                 code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "oMLX returned HTTP \(http.statusCode)"]
+                userInfo: [NSLocalizedDescriptionKey: "\(label) returned \(detail)"]
             )
         }
 
@@ -818,6 +1353,7 @@ public actor QwenOllamaClient {
         var finishReason = "unknown"
         var toolCallName = ""
         var toolCallArgs = ""
+        var recoveryNote: String? = nil
         var lastSnippetEmit = 0.0
         var promptTokens = 0
         var cachedTokens = 0
@@ -899,6 +1435,7 @@ public actor QwenOllamaClient {
             if let synthesized = Self.synthesizeJSONFromToolCall(name: toolCallName, arguments: toolCallArgs) {
                 DiagnosticsLog.log("TOOL_CALL_ADAPTED name=\(toolCallName) argsLen=\(toolCallArgs.count) -> 0-retry JSON")
                 content = synthesized
+                recoveryNote = "tool_call_adapted"
             }
         }
 
@@ -909,11 +1446,18 @@ public actor QwenOllamaClient {
             ttftMs: firstMs,
             totalMs: totalMs,
             promptEvalMs: firstMs,
+            loadMs: 0,
             promptTokens: promptTokens,
+            cachedTokens: cachedTokens,
             decodeTokens: completionTokens,
             decodeTokPerSec: completionTokens > 0 ? Double(completionTokens) / genSec : 0,
             thinkingChars: thinking.count,
-            usedVisionCache: cachedTokens > 400
+            usedVisionCache: cachedTokens > 400,
+            finishReason: finishReason,
+            backend: backendKind.rawValue,
+            model: model,
+            reasoningEffort: reasoningEffort,
+            recoveryNote: recoveryNote
         )
         return StreamResult(content: content, thinking: thinking, finishReason: finishReason, cachedTokens: cachedTokens, metrics: metrics)
     }
@@ -1017,6 +1561,10 @@ public actor QwenOllamaClient {
     }
 
     private func parseJSON<T: Decodable>(_ type: T.Type, from raw: String) throws -> T {
+        try parseJSONWithMeta(type, from: raw).value
+    }
+
+    private func parseJSONWithMeta<T: Decodable>(_ type: T.Type, from raw: String) throws -> (value: T, adaptedXML: Bool) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Balanced JSON object extraction (handles prose + JSON, markdown fences, AND accidental double-JSON!)
@@ -1026,7 +1574,7 @@ public actor QwenOllamaClient {
             for candidate in candidates {
                 if let data = candidate.data(using: .utf8) {
                     do {
-                        return try JSONDecoder().decode(T.self, from: data)
+                        return (try JSONDecoder().decode(T.self, from: data), false)
                     } catch {
                         lastError = error
                     }
@@ -1037,7 +1585,7 @@ public actor QwenOllamaClient {
                let data = xmlJSON.data(using: .utf8),
                let decoded = try? JSONDecoder().decode(T.self, from: data) {
                 DiagnosticsLog.log("XML_ACTION_ADAPTED -> 0-retry JSON: \(xmlJSON.prefix(120))")
-                return decoded
+                return (decoded, true)
             }
             if let err = lastError {
                 throw NSError(
@@ -1060,7 +1608,7 @@ public actor QwenOllamaClient {
             throw NSError(domain: "Helldive.Parse", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid UTF-8 JSON"])
         }
         do {
-            return try JSONDecoder().decode(T.self, from: data)
+            return (try JSONDecoder().decode(T.self, from: data), false)
         } catch {
             throw NSError(
                 domain: "Helldive.Parse",

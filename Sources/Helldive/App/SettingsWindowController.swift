@@ -59,20 +59,44 @@ private enum SettingsTheme {
     static let violetDeep = Color(red: 0.396, green: 0.224, blue: 0.847)   // #6539D8
     static let violetWall = Color(red: 0.310, green: 0.169, blue: 0.702)   // #4F2BB3
     static let statusSuccess = Color(red: 0.000, green: 0.839, blue: 0.561)// #00D68F
+    static let statusAmber = Color(red: 0.945, green: 0.620, blue: 0.098)  // #F19E19
     static let statusDanger = Color(red: 1.000, green: 0.239, blue: 0.443) // #FF3D71
     static let matrixTube = Color(red: 0.016, green: 0.024, blue: 0.047)   // #04060C
 }
 
 @MainActor
 private final class SettingsModel: ObservableObject {
-    @Published var isCloud: Bool = true
+    @Published var backend: BrainBackendConfig.BackendKind = .ollama
     @Published var apiURL: String = ""
     @Published var apiKey: String = ""
     @Published var modelName: String = ""
-    @Published var reasoningEffort: String = "high"
+    @Published var cloudReasoningEffort: String = "high"
+    @Published var ollamaURL: String = BrainBackendConfig.defaultOllamaBaseURL
+    @Published var ollamaModel: String = BrainBackendConfig.defaultOllamaModel
+    @Published var ollamaReasoningEffort: String = "low"
+    @Published var localReasoningEffort: String = "minimal"
+    @Published var discoveredOllamaModels: [String] = []
+    @Published var ollamaOnline: Bool? = nil
     @Published var revealAPIKey: Bool = false
     @Published var errorMessage: String? = nil
     @Published var focusRequestID: Int = 0
+
+    var activeReasoningEffort: String {
+        get {
+            switch backend {
+            case .cloud: return cloudReasoningEffort
+            case .ollama: return ollamaReasoningEffort
+            case .local: return localReasoningEffort
+            }
+        }
+        set {
+            switch backend {
+            case .cloud: cloudReasoningEffort = newValue
+            case .ollama: ollamaReasoningEffort = newValue
+            case .local: localReasoningEffort = newValue
+            }
+        }
+    }
 }
 
 /// AppKit-backed NSTextField / NSSecureTextField inside SwiftUI so focus & ⌘V paste always work in `.accessory` apps.
@@ -303,6 +327,7 @@ private struct RecessedInputWell<Content: View>: View {
 
 private struct SettingsWindowView: View {
     @ObservedObject var model: SettingsModel
+    let onRefreshOllama: () -> Void
     let onSave: () -> Void
     let onClose: () -> Void
 
@@ -371,8 +396,8 @@ private struct SettingsWindowView: View {
                 }
 
                 // Main configuration form
-                VStack(alignment: .leading, spacing: 14) {
-                    // Backend switch
+                VStack(alignment: .leading, spacing: 13) {
+                    // Backend switch (3-way: Cloud API | Local Ollama | Local oMLX)
                     VStack(alignment: .leading, spacing: 6) {
                         Text("BACKEND")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -380,132 +405,288 @@ private struct SettingsWindowView: View {
                             .foregroundStyle(SettingsTheme.inkSecondary)
                             .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 0.8)
 
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             TactileSegmentKey(
                                 label: "CLOUD API",
-                                isActive: model.isCloud,
+                                isActive: model.backend == .cloud,
                                 accentColor: SettingsTheme.violet,
                                 action: {
-                                    model.isCloud = true
+                                    model.backend = .cloud
                                     model.errorMessage = nil
+                                }
+                            )
+                            TactileSegmentKey(
+                                label: "LOCAL OLLAMA",
+                                isActive: model.backend == .ollama,
+                                accentColor: SettingsTheme.statusSuccess,
+                                action: {
+                                    model.backend = .ollama
+                                    model.errorMessage = nil
+                                    onRefreshOllama()
                                 }
                             )
                             TactileSegmentKey(
                                 label: "LOCAL oMLX",
-                                isActive: !model.isCloud,
-                                accentColor: SettingsTheme.statusSuccess,
+                                isActive: model.backend == .local,
+                                accentColor: SettingsTheme.statusAmber,
                                 action: {
-                                    model.isCloud = false
+                                    model.backend = .local
                                     model.errorMessage = nil
                                 }
                             )
                         }
                     }
 
-                    // API URL
-                    RecessedInputWell(label: "API URL", hint: "OpenAI-compatible base URL") {
-                        SettingsTextField(
-                            text: $model.apiURL,
-                            placeholder: "https://ollama.com  or  https://api.openai.com/v1",
-                            isSecure: false,
-                            isMonospace: true,
-                            focusRequestID: model.focusRequestID,
-                            shouldAutoFocus: true,
-                            onSubmit: onSave,
-                            onCancel: onClose
-                        )
-                        .padding(.horizontal, 11)
-                        .frame(height: 22)
-                    }
+                    if model.backend == .cloud {
+                        // API URL
+                        RecessedInputWell(label: "API URL", hint: "OpenAI-compatible base URL") {
+                            SettingsTextField(
+                                text: $model.apiURL,
+                                placeholder: "https://ollama.com  or  https://api.openai.com/v1",
+                                isSecure: false,
+                                isMonospace: true,
+                                focusRequestID: model.focusRequestID,
+                                shouldAutoFocus: true,
+                                onSubmit: onSave,
+                                onCancel: onClose
+                            )
+                            .padding(.horizontal, 11)
+                            .frame(height: 22)
+                        }
 
-                    // API Key (masked by default with tactile SHOW/HIDE toggle)
-                    RecessedInputWell(label: "API KEY", hint: "Stored locally (chmod 600)") {
-                        HStack(spacing: 6) {
-                            Group {
-                                if model.revealAPIKey {
-                                    SettingsTextField(
-                                        text: $model.apiKey,
-                                        placeholder: "Paste your API key",
-                                        isSecure: false,
-                                        isMonospace: true,
-                                        focusRequestID: model.focusRequestID,
-                                        shouldAutoFocus: false,
-                                        onSubmit: onSave,
-                                        onCancel: onClose
-                                    )
-                                } else {
-                                    SettingsTextField(
-                                        text: $model.apiKey,
-                                        placeholder: "Paste your API key",
-                                        isSecure: true,
-                                        isMonospace: true,
-                                        focusRequestID: model.focusRequestID,
-                                        shouldAutoFocus: false,
-                                        onSubmit: onSave,
-                                        onCancel: onClose
-                                    )
+                        // API Key (masked by default with tactile SHOW/HIDE toggle)
+                        RecessedInputWell(label: "API KEY", hint: "Stored locally (chmod 600)") {
+                            HStack(spacing: 6) {
+                                Group {
+                                    if model.revealAPIKey {
+                                        SettingsTextField(
+                                            text: $model.apiKey,
+                                            placeholder: "Paste your API key",
+                                            isSecure: false,
+                                            isMonospace: true,
+                                            focusRequestID: model.focusRequestID,
+                                            shouldAutoFocus: false,
+                                            onSubmit: onSave,
+                                            onCancel: onClose
+                                        )
+                                    } else {
+                                        SettingsTextField(
+                                            text: $model.apiKey,
+                                            placeholder: "Paste your API key",
+                                            isSecure: true,
+                                            isMonospace: true,
+                                            focusRequestID: model.focusRequestID,
+                                            shouldAutoFocus: false,
+                                            onSubmit: onSave,
+                                            onCancel: onClose
+                                        )
+                                    }
+                                }
+                                .frame(height: 22)
+
+                                Button(action: { model.revealAPIKey.toggle() }) {
+                                    Text(model.revealAPIKey ? "HIDE" : "SHOW")
+                                        .font(.system(size: 8.8, weight: .bold, design: .monospaced))
+                                        .tracking(0.5)
+                                        .foregroundStyle(SettingsTheme.inkSecondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .fill(SettingsTheme.keyWall)
+                                                    .offset(y: 1.2)
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .fill(SettingsTheme.surfaceKey)
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                            .strokeBorder(SettingsTheme.ink.opacity(0.12), lineWidth: 0.75)
+                                                    )
+                                            }
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.leading, 11)
+                            .padding(.trailing, 6)
+                        }
+
+                        // Cloud Model name
+                        RecessedInputWell(label: "MODEL", hint: "e.g. deepseek-v4.1-flash:1214") {
+                            SettingsTextField(
+                                text: $model.modelName,
+                                placeholder: "deepseek-v4.1-flash:1214",
+                                isSecure: false,
+                                isMonospace: true,
+                                focusRequestID: model.focusRequestID,
+                                shouldAutoFocus: false,
+                                onSubmit: onSave,
+                                onCancel: onClose
+                            )
+                            .padding(.horizontal, 11)
+                            .frame(height: 22)
+                        }
+                    } else if model.backend == .ollama {
+                        let statusHint: String = {
+                            switch model.ollamaOnline {
+                            case true: return "ONLINE · native /api/chat"
+                            case false: return "OFFLINE · start Ollama app/daemon"
+                            case nil: return "Checking local Ollama..."
+                            }
+                        }()
+
+                        RecessedInputWell(label: "OLLAMA URL", hint: statusHint) {
+                            HStack(spacing: 6) {
+                                SettingsTextField(
+                                    text: $model.ollamaURL,
+                                    placeholder: "http://127.0.0.1:11434",
+                                    isSecure: false,
+                                    isMonospace: true,
+                                    focusRequestID: model.focusRequestID,
+                                    shouldAutoFocus: false,
+                                    onSubmit: onSave,
+                                    onCancel: onClose
+                                )
+                                .frame(height: 22)
+
+                                Button(action: onRefreshOllama) {
+                                    Text("SCAN")
+                                        .font(.system(size: 8.8, weight: .bold, design: .monospaced))
+                                        .tracking(0.5)
+                                        .foregroundStyle(SettingsTheme.inkSecondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .fill(SettingsTheme.keyWall)
+                                                    .offset(y: 1.2)
+                                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                    .fill(SettingsTheme.surfaceKey)
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                            .strokeBorder(SettingsTheme.ink.opacity(0.12), lineWidth: 0.75)
+                                                    )
+                                            }
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.leading, 11)
+                            .padding(.trailing, 6)
+                        }
+
+                        RecessedInputWell(label: "OLLAMA MODEL", hint: "No API key required · Cloud key preserved") {
+                            SettingsTextField(
+                                text: $model.ollamaModel,
+                                placeholder: "muse-glimmer-1.5:30b-nvfp4",
+                                isSecure: false,
+                                isMonospace: true,
+                                focusRequestID: model.focusRequestID,
+                                shouldAutoFocus: true,
+                                onSubmit: onSave,
+                                onCancel: onClose
+                            )
+                            .padding(.horizontal, 11)
+                            .frame(height: 22)
+                        }
+
+                        if !model.discoveredOllamaModels.isEmpty {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("INSTALLED IN OLLAMA")
+                                    .font(.system(size: 8.8, weight: .bold, design: .monospaced))
+                                    .tracking(0.75)
+                                    .foregroundStyle(SettingsTheme.inkMuted)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(model.discoveredOllamaModels, id: \.self) { name in
+                                            let selected = model.ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines) == name
+                                            Button(action: { model.ollamaModel = name }) {
+                                                HStack(spacing: 5) {
+                                                    Circle()
+                                                        .fill(selected ? SettingsTheme.statusSuccess : SettingsTheme.hairline)
+                                                        .frame(width: 5, height: 5)
+                                                    Text(name)
+                                                        .font(.system(size: 10.0, weight: .semibold, design: .monospaced))
+                                                        .foregroundStyle(selected ? SettingsTheme.ink : SettingsTheme.inkSecondary)
+                                                }
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 5)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                        .fill(selected ? SettingsTheme.well : SettingsTheme.surfaceKey)
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                                .strokeBorder(
+                                                                    selected ? SettingsTheme.statusSuccess.opacity(0.65) : SettingsTheme.ink.opacity(0.12),
+                                                                    lineWidth: 0.85
+                                                                )
+                                                        )
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
                                 }
                             }
-                            .frame(height: 22)
-
-                            Button(action: { model.revealAPIKey.toggle() }) {
-                                Text(model.revealAPIKey ? "HIDE" : "SHOW")
-                                    .font(.system(size: 8.8, weight: .bold, design: .monospaced))
-                                    .tracking(0.5)
-                                    .foregroundStyle(SettingsTheme.inkSecondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                .fill(SettingsTheme.keyWall)
-                                                .offset(y: 1.2)
-                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                .fill(SettingsTheme.surfaceKey)
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                        .strokeBorder(SettingsTheme.ink.opacity(0.12), lineWidth: 0.75)
-                                                )
-                                        }
-                                    )
-                            }
-                            .buttonStyle(.plain)
                         }
-                        .padding(.leading, 11)
-                        .padding(.trailing, 6)
-                    }
-
-                    // Model name
-                    RecessedInputWell(label: "MODEL", hint: "e.g. deepseek-v4.1-flash:1214") {
-                        SettingsTextField(
-                            text: $model.modelName,
-                            placeholder: "deepseek-v4.1-flash:1214",
-                            isSecure: false,
-                            isMonospace: true,
-                            focusRequestID: model.focusRequestID,
-                            shouldAutoFocus: false,
-                            onSubmit: onSave,
-                            onCancel: onClose
-                        )
+                    } else {
+                        // Embedded Local oMLX info card
+                        HStack(spacing: 10) {
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(SettingsTheme.statusAmber)
+                                .frame(width: 3, height: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("EMBEDDED oMLX SIDECAR")
+                                    .font(.system(size: 9.6, weight: .bold, design: .monospaced))
+                                    .tracking(0.7)
+                                    .foregroundStyle(SettingsTheme.ink)
+                                Text("Runs Inkling-2-Mini-oQ4e-mtp locally on 127.0.0.1:11436. Cloud & Ollama configs stay saved.")
+                                    .font(.system(size: 11.0, weight: .medium))
+                                    .foregroundStyle(SettingsTheme.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                         .padding(.horizontal, 11)
-                        .frame(height: 22)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                .fill(SettingsTheme.well)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                        .strokeBorder(SettingsTheme.ink.opacity(0.11), lineWidth: 0.85)
+                                )
+                        )
                     }
 
                     // Thinking effort selector
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("THINKING EFFORT")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .tracking(0.85)
-                            .foregroundStyle(SettingsTheme.inkSecondary)
-                            .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 0.8)
+                        HStack {
+                            Text("THINKING EFFORT")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .tracking(0.85)
+                                .foregroundStyle(SettingsTheme.inkSecondary)
+                                .shadow(color: Color.white.opacity(0.85), radius: 0, x: 0, y: 0.8)
+                            Spacer()
+                            if model.backend == .ollama {
+                                Text("LOW is fastest · MAX maps to xhigh")
+                                    .font(.system(size: 9.0, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(SettingsTheme.inkMuted)
+                            }
+                        }
 
                         HStack(spacing: 7) {
                             ForEach(effortOptions, id: \.id) { opt in
+                                let activeEffort = (model.activeReasoningEffort == "minimal" && opt.id == "low")
+                                    ? true
+                                    : (model.activeReasoningEffort == opt.id)
                                 TactileSegmentKey(
                                     label: opt.label,
-                                    isActive: model.reasoningEffort == opt.id,
-                                    accentColor: SettingsTheme.violet,
-                                    action: { model.reasoningEffort = opt.id }
+                                    isActive: activeEffort,
+                                    accentColor: model.backend == .ollama ? SettingsTheme.statusSuccess : SettingsTheme.violet,
+                                    action: { model.activeReasoningEffort = opt.id }
                                 )
                             }
                         }
@@ -745,6 +926,7 @@ public final class SettingsWindowController: NSObject {
 
         let rootView = SettingsWindowView(
             model: model,
+            onRefreshOllama: { [weak self] in self?.refreshOllamaModels() },
             onSave: { [weak self] in self?.validateAndSave() },
             onClose: { [weak self] in self?.hide() }
         )
@@ -757,12 +939,19 @@ public final class SettingsWindowController: NSObject {
 
     public func show(config: BrainBackendConfig) {
         loadedConfig = config
-        model.isCloud = config.backend.lowercased() == "cloud"
+        model.backend = config.backendKind
         model.apiURL = config.baseURL ?? ""
         model.apiKey = config.apiKey ?? ""
         model.modelName = config.model ?? ""
-        let rawEffort = (config.defaultReasoningEffort ?? "high").lowercased()
-        model.reasoningEffort = ["none", "low", "medium", "high", "max"].contains(rawEffort) ? rawEffort : "high"
+        let rawCloudEffort = (config.defaultReasoningEffort ?? "high").lowercased()
+        model.cloudReasoningEffort = ["none", "low", "medium", "high", "max"].contains(rawCloudEffort) ? rawCloudEffort : "high"
+        model.ollamaURL = config.effectiveOllamaBaseURLString
+        model.ollamaModel = config.effectiveOllamaModel
+        let rawOllamaEffort = config.effectiveOllamaReasoningEffort
+        let mappedOllamaEffort = (rawOllamaEffort == "xhigh") ? "max" : rawOllamaEffort
+        model.ollamaReasoningEffort = ["none", "low", "medium", "high", "max"].contains(mappedOllamaEffort) ? mappedOllamaEffort : "low"
+        let rawLocalEffort = (config.localReasoningEffort ?? "minimal").lowercased()
+        model.localReasoningEffort = ["none", "minimal", "low", "medium", "high", "max"].contains(rawLocalEffort) ? rawLocalEffort : "minimal"
         model.revealAPIKey = false
         model.errorMessage = nil
 
@@ -778,20 +967,45 @@ public final class SettingsWindowController: NSObject {
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
         model.focusRequestID &+= 1
+        refreshOllamaModels()
     }
 
     public func hide() {
         panel.orderOut(nil)
     }
 
-    private func validateAndSave() {
-        let normalizedURL = BrainBackendConfig.normalizedBaseURLString(model.apiURL)
-        let trimmedKey = model.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedModel = model.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func refreshOllamaModels() {
+        let rawURL = BrainBackendConfig.normalizedBaseURLString(model.ollamaURL)
+        let urlStr = rawURL.isEmpty ? BrainBackendConfig.defaultOllamaBaseURL : rawURL
+        guard let url = URL(string: urlStr) else {
+            model.ollamaOnline = false
+            model.discoveredOllamaModels = []
+            return
+        }
+        model.ollamaOnline = nil
+        Task { @MainActor [weak self] in
+            let names = await QwenOllamaClient.fetchLocalOllamaModels(baseURL: url)
+            guard let self else { return }
+            self.model.discoveredOllamaModels = names
+            self.model.ollamaOnline = !names.isEmpty
+            if self.model.ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let first = names.first {
+                self.model.ollamaModel = first
+            }
+        }
+    }
 
-        if model.isCloud {
-            guard !normalizedURL.isEmpty,
-                  let parsed = URL(string: normalizedURL),
+    private func validateAndSave() {
+        let normalizedCloudURL = BrainBackendConfig.normalizedBaseURLString(model.apiURL)
+        let trimmedKey = model.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCloudModel = model.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedOllamaURL = BrainBackendConfig.normalizedBaseURLString(model.ollamaURL)
+        let trimmedOllamaModel = model.ollamaModel.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch model.backend {
+        case .cloud:
+            guard !normalizedCloudURL.isEmpty,
+                  let parsed = URL(string: normalizedCloudURL),
                   let scheme = parsed.scheme?.lowercased(),
                   (scheme == "http" || scheme == "https"),
                   parsed.host?.isEmpty == false else {
@@ -802,26 +1016,37 @@ public final class SettingsWindowController: NSObject {
                 model.errorMessage = "Enter an API key to use Cloud API mode."
                 return
             }
-            guard !trimmedModel.isEmpty else {
+            guard !trimmedCloudModel.isEmpty else {
                 model.errorMessage = "Enter a model name (for example deepseek-v4.1-flash:1214)."
                 return
             }
-        } else if !normalizedURL.isEmpty {
-            guard let parsed = URL(string: normalizedURL),
+        case .ollama:
+            let effURL = normalizedOllamaURL.isEmpty ? BrainBackendConfig.defaultOllamaBaseURL : normalizedOllamaURL
+            guard let parsed = URL(string: effURL),
                   let scheme = parsed.scheme?.lowercased(),
                   (scheme == "http" || scheme == "https"),
                   parsed.host?.isEmpty == false else {
-                model.errorMessage = "API URL must start with http:// or https:// (or leave blank)."
+                model.errorMessage = "Enter a valid Ollama URL (for example http://127.0.0.1:11434)."
                 return
             }
+            guard !trimmedOllamaModel.isEmpty else {
+                model.errorMessage = "Enter an Ollama model tag (for example muse-glimmer-1.5:30b-nvfp4)."
+                return
+            }
+        case .local:
+            break
         }
 
         var updated = loadedConfig
-        updated.backend = model.isCloud ? "cloud" : "local"
-        updated.baseURL = normalizedURL.isEmpty ? nil : normalizedURL
-        updated.apiKey = trimmedKey.isEmpty ? nil : trimmedKey
-        updated.model = trimmedModel.isEmpty ? nil : trimmedModel
-        updated.defaultReasoningEffort = model.reasoningEffort
+        updated.backend = model.backend.rawValue
+        updated.baseURL = normalizedCloudURL.isEmpty ? updated.baseURL : normalizedCloudURL
+        updated.apiKey = trimmedKey.isEmpty ? updated.apiKey : trimmedKey
+        updated.model = trimmedCloudModel.isEmpty ? updated.model : trimmedCloudModel
+        updated.defaultReasoningEffort = model.cloudReasoningEffort
+        updated.ollamaBaseURL = normalizedOllamaURL.isEmpty ? BrainBackendConfig.defaultOllamaBaseURL : normalizedOllamaURL
+        updated.ollamaModel = trimmedOllamaModel.isEmpty ? BrainBackendConfig.defaultOllamaModel : trimmedOllamaModel
+        updated.ollamaReasoningEffort = model.ollamaReasoningEffort
+        updated.localReasoningEffort = model.localReasoningEffort
         updated.save()
 
         loadedConfig = updated

@@ -1429,11 +1429,18 @@ public struct LatencyMetrics: Sendable {
     public var ttftMs: Double = 0
     public var totalMs: Double = 0
     public var promptEvalMs: Double = 0
+    public var loadMs: Double = 0
     public var promptTokens: Int = 0
+    public var cachedTokens: Int = 0
     public var decodeTokens: Int = 0
     public var decodeTokPerSec: Double = 0
     public var thinkingChars: Int = 0
     public var usedVisionCache: Bool = false
+    public var finishReason: String = ""
+    public var backend: String = ""
+    public var model: String = ""
+    public var reasoningEffort: String = ""
+    public var recoveryNote: String? = nil
 }
 
 public struct TelemetryState: Sendable {

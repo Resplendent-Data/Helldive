@@ -13,17 +13,47 @@ public final class RunRecorder: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.helldive.runrecorder", qos: .utility)
     private let rootDir: URL
-    private let maxKeptRuns = 6
+    private let maxKeptRuns = 15
+
+    private struct SummaryRow {
+        var step: Int
+        var action: String
+        var app: String
+        var imageSize: String
+        var loadMs: Int
+        var promptEvalMs: Int
+        var ttftMs: Int
+        var totalMs: Int
+        var promptTokens: Int
+        var cachedTokens: Int
+        var decodeTokens: Int
+        var tokPerSec: Double
+        var finishReason: String
+        var recoveryNote: String
+        var lockNote: String
+        var effectNote: String
+    }
 
     private var currentRunDir: URL?
     private var currentSessionID: String = ""
+    private var currentRunMeta: [String: String] = [:]
+    private var summaryRows: [SummaryRow] = []
+    private var summaryEvents: [String] = []
 
     private init() {
         rootDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Helldive-runs", isDirectory: true)
     }
 
-    public func startRun(sessionID: String, goal: String) {
+    public func startRun(
+        sessionID: String,
+        goal: String,
+        backend: String = "",
+        model: String = "",
+        host: String = "",
+        reasoningEffort: String = "",
+        contextWindowTokens: Int = 0
+    ) {
         queue.async { [weak self] in
             guard let self else { return }
             let fm = FileManager.default
@@ -38,6 +68,18 @@ public final class RunRecorder: @unchecked Sendable {
 
             self.currentRunDir = runDir
             self.currentSessionID = shortID
+            self.currentRunMeta = [
+                "sessionID": shortID,
+                "goal": goal,
+                "backend": backend,
+                "model": model,
+                "host": host,
+                "effort": reasoningEffort,
+                "numCtx": contextWindowTokens > 0 ? "\(contextWindowTokens)" : "",
+                "startedAt": ISO8601DateFormatter().string(from: Date()),
+            ]
+            self.summaryRows.removeAll(keepingCapacity: true)
+            self.summaryEvents.removeAll(keepingCapacity: true)
 
             // Update `latest` symlink atomically
             let latestLink = self.rootDir.appendingPathComponent("latest")
@@ -45,17 +87,24 @@ public final class RunRecorder: @unchecked Sendable {
             try? fm.createSymbolicLink(at: latestLink, withDestinationURL: runDir)
 
             // Write run header line into trace.jsonl
-            self.appendJSONLineLocked([
+            var header: [String: Any] = [
                 "type": "run_start",
                 "timestamp": ISO8601DateFormatter().string(from: Date()),
                 "sessionID": shortID,
                 "goal": goal,
                 "runDir": runDir.path,
-            ], to: runDir)
+            ]
+            if !backend.isEmpty { header["backend"] = backend }
+            if !model.isEmpty { header["model"] = model }
+            if !host.isEmpty { header["host"] = host }
+            if !reasoningEffort.isEmpty { header["reasoningEffort"] = reasoningEffort }
+            if contextWindowTokens > 0 { header["contextWindowTokens"] = contextWindowTokens }
+            self.appendJSONLineLocked(header, to: runDir)
+            self.writeSummaryLocked(to: runDir)
 
             // Auto-prune old run folders (keep newest `maxKeptRuns`)
             self.pruneOldRunsLocked()
-            DiagnosticsLog.log("FLIGHT_RECORDER started -> \(runDir.path)")
+            DiagnosticsLog.log("FLIGHT_RECORDER started backend=\(backend) model=\(model) -> \(runDir.path)")
         }
     }
 
@@ -72,7 +121,11 @@ public final class RunRecorder: @unchecked Sendable {
         metrics: LatencyMetrics,
         targetQuartzPoint: CGPoint?,
         endQuartzPoint: CGPoint?,
-        targetQuartzRect: CGRect?
+        targetQuartzRect: CGRect?,
+        preLockModelXY: [Double]? = nil,
+        preLockQuartzPoint: CGPoint? = nil,
+        visionLockShiftPt: CGPoint? = nil,
+        visionLockNote: String? = nil
     ) {
         let jpegB64 = frame?.jpegBase64
         let frameW = frame?.width ?? Int(display.imagePixelSize?.width ?? 0)
@@ -90,6 +143,13 @@ public final class RunRecorder: @unchecked Sendable {
             var mappedPx: CGPoint?
             if let q = targetQuartzPoint, bounds.width > 0, bounds.height > 0, frameW > 0, frameH > 0 {
                 mappedPx = CGPoint(
+                    x: ((q.x - bounds.minX) / bounds.width) * CGFloat(frameW),
+                    y: ((q.y - bounds.minY) / bounds.height) * CGFloat(frameH)
+                )
+            }
+            var mappedPreLockPx: CGPoint?
+            if let q = preLockQuartzPoint, bounds.width > 0, bounds.height > 0, frameW > 0, frameH > 0 {
+                mappedPreLockPx = CGPoint(
                     x: ((q.x - bounds.minX) / bounds.width) * CGFloat(frameW),
                     y: ((q.y - bounds.minY) / bounds.height) * CGFloat(frameH)
                 )
@@ -117,6 +177,9 @@ public final class RunRecorder: @unchecked Sendable {
                         if let ex = decision.endX, let ey = decision.endY, decision.action == .drag {
                             return "raw=(\(Int(rx)),\(Int(ry)))->(\(Int(ex)),\(Int(ey)))"
                         }
+                        if let pre = preLockModelXY, pre.count == 2 {
+                            return "model=(\(Int(pre[0])),\(Int(pre[1])))->lock=(\(Int(rx)),\(Int(ry)))"
+                        }
                         return "raw=(\(Int(rx)),\(Int(ry)))"
                     }
                     if let b = decision.box, b.count == 4 {
@@ -125,12 +188,14 @@ public final class RunRecorder: @unchecked Sendable {
                     return "no-xy"
                 }()
                 let qTag = targetQuartzPoint.map { "quartz=(\(Int($0.x)),\(Int($0.y)))" } ?? ""
-                let hud = "STEP \(step) | \(decision.action.rawValue) | \(rawTag) img=\(frameW)x\(frameH) \(qTag) | \(decision.speak ?? "")"
+                let backendTag = metrics.backend.isEmpty ? "" : "\(metrics.backend) "
+                let hud = "STEP \(step) | \(backendTag)\(decision.action.rawValue) | \(rawTag) img=\(frameW)x\(frameH) \(qTag) | \(Int(metrics.totalMs))ms \(String(format: "%.0f", metrics.decodeTokPerSec))t/s | \(decision.speak ?? "")"
                 let outURL = runDir.appendingPathComponent(imageFileName)
                 if let annotated = Self.renderAnnotatedJPEG(
                     jpegData: rawData,
                     hudLine: hud,
                     clickPx: mappedPx,
+                    preLockPx: mappedPreLockPx,
                     endPx: mappedEndPx,
                     boxPx: mappedBoxPx,
                     rawLabel: decision.x != nil && decision.y != nil ? "(\(Int(decision.x!)),\(Int(decision.y!)))" : nil
@@ -156,12 +221,28 @@ public final class RunRecorder: @unchecked Sendable {
                 "speak": decision.speak ?? "",
                 "thinking": thinking,
                 "rawJSON": rawJSON,
+                "loadMs": Int(metrics.loadMs),
+                "promptEvalMs": Int(metrics.promptEvalMs),
                 "ttftMs": Int(metrics.ttftMs),
                 "totalMs": Int(metrics.totalMs),
                 "tokPerSec": (metrics.decodeTokPerSec * 10).rounded() / 10,
                 "promptTokens": metrics.promptTokens,
+                "cachedTokens": metrics.cachedTokens,
+                "decodeTokens": metrics.decodeTokens,
+                "thinkingChars": metrics.thinkingChars,
                 "usedVisionCache": metrics.usedVisionCache,
             ]
+            if !metrics.backend.isEmpty { entry["backend"] = metrics.backend }
+            if !metrics.model.isEmpty { entry["model"] = metrics.model }
+            if !metrics.reasoningEffort.isEmpty { entry["reasoningEffort"] = metrics.reasoningEffort }
+            if !metrics.finishReason.isEmpty { entry["finishReason"] = metrics.finishReason }
+            if let rec = metrics.recoveryNote, !rec.isEmpty { entry["recoveryNote"] = rec }
+            if let target = decision.target, !target.isEmpty { entry["target"] = target }
+            if let preXY = preLockModelXY { entry["modelRawXY"] = preXY }
+            if let shift = visionLockShiftPt {
+                entry["visionLockShiftPt"] = [Int(shift.x.rounded()), Int(shift.y.rounded())]
+            }
+            if let ln = visionLockNote, !ln.isEmpty { entry["visionLockNote"] = ln }
             if let rx = decision.x, let ry = decision.y { entry["rawXY"] = [rx, ry] }
             if let ex = decision.endX, let ey = decision.endY { entry["rawEndXY"] = [ex, ey] }
             if let box = decision.box { entry["rawBox"] = box }
@@ -183,6 +264,32 @@ public final class RunRecorder: @unchecked Sendable {
             if let imgFile = savedImagePath { entry["imageFile"] = imgFile }
 
             self.appendJSONLineLocked(entry, to: runDir)
+
+            let lockSummary: String = {
+                if let shift = visionLockShiftPt {
+                    return String(format: "(%+.0f,%+.0f)pt", shift.x, shift.y)
+                }
+                return "-"
+            }()
+            self.summaryRows.append(SummaryRow(
+                step: step,
+                action: decision.action.rawValue,
+                app: appName,
+                imageSize: "\(frameW)x\(frameH)",
+                loadMs: Int(metrics.loadMs),
+                promptEvalMs: Int(metrics.promptEvalMs),
+                ttftMs: Int(metrics.ttftMs),
+                totalMs: Int(metrics.totalMs),
+                promptTokens: metrics.promptTokens,
+                cachedTokens: metrics.cachedTokens,
+                decodeTokens: metrics.decodeTokens,
+                tokPerSec: metrics.decodeTokPerSec,
+                finishReason: metrics.finishReason.isEmpty ? "-" : metrics.finishReason,
+                recoveryNote: metrics.recoveryNote ?? "-",
+                lockNote: lockSummary,
+                effectNote: "-"
+            ))
+            self.writeSummaryLocked(to: runDir)
         }
     }
 
@@ -209,6 +316,12 @@ public final class RunRecorder: @unchecked Sendable {
                 entry["newIdentity"] = id
             }
             self.appendJSONLineLocked(entry, to: runDir)
+
+            if let idx = self.summaryRows.lastIndex(where: { $0.step == step }) {
+                let tc = titleChanged ? " title+" : ""
+                self.summaryRows[idx].effectNote = String(format: "diff=%.3f %dms%@", diff, settleMs, tc)
+                self.writeSummaryLocked(to: runDir)
+            }
         }
     }
 
@@ -221,6 +334,8 @@ public final class RunRecorder: @unchecked Sendable {
                 "timestamp": ISO8601DateFormatter().string(from: Date()),
                 "detail": detail,
             ], to: runDir)
+            self.summaryEvents.append("- Step \(step) [\(type)]: \(detail.replacingOccurrences(of: "\n", with: " "))")
+            self.writeSummaryLocked(to: runDir)
         }
     }
 
@@ -267,11 +382,52 @@ public final class RunRecorder: @unchecked Sendable {
         }
     }
 
+    private func writeSummaryLocked(to runDir: URL) {
+        var lines: [String] = []
+        lines.append("# Helldive Run Diagnostics (\(currentRunMeta["sessionID"] ?? ""))")
+        lines.append("")
+        lines.append("- **Goal**: \(currentRunMeta["goal"] ?? "")")
+        lines.append("- **Backend**: \(currentRunMeta["backend"] ?? "unknown") (`\(currentRunMeta["model"] ?? "unknown")`)")
+        if let host = currentRunMeta["host"], !host.isEmpty {
+            lines.append("- **Endpoint**: `\(host)`")
+        }
+        if let effort = currentRunMeta["effort"], !effort.isEmpty {
+            let ctx = currentRunMeta["numCtx"].flatMap { $0.isEmpty ? nil : " | **Context**: \($0) tok" } ?? ""
+            lines.append("- **Thinking Effort**: `\(effort)`\(ctx)")
+        }
+        lines.append("- **Started**: \(currentRunMeta["startedAt"] ?? "")")
+        lines.append("")
+
+        if !summaryRows.isEmpty {
+            lines.append("| Step | Action | App | Image | Load | PE | TTFT | Total | Prompt (Cached) | Eval (tok/s) | Finish / Recovery | Lock Shift | Effect |")
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---|---|---|---|")
+            for r in summaryRows {
+                let rec = (r.recoveryNote == "-") ? r.finishReason : "\(r.finishReason) / \(r.recoveryNote)"
+                lines.append(String(
+                    format: "| %d | %@ | %@ | %@ | %dms | %dms | %dms | %dms | %d (%d) | %d (%.1f) | %@ | %@ | %@ |",
+                    r.step, r.action, r.app, r.imageSize,
+                    r.loadMs, r.promptEvalMs, r.ttftMs, r.totalMs,
+                    r.promptTokens, r.cachedTokens, r.decodeTokens, r.tokPerSec,
+                    rec, r.lockNote, r.effectNote
+                ))
+            }
+            lines.append("")
+        }
+        if !summaryEvents.isEmpty {
+            lines.append("## Events & Errors")
+            lines.append(contentsOf: summaryEvents)
+            lines.append("")
+        }
+        let summaryURL = runDir.appendingPathComponent("summary.md")
+        try? Data(lines.joined(separator: "\n").utf8).write(to: summaryURL, options: .atomic)
+    }
+
     /// Draws bright crosshairs / drag arrows / boxes + HUD header directly onto the exact VLM image (top-left origin!).
     private static func renderAnnotatedJPEG(
         jpegData: Data,
         hudLine: String,
         clickPx: CGPoint?,
+        preLockPx: CGPoint?,
         endPx: CGPoint?,
         boxPx: CGRect?,
         rawLabel: String?
@@ -317,6 +473,20 @@ public final class RunRecorder: @unchecked Sendable {
             ctx.strokePath()
             let endRing = CGRect(x: end.x - 14, y: end.y - 14, width: 28, height: 28)
             ctx.strokeEllipse(in: endRing)
+        }
+
+        // 2b. Cyan raw model guess marker + dashed shift vector when OCR / foveated lock shifted the click
+        if let rawPt = preLockPx, let finalPt = clickPx, hypot(rawPt.x - finalPt.x, rawPt.y - finalPt.y) >= 2.0 {
+            ctx.saveGState()
+            ctx.setStrokeColor(CGColor(red: 0.0, green: 0.90, blue: 1.0, alpha: 0.92))
+            ctx.setLineWidth(2.2)
+            ctx.setLineDash(phase: 0, lengths: [5, 4])
+            ctx.move(to: rawPt)
+            ctx.addLine(to: finalPt)
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
+            ctx.strokeEllipse(in: CGRect(x: rawPt.x - 10, y: rawPt.y - 10, width: 20, height: 20))
+            ctx.restoreGState()
         }
 
         // 3. Red + yellow high-contrast target crosshair at exact click pixel
