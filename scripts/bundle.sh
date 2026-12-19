@@ -7,11 +7,23 @@ cd "$ROOT_DIR"
 echo "Building Helldive (release)..."
 swift build -c release
 
+ICON_FILE="$ROOT_DIR/Resources/AppIcon.icns"
+if [ ! -f "$ICON_FILE" ] && [ -f "$ROOT_DIR/scripts/generate-icon.swift" ]; then
+    echo "Generating AppIcon.icns..."
+    swift "$ROOT_DIR/scripts/generate-icon.swift" "$ICON_FILE"
+fi
+
 APP_DIR="$ROOT_DIR/dist/Helldive.app"
+mkdir -p "$ROOT_DIR/dist"
+touch "$ROOT_DIR/dist/.metadata_never_index"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$ROOT_DIR/.build/release/Helldive" "$APP_DIR/Contents/MacOS/Helldive"
+
+if [ -f "$ICON_FILE" ]; then
+    cp "$ICON_FILE" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 
 # Copy any SwiftPM resource bundles (e.g. FluidUse / FluidAudio) into Contents/Resources
 for b in "$ROOT_DIR"/.build/release/*.bundle; do
@@ -27,8 +39,12 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Helldive</string>
     <key>CFBundleExecutable</key>
     <string>Helldive</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.helldive.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -41,10 +57,14 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Resplendent Data</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Helldive watches your screen locally via ScreenCaptureKit to feed your local vision model.</string>
     <key>NSAppleEventsUsageDescription</key>
@@ -62,5 +82,22 @@ if [ -n "$SIGN_ID" ]; then
 else
     codesign --force --deep --sign - "$APP_DIR"
 fi
+
+INSTALL_DIR="/Applications/Helldive.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -w "/Applications" ]; then
+    echo "Installing to $INSTALL_DIR..."
+    rm -rf "$INSTALL_DIR"
+    ditto "$APP_DIR" "$INSTALL_DIR"
+    if [ -x "$LSREGISTER" ]; then
+        "$LSREGISTER" -u "$APP_DIR" 2>/dev/null || true
+        "$LSREGISTER" -f "$INSTALL_DIR" 2>/dev/null || true
+    fi
+    mdimport "$INSTALL_DIR" 2>/dev/null || true
+    echo "Installed: $INSTALL_DIR"
+else
+    echo "Warning: /Applications is not writable; built bundle left at $APP_DIR"
+fi
+
 echo "Built: $APP_DIR"
-echo "Launch with: open \"$APP_DIR\""
+echo "Launch with: open -a Helldive"

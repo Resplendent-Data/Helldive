@@ -120,6 +120,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        overlay.setHUDVisible(true)
+        hudMenuItem?.state = .on
+        commandBar.show()
+        return true
+    }
+
     public func applicationWillTerminate(_ notification: Notification) {
         speechRouter.reset()
         voiceEngine.stop()
