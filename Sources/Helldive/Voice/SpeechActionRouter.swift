@@ -47,6 +47,7 @@ public final class SpeechActionRouter {
     // MARK: - Configuration & Networking
     private var brainConfig: BrainBackendConfig
     private let session: URLSession
+    private let openCodeVoiceSessionID: String = "speech-\(UUID().uuidString.prefix(12).lowercased())"
 
     // MARK: - Per-Utterance Streaming State
     private var activeUtteranceID: UInt64 = 0
@@ -449,11 +450,18 @@ public final class SpeechActionRouter {
         agentBusy: Bool
     ) async -> GateResponse? {
         let url = BrainBackendConfig.chatCompletionsURL(from: baseURL)
+        let isOpenCode = BrainBackendConfig.isOpenCodeHost(url)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue("Helldive-SpeechGate/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("Helldive/1.0", forHTTPHeaderField: "User-Agent")
+        if isOpenCode {
+            req.setValue(
+                BrainBackendConfig.openCodeSessionHeaderValue(sessionID: openCodeVoiceSessionID),
+                forHTTPHeaderField: "x-opencode-session"
+            )
+        }
 
         let inputObj: [String: Any] = [
             "dispatched": dispatched,
@@ -465,7 +473,9 @@ public final class SpeechActionRouter {
             return nil
         }
 
-        let payload: [String: Any] = [
+        let gateEffort = QwenOllamaClient.sanitizedOpenAIReasoningEffort("none", model: model, isOpenCode: isOpenCode)
+        let gateMaxTokens = (gateEffort == nil || gateEffort == "none") ? 96 : 360
+        var payload: [String: Any] = [
             "model": model,
             "messages": [
                 ["role": "system", "content": Self.gateSystemPrompt],
@@ -473,16 +483,21 @@ public final class SpeechActionRouter {
             ],
             "stream": false,
             "temperature": 0.0,
-            "max_tokens": 96,
-            "reasoning_effort": "none",
+            "max_tokens": gateMaxTokens,
             "response_format": ["type": "json_object"],
         ]
+        if let gateEffort {
+            payload["reasoning_effort"] = gateEffort
+        }
 
         do {
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             let (data, response) = try await session.data(for: req)
             guard !Task.isCancelled else { return nil }
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            guard let http = response as? HTTPURLResponse else { return nil }
+            guard http.statusCode == 200 else {
+                let preview = String(data: data.prefix(200), encoding: .utf8)?.replacingOccurrences(of: "\n", with: " ") ?? ""
+                DiagnosticsLog.log("SPEECH_GATE_HTTP_ERROR status=\(http.statusCode) model=\(model) body=\(preview)")
                 return nil
             }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],

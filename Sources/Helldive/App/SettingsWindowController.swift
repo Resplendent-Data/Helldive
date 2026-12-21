@@ -450,10 +450,10 @@ private struct SettingsWindowView: View {
 
                     if model.backend == .cloud {
                         // API URL
-                        RecessedInputWell(label: "API URL", hint: "OpenAI-compatible base URL") {
+                        RecessedInputWell(label: "API URL", hint: "OpenAI-compatible (incl. OpenCode Go)") {
                             SettingsTextField(
                                 text: $model.apiURL,
-                                placeholder: "https://ollama.com  or  https://api.openai.com/v1",
+                                placeholder: "https://opencode.ai/zen/go/v1  or  https://ollama.com",
                                 isSecure: false,
                                 isMonospace: true,
                                 focusRequestID: model.focusRequestID,
@@ -526,10 +526,10 @@ private struct SettingsWindowView: View {
                         }
 
                         // Cloud Model name
-                        RecessedInputWell(label: "MODEL", hint: "e.g. deepseek-v4.1-flash:1214") {
+                        RecessedInputWell(label: "MODEL", hint: "e.g. deepseek-v4.1-flash or deepseek-v4.1-flash:1214") {
                             SettingsTextField(
                                 text: $model.modelName,
-                                placeholder: "deepseek-v4.1-flash:1214",
+                                placeholder: "deepseek-v4.1-flash",
                                 isSecure: false,
                                 isMonospace: true,
                                 focusRequestID: model.focusRequestID,

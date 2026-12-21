@@ -175,6 +175,24 @@ public struct BrainBackendConfig: Codable, Sendable {
         return chatURL.deletingLastPathComponent().appendingPathComponent("tags")
     }
 
+    /// Returns `true` when `url` targets OpenCode (`opencode.ai` or a subdomain),
+    /// which requires a stable per-conversation `x-opencode-session` header for OpenCode Go routing & prompt caching.
+    public static func isOpenCodeHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "opencode.ai" || host.hasSuffix(".opencode.ai")
+    }
+
+    /// Formats a stable, clean `x-opencode-session` header identifier for OpenCode Go requests.
+    public static func openCodeSessionHeaderValue(sessionID: String?) -> String {
+        let cleaned = (sessionID ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "-")
+        if cleaned.isEmpty {
+            return "helldive-default"
+        }
+        return cleaned.hasPrefix("helldive-") ? cleaned : "helldive-\(cleaned)"
+    }
+
     /// Effective context window / compaction threshold in tokens.
     /// Defaults to at least 400,000 tokens for Cloud and Gemini models, 65,536 for Local Ollama, and 8,000 for local oMLX.
     public var effectiveContextWindowTokens: Int {
@@ -247,6 +265,7 @@ public actor QwenOllamaClient {
 
     private let minPrewarmCooldownSeconds: TimeInterval = 6.0
     private var activePrewarmTask: Task<Void, Never>?
+    private var activeSessionID: String = UUID().uuidString
 
     /// Minimal, general-purpose system prompt (~330 tokens, 100% KV-cached via `seedSystemPrefix()`).
     /// Defines ONLY the coordinate space and available actions — ZERO scenario-specific prescriptions!
@@ -492,6 +511,9 @@ public actor QwenOllamaClient {
         cancelActiveRequests()
         isBusyWithCommand = true
         defer { isBusyWithCommand = false }
+        if !harnessContext.sessionID.isEmpty {
+            activeSessionID = harnessContext.sessionID
+        }
 
         if backendKind == .local && !hasSeededSystemPrefix {
             do {
@@ -682,11 +704,12 @@ public actor QwenOllamaClient {
                     "content": "Your reasoning for this turn:\n\(snippet)\n\nNow output ONLY the single valid JSON action object based on your reasoning above.",
                 ])
             }
+            let isOpenCode = BrainBackendConfig.isOpenCodeHost(baseURL)
             var rec = try await streamChat(
                 messages: recoveryMessages,
                 reasoningEffort: "none",
                 thinkingBudget: nil,
-                maxTokens: 420,
+                maxTokens: isOpenCode ? 900 : 420,
                 formatJSON: true,
                 maxThinkingChars: 0,
                 onThinkingUpdate: nil
@@ -741,11 +764,12 @@ public actor QwenOllamaClient {
                     "content": "Your reasoning for this turn:\n\(snippet)\n\nOutput ONLY ONE valid JSON action object (no extra text, no second JSON object).",
                 ])
             }
+            let isOpenCode = BrainBackendConfig.isOpenCodeHost(baseURL)
             var retry = try await streamChat(
                 messages: retryMessages,
                 reasoningEffort: "none",
                 thinkingBudget: nil,
-                maxTokens: 320,
+                maxTokens: isOpenCode ? 900 : 320,
                 formatJSON: true,
                 maxThinkingChars: 0,
                 onThinkingUpdate: nil
@@ -1299,6 +1323,95 @@ public actor QwenOllamaClient {
         return StreamResult(content: content, thinking: thinking, finishReason: finishReason, cachedTokens: cachedTokens, metrics: metrics)
     }
 
+    /// Sanitizes `reasoning_effort` for OpenCode Go models whose supported effort enums vary per model
+    /// (e.g. `deepseek-v4.1-flash` accepts `low|high|max`, `grok-4.7` accepts `low|medium|high|xhigh`,
+    /// `gemini-4-argon` accepts `low|medium|high`, and `jev-*`/`*-decision*` are non-reasoning).
+    /// Returns `nil` when `reasoning_effort` should be omitted from the request payload.
+    public static func sanitizedOpenAIReasoningEffort(_ effort: String, model: String, isOpenCode: Bool) -> String? {
+        let e = effort.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isOpenCode else { return e.isEmpty ? nil : e }
+
+        let m = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        // Non-reasoning or toggle-only models without an effort enum: omit `reasoning_effort` cleanly
+        if m.hasPrefix("jev-") || m.contains("-decision") || m.hasPrefix("mimo-")
+            || m == "minimax-m3" || m.hasPrefix("longcat-") || m.hasPrefix("qwen3.7-") {
+            return nil
+        }
+        // `deepseek-v4.1-flash*`, `glm-5.*`, `kimi-k3.1*`, `subq-savant*`: ["low", "high", "max"]
+        if m.hasPrefix("deepseek-v4.1-flash") || m.hasPrefix("glm-5") || m.hasPrefix("kimi-k3.1") || m.hasPrefix("subq-savant") {
+            switch e {
+            case "none", "off", "minimal", "low": return "low"
+            case "medium", "med", "high": return "high"
+            case "max", "xhigh": return "max"
+            default: return "high"
+            }
+        }
+        // `deepseek-v4-pro`: ["high", "max"]
+        if m.hasPrefix("deepseek-v4-pro") {
+            return (e == "max" || e == "xhigh") ? "max" : "high"
+        }
+        // `kimi-k3` (non-3.1): ["max"]
+        if m == "kimi-k3" {
+            return "max"
+        }
+        // `grok-4.*`: ["low", "medium", "high", "xhigh"]
+        if m.hasPrefix("grok-4") {
+            switch e {
+            case "none", "off", "minimal", "low": return "low"
+            case "medium", "med": return "medium"
+            case "high": return "high"
+            case "max", "xhigh": return "xhigh"
+            default: return "high"
+            }
+        }
+        // `qwen4-*`: ["low", "high", "xhigh"]
+        if m.hasPrefix("qwen4-") {
+            switch e {
+            case "none", "off", "minimal", "low": return "low"
+            case "medium", "med", "high": return "high"
+            case "max", "xhigh": return "xhigh"
+            default: return "high"
+            }
+        }
+        // `qwen3.8-*`: ["low", "medium", "xhigh"]
+        if m.hasPrefix("qwen3.8-") {
+            switch e {
+            case "none", "off", "minimal", "low": return "low"
+            case "medium", "med": return "medium"
+            case "high", "max", "xhigh": return "xhigh"
+            default: return "medium"
+            }
+        }
+        // `gemini-4-*`: ["low", "medium", "high"]
+        if m.hasPrefix("gemini-4") {
+            switch e {
+            case "none", "off", "minimal", "low": return "low"
+            case "medium", "med": return "medium"
+            case "high", "max", "xhigh": return "high"
+            default: return "high"
+            }
+        }
+        // `hy4*`: ["none", "high"]
+        if m.hasPrefix("hy4") {
+            return (e == "none" || e == "off" || e == "minimal" || e == "low") ? "none" : "high"
+        }
+        // `gpt-*` (`gpt-5.6-luna`, `gpt-6-luna`): ["none", "low", "medium", "high", "xhigh", "max"]
+        if m.hasPrefix("gpt-") {
+            if e == "minimal" { return "low" }
+            return e.isEmpty ? "high" : e
+        }
+        // `muse-ember-*`: ["minimal", "low", "medium", "high", "xhigh", "max"]
+        if m.hasPrefix("muse-ember") {
+            return (e == "none" || e == "off") ? "minimal" : (e.isEmpty ? "high" : e)
+        }
+        // `claude-*`, `minimax-m3.1*`, `minimax-m4*`, `step-5*`, and general OpenCode Go reasoning models: ["low", "medium", "high", "xhigh", "max"]
+        switch e {
+        case "none", "off", "minimal": return "low"
+        case "": return "high"
+        default: return e
+        }
+    }
+
     private func streamOpenAIChat(
         messages: [[String: Any]],
         reasoningEffort: String,
@@ -1309,11 +1422,18 @@ public actor QwenOllamaClient {
         onThinkingUpdate: (@Sendable (String) -> Void)? = nil
     ) async throws -> StreamResult {
         let url = BrainBackendConfig.chatCompletionsURL(from: baseURL)
+        let isOpenCode = BrainBackendConfig.isOpenCodeHost(url)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("Helldive/1.0", forHTTPHeaderField: "User-Agent")
+        if isOpenCode {
+            req.setValue(
+                BrainBackendConfig.openCodeSessionHeaderValue(sessionID: activeSessionID),
+                forHTTPHeaderField: "x-opencode-session"
+            )
+        }
 
         var payload: [String: Any] = [
             "model": model,
@@ -1322,9 +1442,11 @@ public actor QwenOllamaClient {
             "stream_options": ["include_usage": true],
             "temperature": 0.05,
             "max_tokens": maxTokens,
-            "reasoning_effort": reasoningEffort,
         ]
-        if let budget = thinkingBudget {
+        if let sanitizedEffort = Self.sanitizedOpenAIReasoningEffort(reasoningEffort, model: model, isOpenCode: isOpenCode) {
+            payload["reasoning_effort"] = sanitizedEffort
+        }
+        if !isCloudBackend, let budget = thinkingBudget {
             payload["thinking_budget"] = budget
         }
         // Note: Omit `response_format` because oMLX's VLM lane has no grammar compiler and falls back to

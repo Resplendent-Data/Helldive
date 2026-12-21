@@ -412,6 +412,39 @@ struct BrainBackendURLTests {
         #expect(BrainBackendConfig.ollamaChatURL(from: URL(string: "http://127.0.0.1:11434/v1")!).absoluteString == "http://127.0.0.1:11434/api/chat")
         #expect(BrainBackendConfig.ollamaChatURL(from: URL(string: "http://127.0.0.1:11434/api/chat")!).absoluteString == "http://127.0.0.1:11434/api/chat")
         #expect(BrainBackendConfig.ollamaTagsURL(from: URL(string: "http://127.0.0.1:11434")!).absoluteString == "http://127.0.0.1:11434/api/tags")
+
+        // OpenCode Go endpoints & session header detection
+        let ocZenGo = BrainBackendConfig.chatCompletionsURL(from: URL(string: "https://opencode.ai/zen/go/v1")!)
+        #expect(ocZenGo.absoluteString == "https://opencode.ai/zen/go/v1/chat/completions")
+        let ocInfGo = BrainBackendConfig.chatCompletionsURL(from: URL(string: "https://opencode.ai/inference/go/v1")!)
+        #expect(ocInfGo.absoluteString == "https://opencode.ai/inference/go/v1/chat/completions")
+        #expect(BrainBackendConfig.isOpenCodeHost(ocZenGo) == true)
+        #expect(BrainBackendConfig.isOpenCodeHost(URL(string: "https://ollama.com/v1/chat/completions")!) == false)
+        #expect(BrainBackendConfig.openCodeSessionHeaderValue(sessionID: "ABC-123") == "helldive-ABC-123")
+        #expect(BrainBackendConfig.openCodeSessionHeaderValue(sessionID: "helldive-xyz") == "helldive-xyz")
+        #expect(BrainBackendConfig.openCodeSessionHeaderValue(sessionID: nil) == "helldive-default")
+    }
+
+    @Test("Sanitizes reasoning_effort cleanly for OpenCode Go vision models while leaving non-OpenCode hosts untouched")
+    func sanitizesOpenCodeGoReasoningEfforts() {
+        // Non-OpenCode hosts pass through unchanged
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("none", model: "deepseek-v4.1-flash:1214", isOpenCode: false) == "none")
+
+        // DeepSeek V4.1 Flash on OpenCode Go accepts ["low", "high", "max"]
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("none", model: "deepseek-v4.1-flash", isOpenCode: true) == "low")
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("medium", model: "deepseek-v4.1-flash-fast", isOpenCode: true) == "high")
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("max", model: "deepseek-v4.1-flash", isOpenCode: true) == "max")
+
+        // Grok / Qwen4 map max -> xhigh; Gemini 4 maps max -> high; GPT-6 Luna keeps none/max
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("max", model: "grok-4.7", isOpenCode: true) == "xhigh")
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("max", model: "qwen4-max", isOpenCode: true) == "xhigh")
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("max", model: "gemini-4-argon", isOpenCode: true) == "high")
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("none", model: "gpt-6-luna", isOpenCode: true) == "none")
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("none", model: "claude-haiku-5-5", isOpenCode: true) == "low")
+
+        // Non-reasoning / toggle-only models omit reasoning_effort
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("high", model: "jev-1.16", isOpenCode: true) == nil)
+        #expect(QwenOllamaClient.sanitizedOpenAIReasoningEffort("high", model: "mimo-v2.6-flash", isOpenCode: true) == nil)
     }
 
     @Test("Local Ollama backend preserves cloud credentials, maps Muse Glimmer think levels, and converts messages")

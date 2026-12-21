@@ -18,6 +18,7 @@ public struct HarnessTurnRecord: Sendable {
 /// Deep-Agent architecture: preserves full multi-turn history + reasoning tokens, live user voice/text messages,
 /// external scratchpad notes, and LLM-compacted older context when token count grows large — ZERO harness decision overrides!
 public struct HarnessTurnContext: Sendable {
+    public let sessionID: String
     public let goal: String
     public let stepNumber: Int
     public let stepBudget: Int
@@ -285,6 +286,7 @@ public final class HarnessSession: @unchecked Sendable {
         // (live user updates are recorded chronologically in each turn's `userMessage` / `liveUserMessages`),
         // preserving 90%+ KV prefix cache hits across the entire session!
         return HarnessTurnContext(
+            sessionID: id.uuidString,
             goal: originalGoal,
             stepNumber: stepCount,
             stepBudget: stepBudget,
