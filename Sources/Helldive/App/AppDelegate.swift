@@ -1065,13 +1065,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 let curAppProfile = appRegistry.compactPromptSummary()
 
-                // Deep-Agent Context Compaction: compact only when approaching configured context window
-                // (400,000+ tokens on Cloud / Gemini, 65,536 on Local Ollama, 8,000 on local oMLX)
-                let compactThreshold = brainConfig.effectiveContextWindowTokens
-                if session.needsCompaction(thresholdTokens: compactThreshold) {
+                // Deep-Agent Context Compaction: keep 100% of frames, tool calls, and verbatim reasoning untouched
+                // for maximum KV cache hits, compacting cleanly only when approaching context or HTTP payload limits.
+                let retainHistoricalFrames = BrainBackendConfig.shouldRetainHistoricalFrames(
+                    backendKind: brainConfig.backendKind,
+                    contextWindowTokens: brainConfig.effectiveContextWindowTokens
+                )
+                let maxThinkingHistoryChars = brainConfig.isCloud ? 0 : 2400
+                let compactThreshold = Int(Double(brainConfig.effectiveContextWindowTokens) * 0.85)
+                let maxRetainedImageBytes: Int? = retainHistoricalFrames ? 12_000_000 : nil
+                if session.needsCompaction(thresholdTokens: compactThreshold, maxRetainedImageBytes: maxRetainedImageBytes) {
                     let keepRecent: Int = {
-                        if brainConfig.isCloud || brainConfig.isGeminiModel { return 16 }
-                        if brainConfig.isOllama { return 12 }
+                        if brainConfig.isCloud || brainConfig.isGeminiModel { return 6 }
+                        if brainConfig.isOllama { return 8 }
                         return 6
                     }()
                     let oldTurns = session.oldestTurnsForCompaction(keepRecent: keepRecent)
@@ -1170,8 +1176,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     var stepThinking: String
                     var stepRawJSON: String
                     var stepObsHeader: String
+                    var stepArtifact: StepTurnArtifact
                     do {
-                        (decision, metrics, usedDisplay, stepThinking, stepRawJSON, stepObsHeader) = try await withTaskCancellationHandler(
+                        (decision, metrics, usedDisplay, stepThinking, stepRawJSON, stepObsHeader, stepArtifact) = try await withTaskCancellationHandler(
                             operation: { try await decideTask.value },
                             onCancel: {
                                 decideTask.cancel()
@@ -1260,6 +1267,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
                     // 1. Visual explanation handoff (`explain`)
                     if decision.action == .explain {
+                        session.appendTurn(
+                            stepNumber: step,
+                            observationHeader: stepObsHeader,
+                            frameBase64: curFrame.jpegBase64,
+                            userMessage: turnUserMessageJoined,
+                            assistantThinking: stepThinking,
+                            assistantJSON: stepRawJSON,
+                            resultSummary: "Opened visual explanation overlay.",
+                            hadVisualChange: nil,
+                            artifact: stepArtifact,
+                            retainFrame: retainHistoricalFrames,
+                            maxThinkingHistoryChars: maxThinkingHistoryChars
+                        )
                         harness.completeActiveSession()
                         let expPrompt = decision.explainPrompt?.isEmpty == false ? decision.explainPrompt! : command
                         let anchorPt: CGPoint = {
@@ -1314,7 +1334,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
                             resultSummary: "Saved notes to persistent workspace scratchpad (\(session.workspaceNotes.count) chars total).",
-                            hadVisualChange: nil
+                            hadVisualChange: nil,
+                            artifact: stepArtifact,
+                            retainFrame: retainHistoricalFrames,
+                            maxThinkingHistoryChars: maxThinkingHistoryChars
                         )
                         continue
                     }
@@ -1334,7 +1357,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
                             resultSummary: "Switched next observation to full desktop capture.",
-                            hadVisualChange: nil
+                            hadVisualChange: nil,
+                            artifact: stepArtifact,
+                            retainFrame: retainHistoricalFrames,
+                            maxThinkingHistoryChars: maxThinkingHistoryChars
                         )
                         continue
                     }
@@ -1363,7 +1389,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
                                 resultSummary: "Zoom cleared; next frame shows full active window.",
-                                hadVisualChange: nil
+                                hadVisualChange: nil,
+                                artifact: stepArtifact,
+                                retainFrame: retainHistoricalFrames,
+                                maxThinkingHistoryChars: maxThinkingHistoryChars
                             )
                         } else if let box = decision.box, let rect = usedDisplay.quartzRect(fromModelBox: box) {
                             recordVisualStep(decision, nil, nil, rect)
@@ -1375,6 +1404,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             overlay.showHighlight(quartzRect: rect, duration: 1.6)
                             telemetry.statusMessage = "\(stepPrefix)\(label)"
                             overlay.updateTelemetry(telemetry)
+                            let boxStr = "[\(Int(box[0])), \(Int(box[1])), \(Int(box[2])), \(Int(box[3]))]"
                             session.appendTurn(
                                 stepNumber: step,
                                 observationHeader: stepObsHeader,
@@ -1382,8 +1412,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 userMessage: turnUserMessageJoined,
                                 assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
-                                resultSummary: "Zoomed viewport to requested region (sticky=\(sticky)).",
-                                hadVisualChange: nil
+                                resultSummary: "Zoomed viewport to box \(boxStr) (sticky=\(sticky)).",
+                                hadVisualChange: nil,
+                                artifact: stepArtifact,
+                                retainFrame: retainHistoricalFrames,
+                                maxThinkingHistoryChars: maxThinkingHistoryChars
                             )
                         } else {
                             recordVisualStep(decision, nil, nil, nil)
@@ -1396,7 +1429,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
                                 resultSummary: "Cleared zoom region.",
-                                hadVisualChange: nil
+                                hadVisualChange: nil,
+                                artifact: stepArtifact,
+                                retainFrame: retainHistoricalFrames,
+                                maxThinkingHistoryChars: maxThinkingHistoryChars
                             )
                         }
                         continue
@@ -1422,6 +1458,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             turnUserMessageJoined: turnUserMessageJoined,
                             stepThinking: stepThinking,
                             stepRawJSON: stepRawJSON,
+                            stepArtifact: stepArtifact,
+                            retainHistoricalFrames: retainHistoricalFrames,
+                            maxThinkingHistoryChars: maxThinkingHistoryChars,
                             cmdStart: cmdStart,
                             recordVisualStep: recordVisualStep
                         )
@@ -1572,7 +1611,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                                 assistantThinking: stepThinking,
                                 assistantJSON: stepRawJSON,
                                 resultSummary: "Completed prior step (\(actionSummary)), and user spoke a new message.",
-                                hadVisualChange: nil
+                                hadVisualChange: nil,
+                                artifact: stepArtifact,
+                                retainFrame: retainHistoricalFrames,
+                                maxThinkingHistoryChars: maxThinkingHistoryChars
                             )
                             continue
                         }
@@ -1585,7 +1627,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
                             resultSummary: "Completed (\(execReport)).",
-                            hadVisualChange: nil
+                            hadVisualChange: nil,
+                            artifact: stepArtifact,
+                            retainFrame: retainHistoricalFrames,
+                            maxThinkingHistoryChars: maxThinkingHistoryChars
                         )
                         let elapsed = CFAbsoluteTimeGetCurrent() - cmdStart
                         harness.completeActiveSession()
@@ -1627,7 +1672,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                             assistantThinking: stepThinking,
                             assistantJSON: stepRawJSON,
                             resultSummary: "Executed \(execReport).",
-                            hadVisualChange: nil
+                            hadVisualChange: nil,
+                            artifact: stepArtifact,
+                            retainFrame: retainHistoricalFrames,
+                            maxThinkingHistoryChars: maxThinkingHistoryChars
                         )
                         continue
                     }
@@ -1693,7 +1741,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         let titleNote = settleRes.titleChanged ? ", window title changed" : ""
                         let bgNote = bgWindowChanges.isEmpty ? "" : "; background window updated: \(bgWindowChanges.joined(separator: "; "))"
-                        let detail = (decision.action == .key || decision.action == .type) ? execReport : actionSummary
+                        let detail = (decision.action == .key || decision.action == .type || decision.action == .scroll) ? execReport : actionSummary
                         return "Executed \(decision.action.rawValue) (\(detail))\(foveatedLockNote): \(changeDesc)\(titleNote)\(bgNote), settled in \(settleRes.waitedMs)ms."
                     }()
 
@@ -1705,7 +1753,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         assistantThinking: stepThinking,
                         assistantJSON: stepRawJSON,
                         resultSummary: resultSummary,
-                        hadVisualChange: visualChanged
+                        hadVisualChange: visualChanged,
+                        artifact: stepArtifact,
+                        retainFrame: retainHistoricalFrames,
+                        maxThinkingHistoryChars: maxThinkingHistoryChars
                     )
                 } catch is CancellationError {
                     return
@@ -1752,6 +1803,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         turnUserMessageJoined: String?,
         stepThinking: String,
         stepRawJSON: String,
+        stepArtifact: StepTurnArtifact,
+        retainHistoricalFrames: Bool,
+        maxThinkingHistoryChars: Int,
         cmdStart: CFAbsoluteTime,
         recordVisualStep: (AgentDecision, CGPoint?, CGPoint?, CGRect?) -> Void
     ) async -> Bool {
@@ -1853,7 +1907,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             assistantThinking: stepThinking,
             assistantJSON: stepRawJSON,
             resultSummary: effectNote,
-            hadVisualChange: waitChangedFlag
+            hadVisualChange: waitChangedFlag,
+            artifact: stepArtifact,
+            retainFrame: retainHistoricalFrames,
+            maxThinkingHistoryChars: maxThinkingHistoryChars
         )
 
         if decision.done == true && !session.hasPendingUserMessages {

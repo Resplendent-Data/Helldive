@@ -182,6 +182,32 @@ public struct BrainBackendConfig: Codable, Sendable {
         return host == "opencode.ai" || host.hasSuffix(".opencode.ai")
     }
 
+    /// Returns `true` when `url` targets Ollama Cloud (`ollama.com`) or a local Ollama host.
+    public static func isOllamaHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "ollama.com" || host.hasSuffix(".ollama.com")
+            || host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    /// Returns `true` when the backend/host accepts multimodal images inside `role: "tool"` responses,
+    /// enabling a pure single-turn DeepSeek interleaved-thinking tool loop with zero intermediate `role: "user"` resets.
+    public static func supportsMultimodalToolMessages(baseURL: URL, backendKind: BackendKind) -> Bool {
+        switch backendKind {
+        case .ollama:
+            return true
+        case .cloud:
+            return isOllamaHost(baseURL)
+        case .local:
+            return false
+        }
+    }
+
+    /// High-context Cloud backends (`>= 100k` tokens) retain historical screenshots verbatim in the immutable
+    /// prefix cache up until compaction, maximizing KV cache hit rates and visual continuity.
+    public static func shouldRetainHistoricalFrames(backendKind: BackendKind, contextWindowTokens: Int) -> Bool {
+        backendKind == .cloud && contextWindowTokens >= 100_000
+    }
+
     /// Formats a stable, clean `x-opencode-session` header identifier for OpenCode Go requests.
     public static func openCodeSessionHeaderValue(sessionID: String?) -> String {
         let cleaned = (sessionID ?? "")
@@ -266,9 +292,115 @@ public actor QwenOllamaClient {
     private let minPrewarmCooldownSeconds: TimeInterval = 6.0
     private var activePrewarmTask: Task<Void, Never>?
     private var activeSessionID: String = UUID().uuidString
+    /// Automatically degrades from multimodal `role: "tool"` to split `role: "tool"` + `role: "user"`
+    /// if a custom OpenAI-compatible proxy rejects image parts inside tool responses with HTTP 400.
+    private var multimodalToolImageFallback: Bool = false
+
+    public static let helldiveActionToolName = "helldive_action"
+
+    /// Static, deterministic OpenAI/DeepSeek function-calling schema for Cloud interleaved-thinking mode.
+    /// Keeping this definition 100% static (and serialized with `.sortedKeys`) ensures the entire
+    /// system + tools prefix hits KV cache from token 0 on every turn while enabling DeepSeek's official
+    /// `reasoning_content` + `tool_calls` -> `role: "tool"` reasoning preservation across turns.
+    public static var helldiveActionTools: [[String: Any]] {
+        [[
+            "type": "function",
+            "function": [
+                "name": helldiveActionToolName,
+                "description": "Execute one macOS GUI, viewport, annotation, drawing, wait, notes, or completion action.",
+                "parameters": [
+                    "type": "object",
+                    "properties": [
+                        "action": [
+                            "type": "string",
+                            "enum": [
+                                "click", "double_click", "right_click", "middle_click", "drag", "hover", "point",
+                                "type", "key", "scroll", "window_action", "focus_app", "quit_app",
+                                "inspect_region", "clear_region", "full_screen", "write_notes",
+                                "wait", "wait_for_change", "draw", "clear_drawings",
+                                "explain", "annotate", "dismiss_overlays", "done",
+                            ],
+                        ],
+                        "done": ["type": "boolean", "description": "True when the user's current request is finished."],
+                        "speak": ["type": "string", "description": "Short visual status or reply (no em dashes)."],
+                        "x": ["type": "number", "description": "Exact image pixel X in 0..W."],
+                        "y": ["type": "number", "description": "Exact image pixel Y in 0..H."],
+                        "end_x": ["type": "number"],
+                        "end_y": ["type": "number"],
+                        "box": ["type": "array", "items": ["type": "number"], "description": "Tight [x1,y1,x2,y2] in image pixels."],
+                        "target": ["type": "string", "description": "Concise visible text label for fast 10ms OCR lock-on."],
+                        "refine": ["type": "boolean", "description": "Set true for icon-only crop zoom lock-on."],
+                        "button": ["type": "string", "enum": ["left", "right", "middle"]],
+                        "modifiers": ["type": "array", "items": ["type": "string"]],
+                        "text": ["type": "string"],
+                        "key": ["type": "string"],
+                        "keys": ["type": "array", "items": ["type": "string"]],
+                        "then_keys": ["type": "array", "items": ["type": "string"]],
+                        "scroll_dir": ["type": "string", "enum": ["down", "up", "left", "right", "page_down", "page_up", "top", "bottom"]],
+                        "scroll_dy": ["type": "number"],
+                        "scroll_dx": ["type": "number"],
+                        "window_preset": ["type": "string", "enum": ["maximize", "left_half", "right_half", "top_half", "bottom_half", "center", "wider", "narrower", "taller", "shorter"]],
+                        "app": ["type": "string"],
+                        "apps": ["type": "array", "items": ["type": "string"]],
+                        "sticky": ["type": "boolean"],
+                        "clear_region": ["type": "boolean"],
+                        "append": ["type": "boolean"],
+                        "seconds": ["type": "number"],
+                        "timeout_s": ["type": "number"],
+                        "wake_on_change": ["type": "boolean"],
+                        "duration_s": ["type": "number"],
+                        "shape": ["type": "string", "enum": ["circle", "ellipse", "rect", "highlight", "arrow", "line", "path"]],
+                        "shapes": ["type": "array", "items": ["type": "object"]],
+                        "radius": ["type": "number"],
+                        "rx": ["type": "number"],
+                        "ry": ["type": "number"],
+                        "width": ["type": "number"],
+                        "height": ["type": "number"],
+                        "points": ["type": "array", "items": ["type": "array", "items": ["type": "number"]]],
+                        "color": ["type": "string"],
+                        "stroke_width": ["type": "number"],
+                        "corner_radius": ["type": "number"],
+                        "filled": ["type": "boolean"],
+                        "dashed": ["type": "boolean"],
+                        "closed": ["type": "boolean"],
+                        "brackets": ["type": "boolean"],
+                        "label": ["type": "string"],
+                        "tag": ["type": "string"],
+                        "clear_existing": ["type": "boolean"],
+                        "dismiss_overlays": ["type": "array", "items": ["type": "string"]],
+                        "explain_prompt": ["type": "string"],
+                        "plan": ["type": "string"],
+                        "memory": ["type": "string"],
+                        "think": ["type": "string", "enum": ["none", "minimal", "low", "medium", "high", "max"]],
+                    ],
+                    "required": ["action", "done", "speak"],
+                ],
+            ],
+        ]]
+    }
+
+    /// Minimal, general-purpose Cloud tool-calling system prompt (100% static & KV-cached at token 0).
+    /// Uses native `helldive_action` tool calls so DeepSeek preserves full `reasoning_content` across turns.
+    private static let cloudToolSystemPrompt = """
+    You are Helldive, a silent macOS computer-use agent. You have no voice output; communicate with the user visually via on-screen annotation cards (`annotate` / `explain`), screen drawings (`draw`), or your brief `speak` status text.
+    Style rule: You are strictly forbidden from using em dashes (U+2014) anywhere in any text you write, type, or display (including `text`, `speak`, `label`, and annotation cards). Use commas, periods, colons, or regular hyphens instead.
+    Each turn provides live visual screenshots and objective system context.
+    Coordinates are exact image pixel integers (x in 0..W, y in 0..H) with (0,0) at top-left. Boxes are [x1,y1,x2,y2].
+    Always invoke the `helldive_action` tool with ONE action per turn (including `done` when finished). Always include `action`, `done`, and `speak`.
+
+    Key action notes:
+    - click | double_click | right_click | middle_click: set concise `target` (e.g. "Confirm squash and merge") for fast 10ms visual text lock-on, or `refine: true` for icon-only crop zoom.
+    - type: if x,y provided, clicks to focus before typing; optional `then_keys`.
+    - key: single `key` or chained `keys` like ["cmd+t","type:example.com","return"].
+    - focus_app / quit_app: launch, focus, or gracefully quit macOS apps by name.
+    - inspect_region / clear_region / full_screen: zoom into a sub-region box, zoom back out to the active window, or capture the full desktop.
+    - write_notes: persist structured notes to the external session scratchpad.
+    - wait / wait_for_change: passive wake-up timer up to 600s (`wake_on_change: true` wakes early on screen/box pixel change).
+    - draw / clear_drawings / annotate / explain / dismiss_overlays: visual callouts and drawings on screen.
+    """
 
     /// Minimal, general-purpose system prompt (~330 tokens, 100% KV-cached via `seedSystemPrefix()`).
-    /// Defines ONLY the coordinate space and available actions — ZERO scenario-specific prescriptions!
+    /// Defines ONLY the coordinate space and available actions (zero scenario-specific prescriptions).
     private static let systemPrompt = """
     You are Helldive, a silent macOS computer-use agent. You have no voice output; communicate with the user visually via on-screen annotation cards (`annotate` / `explain`), screen drawings (`draw`), or your brief `speak` status text.
     Style rule: You are strictly forbidden from using em dashes (U+2014) anywhere in any text you write, type, or display (including `text`, `speak`, `label`, and annotation cards). Use commas, periods, colons, or regular hyphens instead.
@@ -360,6 +492,7 @@ public actor QwenOllamaClient {
             }
         }
         self.hasSeededSystemPrefix = false
+        self.multimodalToolImageFallback = false
         DiagnosticsLog.log("BRAIN_CONFIG backend=\(backendKind.rawValue) model=\(model) ctx=\(self.numCtx) url=\(baseURL.absoluteString)")
     }
 
@@ -496,9 +629,262 @@ public actor QwenOllamaClient {
         isPrewarming = false
     }
 
-    /// Unified pure-context multi-turn step decision on oMLX `Inkling-2-Mini-oQ4e-mtp`.
-    /// Delivers real multi-turn visual history (previous frame + prior model JSON + objective result + live current frame)
-    /// and lets the model make 100% of decisions without harness overrides!
+    /// Builds the exact immutable append-only OpenAI/DeepSeek message array for Cloud native tool-calling mode.
+    /// Guarantees:
+    /// 1. Static `system` prompt at index 0 (100% KV-cached).
+    /// 2. Every historical turn replays its exact `sentObservationText` + retained `frameBase64` +
+    ///    untruncated `reasoning_content` + verbatim `tool_calls` without mutating any earlier byte.
+    /// 3. On multimodal-tool hosts (Ollama Cloud), step results + screenshots + live user voice updates
+    ///    are delivered inside `role: "tool"` so DeepSeek's interleaved-thinking loop never resets.
+    /// 4. Post-compaction `idx == 0` always re-anchors cleanly as `role: "user"` (never an orphaned `role: "tool"`).
+    public static func buildCloudToolMessages(
+        harnessContext: HarnessTurnContext,
+        observationHeader: String,
+        desktopWinLine: String?,
+        appProfileSummary: String,
+        activeOverlays: [OverlayAnnotation],
+        activeDrawings: [OverlayDrawing],
+        recentCompletedCommands: [(command: String, outcome: String)],
+        liveFrameBase64: String?,
+        multimodalToolMessages: Bool
+    ) -> (
+        messages: [[String: Any]],
+        sentObservationText: String,
+        sentToolResultText: String?,
+        reportedAppProfile: String?,
+        reportedVisibleWindows: String?
+    ) {
+        func imageOrTextContent(text: String, frameBase64: String?) -> Any {
+            if let b64 = frameBase64, !b64.isEmpty {
+                return [
+                    ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(b64)"]],
+                    ["type": "text", "text": text],
+                ] as [[String: Any]]
+            }
+            return text
+        }
+
+        func appendAssistantMessage(for turn: HarnessTurnRecord, to messages: inout [[String: Any]]) {
+            var asstMsg: [String: Any] = ["role": "assistant", "content": turn.assistantContent]
+            if !turn.assistantThinking.isEmpty {
+                asstMsg["reasoning_content"] = turn.assistantThinking
+            }
+            let tcs = turn.resolvedToolCalls
+            if !tcs.isEmpty {
+                asstMsg["tool_calls"] = tcs.map { tc -> [String: Any] in
+                    [
+                        "id": tc.id,
+                        "type": "function",
+                        "function": [
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                        ],
+                    ]
+                }
+            }
+            messages.append(asstMsg)
+        }
+
+        var messages: [[String: Any]] = [
+            ["role": "system", "content": Self.cloudToolSystemPrompt],
+        ]
+
+        // 1. Replay immutable historical turns 0..<N byte-for-byte
+        for (idx, turn) in harnessContext.recentTurns.enumerated() {
+            let prevTurn: HarnessTurnRecord? = (idx > 0) ? harnessContext.recentTurns[idx - 1] : nil
+            let prevToolCalls: [RecordedToolCall] = prevTurn?.resolvedToolCalls ?? []
+
+            let histText: String = {
+                if let saved = turn.sentObservationText, !saved.isEmpty {
+                    if idx == 0,
+                       let compacted = harnessContext.compactedContext, !compacted.isEmpty,
+                       !saved.contains("Compacted earlier session history:") {
+                        return "Goal: \(harnessContext.goal)\nCompacted earlier session history:\n\(compacted)\n\(saved)"
+                    }
+                    return saved
+                }
+                var lines: [String] = []
+                if idx == 0 {
+                    lines.append("Goal: \(harnessContext.goal)")
+                    if let compacted = harnessContext.compactedContext, !compacted.isEmpty {
+                        lines.append("Compacted earlier session history:\n\(compacted)")
+                    }
+                } else if let prev = prevTurn {
+                    lines.append("Result of Step \(prev.stepNumber): \(prev.resultSummary)")
+                }
+                if let um = turn.userMessage, !um.isEmpty {
+                    lines.append("User said: \"\(um)\"")
+                }
+                lines.append(turn.observationHeader)
+                return lines.joined(separator: "\n")
+            }()
+
+            if !prevToolCalls.isEmpty {
+                let primaryID = prevToolCalls[0].id
+                if multimodalToolMessages {
+                    messages.append([
+                        "role": "tool",
+                        "tool_call_id": primaryID,
+                        "content": imageOrTextContent(text: histText, frameBase64: turn.frameBase64),
+                    ])
+                    for extra in prevToolCalls.dropFirst() {
+                        messages.append([
+                            "role": "tool",
+                            "tool_call_id": extra.id,
+                            "content": "Skipped: only one GUI action executes per turn.",
+                        ])
+                    }
+                } else {
+                    let toolText = turn.sentToolResultText
+                        ?? "Result of Step \(prevTurn!.stepNumber): \(prevTurn!.resultSummary)"
+                    messages.append([
+                        "role": "tool",
+                        "tool_call_id": primaryID,
+                        "content": toolText,
+                    ])
+                    for extra in prevToolCalls.dropFirst() {
+                        messages.append([
+                            "role": "tool",
+                            "tool_call_id": extra.id,
+                            "content": "Skipped: only one GUI action executes per turn.",
+                        ])
+                    }
+                    messages.append([
+                        "role": "user",
+                        "content": imageOrTextContent(text: histText, frameBase64: turn.frameBase64),
+                    ])
+                }
+            } else {
+                messages.append([
+                    "role": "user",
+                    "content": imageOrTextContent(text: histText, frameBase64: turn.frameBase64),
+                ])
+            }
+
+            appendAssistantMessage(for: turn, to: &messages)
+        }
+
+        // 2. Build the live current observation turn (deduplicating unchanging static context blocks)
+        let lastTurn = harnessContext.recentTurns.last
+        let lastToolCalls = lastTurn?.resolvedToolCalls ?? []
+        let isAnchorTurn = harnessContext.recentTurns.isEmpty
+
+        var curLines: [String] = []
+        var sentToolResultText: String? = nil
+
+        if isAnchorTurn {
+            curLines.append("Goal: \(harnessContext.goal)")
+            if let compacted = harnessContext.compactedContext, !compacted.isEmpty {
+                curLines.append("Compacted earlier session history:\n\(compacted)")
+            }
+            if !recentCompletedCommands.isEmpty {
+                curLines.append("Recent commands: " + recentCompletedCommands.suffix(2).map { "\"\($0.command)\" -> \($0.outcome)" }.joined(separator: " | "))
+            }
+            if let plan = harnessContext.plan, !plan.isEmpty {
+                curLines.append("Plan: \(plan)")
+            }
+            if let memory = harnessContext.memory, !memory.isEmpty {
+                curLines.append("Memory: \(memory)")
+            }
+            if let notes = harnessContext.workspaceNotes, !notes.isEmpty {
+                curLines.append("Persistent workspace notes:\n\(notes)")
+            }
+        } else if let prev = lastTurn {
+            let resultLine = "Result of Step \(prev.stepNumber): \(prev.resultSummary)"
+            if multimodalToolMessages || lastToolCalls.isEmpty {
+                curLines.append(resultLine)
+            } else {
+                sentToolResultText = resultLine
+            }
+        }
+
+        if !harnessContext.liveUserMessages.isEmpty {
+            let joined = harnessContext.liveUserMessages.joined(separator: " | ")
+            curLines.append("User just said: \"\(joined)\"")
+        }
+
+        curLines.append(observationHeader)
+
+        var reportedVisibleWindows: String? = nil
+        if let dw = desktopWinLine, !dw.isEmpty, (isAnchorTurn || dw != harnessContext.lastReportedVisibleWindows) {
+            curLines.append(dw)
+            reportedVisibleWindows = dw
+        }
+
+        var reportedAppProfile: String? = nil
+        if !appProfileSummary.isEmpty, (isAnchorTurn || appProfileSummary != harnessContext.lastReportedAppProfile) {
+            curLines.append("Apps: \(appProfileSummary)")
+            reportedAppProfile = appProfileSummary
+        }
+
+        if let vp = harnessContext.activeViewportNote {
+            curLines.append(vp)
+        }
+        if let note = harnessContext.factualNote {
+            curLines.append(note)
+        }
+        if !activeOverlays.isEmpty {
+            let ov = activeOverlays.map { "\($0.tag):\"\($0.title.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
+            curLines.append("Active overlays: [\(ov)]")
+        }
+        if !activeDrawings.isEmpty {
+            let dr = activeDrawings.map { d -> String in
+                let lbl = (d.label?.isEmpty == false) ? ":\"\(d.label!.replacingOccurrences(of: "\"", with: "'"))\"" : ""
+                return "\(d.tag)(\(d.kind.rawValue)\(lbl))"
+            }.joined(separator: ", ")
+            curLines.append("Active drawings: [\(dr)]")
+        }
+
+        let currentTurnText = curLines.joined(separator: "\n")
+
+        if !lastToolCalls.isEmpty {
+            let primaryID = lastToolCalls[0].id
+            if multimodalToolMessages {
+                messages.append([
+                    "role": "tool",
+                    "tool_call_id": primaryID,
+                    "content": imageOrTextContent(text: currentTurnText, frameBase64: liveFrameBase64),
+                ])
+                for extra in lastToolCalls.dropFirst() {
+                    messages.append([
+                        "role": "tool",
+                        "tool_call_id": extra.id,
+                        "content": "Skipped: only one GUI action executes per turn.",
+                    ])
+                }
+            } else {
+                let toolText = sentToolResultText ?? "Result of Step \(lastTurn!.stepNumber): \(lastTurn!.resultSummary)"
+                sentToolResultText = toolText
+                messages.append([
+                    "role": "tool",
+                    "tool_call_id": primaryID,
+                    "content": toolText,
+                ])
+                for extra in lastToolCalls.dropFirst() {
+                    messages.append([
+                        "role": "tool",
+                        "tool_call_id": extra.id,
+                        "content": "Skipped: only one GUI action executes per turn.",
+                    ])
+                }
+                messages.append([
+                    "role": "user",
+                    "content": imageOrTextContent(text: currentTurnText, frameBase64: liveFrameBase64),
+                ])
+            }
+        } else {
+            messages.append([
+                "role": "user",
+                "content": imageOrTextContent(text: currentTurnText, frameBase64: liveFrameBase64),
+            ])
+        }
+
+        return (messages, currentTurnText, sentToolResultText, reportedAppProfile, reportedVisibleWindows)
+    }
+
+    /// Unified pure-context multi-turn step decision across Cloud (DeepSeek native tool calling + preserved
+    /// interleaved thinking + immutable KV-cached prefix), Local Ollama, and Local oMLX.
+    /// Lets the model make 100% of decisions without harness overrides.
     public func decideNextStep(
         harnessContext: HarnessTurnContext,
         axSnapshot: AXSnapshot,
@@ -507,7 +893,7 @@ public actor QwenOllamaClient {
         activeDrawings: [OverlayDrawing] = [],
         freshFrame: ScreenFrameSnapshot?,
         onThinkingUpdate: (@Sendable (String) -> Void)? = nil
-    ) async throws -> (decision: AgentDecision, metrics: LatencyMetrics, usedDisplay: DisplayGeometry, thinking: String, rawJSON: String, observationHeader: String) {
+    ) async throws -> (decision: AgentDecision, metrics: LatencyMetrics, usedDisplay: DisplayGeometry, thinking: String, rawJSON: String, observationHeader: String, artifact: StepTurnArtifact) {
         cancelActiveRequests()
         isBusyWithCommand = true
         defer { isBusyWithCommand = false }
@@ -549,58 +935,6 @@ public actor QwenOllamaClient {
         }()
         let observationHeader = "Step \(harnessContext.stepNumber)/\(harnessContext.stepBudget) | Active app: \(axSnapshot.appName)\(winTag)\(imgTag)\(cursorTag)"
 
-        // Assemble append-only immutable multi-turn conversation for >90% KV prefix cache hits:
-        // [system] -> [immutable prior turns 0..<N (text + assistant reasoning_content)] -> [live screenshot turn N]
-        // Historical turns NEVER mutate when voice updates arrive, apps switch, or viewports zoom!
-        var messages: [[String: Any]] = [
-            ["role": "system", "content": Self.systemPrompt],
-        ]
-
-        let totalPriorTurns = harnessContext.recentTurns.count
-        if totalPriorTurns > 0 {
-            for (idx, turn) in harnessContext.recentTurns.enumerated() {
-                var userLines: [String] = []
-                if idx == 0 {
-                    userLines.append("Goal: \(harnessContext.goal)")
-                    if let compacted = harnessContext.compactedContext, !compacted.isEmpty {
-                        userLines.append("Compacted earlier session history:\n\(compacted)")
-                    }
-                } else {
-                    let prev = harnessContext.recentTurns[idx - 1]
-                    userLines.append("Result of Step \(prev.stepNumber): \(prev.resultSummary)")
-                }
-                if let um = turn.userMessage, !um.isEmpty {
-                    userLines.append("User said: \"\(um)\"")
-                }
-                userLines.append(turn.observationHeader)
-                let turnText = userLines.joined(separator: "\n")
-
-                messages.append(["role": "user", "content": turnText])
-                var asstMsg: [String: Any] = ["role": "assistant", "content": turn.assistantJSON]
-                if !turn.assistantThinking.isEmpty {
-                    asstMsg["reasoning_content"] = turn.assistantThinking
-                }
-                messages.append(asstMsg)
-            }
-        }
-
-        // Current live observation turn
-        var curLines: [String] = []
-        if !harnessContext.liveUserMessages.isEmpty {
-            let joined = harnessContext.liveUserMessages.joined(separator: " | ")
-            curLines.append("User just said: \"\(joined)\"")
-        }
-        if harnessContext.recentTurns.isEmpty {
-            curLines.append("Goal: \(harnessContext.goal)")
-            if let compacted = harnessContext.compactedContext, !compacted.isEmpty {
-                curLines.append("Compacted earlier session history:\n\(compacted)")
-            }
-            if !recentTurns.isEmpty {
-                curLines.append("Recent commands: " + recentTurns.suffix(2).map { "\"\($0.command)\" -> \($0.outcome)" }.joined(separator: " | "))
-            }
-        } else if let lastTurn = harnessContext.recentTurns.last {
-            curLines.append("Result of Step \(lastTurn.stepNumber): \(lastTurn.resultSummary)")
-        }
         let desktopWindows = ScreenWatcher.visibleDesktopWindowsSummary(maxWindows: 5)
         let desktopWinLine: String? = {
             guard !desktopWindows.isEmpty else { return nil }
@@ -609,52 +943,130 @@ public actor QwenOllamaClient {
             }.joined(separator: " | ")
             return "Visible windows: \(summary)"
         }()
-        curLines.append(observationHeader)
-        if let dw = desktopWinLine {
-            curLines.append(dw)
-        }
-        curLines.append("Apps: \(appProfileSummary)")
-        if let plan = harnessContext.plan, !plan.isEmpty {
-            curLines.append("Plan: \(plan)")
-        }
-        if let memory = harnessContext.memory, !memory.isEmpty {
-            curLines.append("Memory: \(memory)")
-        }
-        if let notes = harnessContext.workspaceNotes, !notes.isEmpty {
-            curLines.append("Persistent workspace notes:\n\(notes)")
-        }
-        if let vp = harnessContext.activeViewportNote {
-            curLines.append(vp)
-        }
-        if let note = harnessContext.factualNote {
-            curLines.append(note)
-        }
-        if !activeOverlays.isEmpty {
-            let ov = activeOverlays.map { "\($0.tag):\"\($0.title.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
-            curLines.append("Active overlays: [\(ov)]")
-        }
-        if !activeDrawings.isEmpty {
-            let dr = activeDrawings.map { d -> String in
-                let lbl = (d.label?.isEmpty == false) ? ":\"\(d.label!.replacingOccurrences(of: "\"", with: "'"))\"" : ""
-                return "\(d.tag)(\(d.kind.rawValue)\(lbl))"
-            }.joined(separator: ", ")
-            curLines.append("Active drawings: [\(dr)]")
-        }
-        let currentTurnText = curLines.joined(separator: "\n")
 
-        if let frame {
-            if harnessContext.stepNumber == 1 {
-                cachedFrame = frame
-            }
-            messages.append([
-                "role": "user",
-                "content": [
-                    ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(frame.jpegBase64)"]],
-                    ["type": "text", "text": currentTurnText],
-                ],
-            ])
+        let useCloudNativeTools = (backendKind == .cloud)
+        var useMultimodalTools = useCloudNativeTools
+            && !multimodalToolImageFallback
+            && BrainBackendConfig.supportsMultimodalToolMessages(baseURL: baseURL, backendKind: backendKind)
+
+        if let frame, harnessContext.stepNumber == 1 {
+            cachedFrame = frame
+        }
+
+        var messages: [[String: Any]]
+        var sentObservationText: String
+        var sentToolResultText: String? = nil
+        var reportedAppProfile: String? = nil
+        var reportedVisibleWindows: String? = nil
+
+        if useCloudNativeTools {
+            let built = Self.buildCloudToolMessages(
+                harnessContext: harnessContext,
+                observationHeader: observationHeader,
+                desktopWinLine: desktopWinLine,
+                appProfileSummary: appProfileSummary,
+                activeOverlays: activeOverlays,
+                activeDrawings: activeDrawings,
+                recentCompletedCommands: recentTurns,
+                liveFrameBase64: frame?.jpegBase64,
+                multimodalToolMessages: useMultimodalTools
+            )
+            messages = built.messages
+            sentObservationText = built.sentObservationText
+            sentToolResultText = built.sentToolResultText
+            reportedAppProfile = built.reportedAppProfile
+            reportedVisibleWindows = built.reportedVisibleWindows
         } else {
-            messages.append(["role": "user", "content": currentTurnText])
+            // Local Ollama & Local oMLX path (compact text-only history for 8k-20k context windows)
+            messages = [["role": "system", "content": Self.systemPrompt]]
+            let totalPriorTurns = harnessContext.recentTurns.count
+            if totalPriorTurns > 0 {
+                for (idx, turn) in harnessContext.recentTurns.enumerated() {
+                    var userLines: [String] = []
+                    if idx == 0 {
+                        userLines.append("Goal: \(harnessContext.goal)")
+                        if let compacted = harnessContext.compactedContext, !compacted.isEmpty {
+                            userLines.append("Compacted earlier session history:\n\(compacted)")
+                        }
+                    } else {
+                        let prev = harnessContext.recentTurns[idx - 1]
+                        userLines.append("Result of Step \(prev.stepNumber): \(prev.resultSummary)")
+                    }
+                    if let um = turn.userMessage, !um.isEmpty {
+                        userLines.append("User said: \"\(um)\"")
+                    }
+                    userLines.append(turn.observationHeader)
+                    let turnText = userLines.joined(separator: "\n")
+
+                    messages.append(["role": "user", "content": turnText])
+                    var asstMsg: [String: Any] = ["role": "assistant", "content": turn.assistantJSON]
+                    if !turn.assistantThinking.isEmpty {
+                        asstMsg["reasoning_content"] = turn.assistantThinking
+                    }
+                    messages.append(asstMsg)
+                }
+            }
+
+            var curLines: [String] = []
+            if !harnessContext.liveUserMessages.isEmpty {
+                let joined = harnessContext.liveUserMessages.joined(separator: " | ")
+                curLines.append("User just said: \"\(joined)\"")
+            }
+            if harnessContext.recentTurns.isEmpty {
+                curLines.append("Goal: \(harnessContext.goal)")
+                if let compacted = harnessContext.compactedContext, !compacted.isEmpty {
+                    curLines.append("Compacted earlier session history:\n\(compacted)")
+                }
+                if !recentTurns.isEmpty {
+                    curLines.append("Recent commands: " + recentTurns.suffix(2).map { "\"\($0.command)\" -> \($0.outcome)" }.joined(separator: " | "))
+                }
+            } else if let lastTurn = harnessContext.recentTurns.last {
+                curLines.append("Result of Step \(lastTurn.stepNumber): \(lastTurn.resultSummary)")
+            }
+            curLines.append(observationHeader)
+            if let dw = desktopWinLine {
+                curLines.append(dw)
+            }
+            curLines.append("Apps: \(appProfileSummary)")
+            if let plan = harnessContext.plan, !plan.isEmpty {
+                curLines.append("Plan: \(plan)")
+            }
+            if let memory = harnessContext.memory, !memory.isEmpty {
+                curLines.append("Memory: \(memory)")
+            }
+            if let notes = harnessContext.workspaceNotes, !notes.isEmpty {
+                curLines.append("Persistent workspace notes:\n\(notes)")
+            }
+            if let vp = harnessContext.activeViewportNote {
+                curLines.append(vp)
+            }
+            if let note = harnessContext.factualNote {
+                curLines.append(note)
+            }
+            if !activeOverlays.isEmpty {
+                let ov = activeOverlays.map { "\($0.tag):\"\($0.title.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
+                curLines.append("Active overlays: [\(ov)]")
+            }
+            if !activeDrawings.isEmpty {
+                let dr = activeDrawings.map { d -> String in
+                    let lbl = (d.label?.isEmpty == false) ? ":\"\(d.label!.replacingOccurrences(of: "\"", with: "'"))\"" : ""
+                    return "\(d.tag)(\(d.kind.rawValue)\(lbl))"
+                }.joined(separator: ", ")
+                curLines.append("Active drawings: [\(dr)]")
+            }
+            sentObservationText = curLines.joined(separator: "\n")
+
+            if let frame {
+                messages.append([
+                    "role": "user",
+                    "content": [
+                        ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,\(frame.jpegBase64)"]],
+                        ["type": "text", "text": sentObservationText],
+                    ],
+                ])
+            } else {
+                messages.append(["role": "user", "content": sentObservationText])
+            }
         }
 
         // Let the model think freely: the SOLE controller on reasoning depth is `reasoning_effort` / Ollama `think`!
@@ -675,33 +1087,80 @@ public actor QwenOllamaClient {
             case .local: return 2048
             }
         }()
+        let activeTools: [[String: Any]]? = useCloudNativeTools ? Self.helldiveActionTools : nil
+        let parallelToolCallsFlag: Bool? = useCloudNativeTools ? false : nil
+
         var result: StreamResult
         var preservedThinking = ""
         do {
-            result = try await streamChat(
-                messages: messages,
-                reasoningEffort: effort,
-                thinkingBudget: nil,
-                maxTokens: maxTokens,
-                formatJSON: true,
-                maxThinkingChars: 0,
-                onThinkingUpdate: onThinkingUpdate
-            )
+            do {
+                result = try await streamChat(
+                    messages: messages,
+                    reasoningEffort: effort,
+                    thinkingBudget: nil,
+                    maxTokens: maxTokens,
+                    formatJSON: !useCloudNativeTools,
+                    maxThinkingChars: 0,
+                    tools: activeTools,
+                    parallelToolCalls: parallelToolCallsFlag,
+                    onThinkingUpdate: onThinkingUpdate
+                )
+            } catch let nsErr as NSError where useCloudNativeTools && useMultimodalTools && nsErr.code == 400 {
+                // Automatic safety net if an OpenAI-compatible host rejects image parts inside `role: "tool"`
+                DiagnosticsLog.log("CLOUD_TOOL_IMAGE_FALLBACK step=\(harnessContext.stepNumber) HTTP 400 -> retrying with split tool+user image messages")
+                multimodalToolImageFallback = true
+                useMultimodalTools = false
+                let rebuilt = Self.buildCloudToolMessages(
+                    harnessContext: harnessContext,
+                    observationHeader: observationHeader,
+                    desktopWinLine: desktopWinLine,
+                    appProfileSummary: appProfileSummary,
+                    activeOverlays: activeOverlays,
+                    activeDrawings: activeDrawings,
+                    recentCompletedCommands: recentTurns,
+                    liveFrameBase64: frame?.jpegBase64,
+                    multimodalToolMessages: false
+                )
+                messages = rebuilt.messages
+                sentObservationText = rebuilt.sentObservationText
+                sentToolResultText = rebuilt.sentToolResultText
+                reportedAppProfile = rebuilt.reportedAppProfile
+                reportedVisibleWindows = rebuilt.reportedVisibleWindows
+                result = try await streamChat(
+                    messages: messages,
+                    reasoningEffort: effort,
+                    thinkingBudget: nil,
+                    maxTokens: maxTokens,
+                    formatJSON: false,
+                    maxThinkingChars: 0,
+                    tools: activeTools,
+                    parallelToolCalls: parallelToolCallsFlag,
+                    onThinkingUpdate: onThinkingUpdate
+                )
+            }
             if result.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 preservedThinking = result.thinking.trimmingCharacters(in: .whitespacesAndNewlines)
-                DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] empty content (backend=\(backendKind.rawValue) finish=\(result.finishReason) rc=\(preservedThinking.count)) -> finalizing JSON WITH preserved reasoning!")
+                DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] empty content (backend=\(backendKind.rawValue) finish=\(result.finishReason) rc=\(preservedThinking.count)) -> finalizing action WITH preserved reasoning!")
                 throw ThinkingSpiralError.emptyContent
             }
         } catch is ThinkingSpiralError {
             onThinkingUpdate?("Finalizing decision…")
             var recoveryMessages = messages
+            let recoveryInstruction = useCloudNativeTools
+                ? "Now invoke the `\(Self.helldiveActionToolName)` tool with ONE action based on your reasoning above."
+                : "Now output ONLY the single valid JSON action object based on your reasoning above."
             if !preservedThinking.isEmpty {
                 let snippet = preservedThinking.count > 3000
                     ? "…" + String(preservedThinking.suffix(3000))
                     : preservedThinking
                 recoveryMessages.append([
                     "role": "user",
-                    "content": "Your reasoning for this turn:\n\(snippet)\n\nNow output ONLY the single valid JSON action object based on your reasoning above.",
+                    "content": "Your reasoning for this turn:\n\(snippet)\n\n\(recoveryInstruction)",
+                ])
+            } else {
+                recoveryMessages.append([
+                    "role": "user",
+                    "content": recoveryInstruction,
                 ])
             }
             let isOpenCode = BrainBackendConfig.isOpenCodeHost(baseURL)
@@ -710,8 +1169,10 @@ public actor QwenOllamaClient {
                 reasoningEffort: "none",
                 thinkingBudget: nil,
                 maxTokens: isOpenCode ? 900 : 420,
-                formatJSON: true,
+                formatJSON: !useCloudNativeTools,
                 maxThinkingChars: 0,
+                tools: activeTools,
+                parallelToolCalls: parallelToolCallsFlag,
                 onThinkingUpdate: nil
             )
             if rec.thinking.isEmpty && !preservedThinking.isEmpty {
@@ -737,15 +1198,32 @@ public actor QwenOllamaClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRaw = result.content.replacingOccurrences(of: "\n", with: " ")
         DiagnosticsLog.log(String(
-            format: "STEP[%d/%d] backend=%@ model=%@ effort=%@ turns=%d frame=#%llu (%dx%d) prompt=%d cached=%d load=%.0fms pe=%.0fms ttft=%.0fms total=%.0fms ev=%d tok/s=%.1f finish=%@ rc=%d raw=%@",
+            format: "STEP[%d/%d] backend=%@ model=%@ effort=%@ turns=%d frame=#%llu (%dx%d) prompt=%d cached=%d load=%.0fms pe=%.0fms ttft=%.0fms total=%.0fms ev=%d tok/s=%.1f finish=%@ tc=%d rc=%d raw=%@",
             harnessContext.stepNumber, harnessContext.stepBudget, backendKind.rawValue, model, effort, harnessContext.recentTurns.count, frame?.id ?? 0,
             frame?.width ?? 0, frame?.height ?? 0,
             result.metrics.promptTokens, result.cachedTokens, result.metrics.loadMs, result.metrics.promptEvalMs,
             result.metrics.ttftMs, result.metrics.totalMs, result.metrics.decodeTokens,
-            result.metrics.decodeTokPerSec, result.finishReason, result.metrics.thinkingChars, cleanRaw
+            result.metrics.decodeTokPerSec, result.finishReason, result.toolCalls.count, result.metrics.thinkingChars, cleanRaw
         ))
         if !cleanThink.isEmpty {
             DiagnosticsLog.log("THINK[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] \(cleanThink.prefix(360))")
+        }
+
+        func makeArtifact(from streamRes: StreamResult, finalThinking: String) -> StepTurnArtifact {
+            // Ensure every tool call has a non-empty ID for strict OpenAI/DeepSeek tool_call_id replay pairing
+            let normalizedTCs: [RecordedToolCall] = streamRes.toolCalls.enumerated().map { idx, tc in
+                let id = tc.id.isEmpty ? "call_step_\(harnessContext.stepNumber)_\(idx)" : tc.id
+                return RecordedToolCall(id: id, name: tc.name, arguments: tc.arguments)
+            }
+            return StepTurnArtifact(
+                sentObservationText: sentObservationText,
+                sentToolResultText: sentToolResultText,
+                assistantContent: streamRes.rawAssistantContent,
+                assistantThinking: finalThinking,
+                toolCalls: normalizedTCs,
+                reportedAppProfile: reportedAppProfile,
+                reportedVisibleWindows: reportedVisibleWindows
+            )
         }
 
         do {
@@ -753,15 +1231,24 @@ public actor QwenOllamaClient {
             if adaptedXML && result.metrics.recoveryNote == nil {
                 result.metrics.recoveryNote = "xml_adapted"
             }
-            return (decision, result.metrics, display, result.thinking, cleanRaw, observationHeader)
+            let artifact = makeArtifact(from: result, finalThinking: result.thinking)
+            return (decision, result.metrics, display, result.thinking, cleanRaw, observationHeader, artifact)
         } catch {
             DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] JSON parse fallback (backend=\(backendKind.rawValue) rawLen=\(result.content.count)) -> retrying once with preserved reasoning")
             var retryMessages = messages
+            let retryPrompt = useCloudNativeTools
+                ? "Invoke the `\(Self.helldiveActionToolName)` tool with ONE valid action."
+                : "Output ONLY ONE valid JSON action object (no extra text, no second JSON object)."
             if !cleanThink.isEmpty {
                 let snippet = cleanThink.count > 2400 ? "…" + String(cleanThink.suffix(2400)) : cleanThink
                 retryMessages.append([
                     "role": "user",
-                    "content": "Your reasoning for this turn:\n\(snippet)\n\nOutput ONLY ONE valid JSON action object (no extra text, no second JSON object).",
+                    "content": "Your reasoning for this turn:\n\(snippet)\n\n\(retryPrompt)",
+                ])
+            } else {
+                retryMessages.append([
+                    "role": "user",
+                    "content": retryPrompt,
                 ])
             }
             let isOpenCode = BrainBackendConfig.isOpenCodeHost(baseURL)
@@ -770,8 +1257,10 @@ public actor QwenOllamaClient {
                 reasoningEffort: "none",
                 thinkingBudget: nil,
                 maxTokens: isOpenCode ? 900 : 320,
-                formatJSON: true,
+                formatJSON: !useCloudNativeTools,
                 maxThinkingChars: 0,
+                tools: activeTools,
+                parallelToolCalls: parallelToolCallsFlag,
                 onThinkingUpdate: nil
             )
             retry.metrics.usedVisionCache = retry.cachedTokens > 250
@@ -783,7 +1272,8 @@ public actor QwenOllamaClient {
             DiagnosticsLog.log("STEP[\(harnessContext.stepNumber)/\(harnessContext.stepBudget)] RETRY raw=\(retryRaw)")
             let decision = try parseJSON(AgentDecision.self, from: retry.content)
             let finalThinking = result.thinking.isEmpty ? retry.thinking : result.thinking
-            return (decision, retry.metrics, display, finalThinking, retryRaw, observationHeader)
+            let artifact = makeArtifact(from: retry, finalThinking: finalThinking)
+            return (decision, retry.metrics, display, finalThinking, retryRaw, observationHeader, artifact)
         }
     }
 
@@ -810,7 +1300,7 @@ public actor QwenOllamaClient {
         for t in turnsToCompact {
             var block = "Step \(t.stepNumber) [\(t.observationHeader)]"
             if !t.assistantThinking.isEmpty {
-                block += "\n  Reasoning: \(t.assistantThinking.prefix(800))"
+                block += "\n  Reasoning: \(t.assistantThinking.prefix(2400))"
             }
             block += "\n  Action: \(t.assistantJSON)"
             block += "\n  Result: \(t.resultSummary)"
@@ -1094,7 +1584,9 @@ public actor QwenOllamaClient {
 
     private struct StreamResult {
         var content: String
+        var rawAssistantContent: String
         var thinking: String
+        var toolCalls: [RecordedToolCall]
         var finishReason: String
         var cachedTokens: Int
         var metrics: LatencyMetrics
@@ -1107,6 +1599,8 @@ public actor QwenOllamaClient {
         maxTokens: Int,
         formatJSON: Bool = true,
         maxThinkingChars: Int = 0,
+        tools: [[String: Any]]? = nil,
+        parallelToolCalls: Bool? = nil,
         onThinkingUpdate: (@Sendable (String) -> Void)? = nil
     ) async throws -> StreamResult {
         if backendKind == .ollama {
@@ -1125,6 +1619,8 @@ public actor QwenOllamaClient {
             maxTokens: maxTokens,
             formatJSON: formatJSON,
             maxThinkingChars: maxThinkingChars,
+            tools: tools,
+            parallelToolCalls: parallelToolCalls,
             onThinkingUpdate: onThinkingUpdate
         )
     }
@@ -1162,7 +1658,7 @@ public actor QwenOllamaClient {
                 "num_predict": maxTokens,
             ],
         ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
 
         let t0 = CFAbsoluteTimeGetCurrent()
         let bytes: URLSession.AsyncBytes
@@ -1290,6 +1786,7 @@ public actor QwenOllamaClient {
         }
         try Task.checkCancellation()
 
+        let rawAssistantContent = content
         if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            (!toolCallArgs.isEmpty || !toolCallName.isEmpty) {
             if let synthesized = Self.synthesizeJSONFromToolCall(name: toolCallName, arguments: toolCallArgs) {
@@ -1320,7 +1817,15 @@ public actor QwenOllamaClient {
             reasoningEffort: Self.normalizedOllamaEffortLabel(reasoningEffort, model: model),
             recoveryNote: recoveryNote
         )
-        return StreamResult(content: content, thinking: thinking, finishReason: finishReason, cachedTokens: cachedTokens, metrics: metrics)
+        return StreamResult(
+            content: content,
+            rawAssistantContent: rawAssistantContent,
+            thinking: thinking,
+            toolCalls: [],
+            finishReason: finishReason,
+            cachedTokens: cachedTokens,
+            metrics: metrics
+        )
     }
 
     /// Sanitizes `reasoning_effort` for OpenCode Go models whose supported effort enums vary per model
@@ -1419,6 +1924,8 @@ public actor QwenOllamaClient {
         maxTokens: Int,
         formatJSON: Bool = true,
         maxThinkingChars: Int = 0,
+        tools: [[String: Any]]? = nil,
+        parallelToolCalls: Bool? = nil,
         onThinkingUpdate: (@Sendable (String) -> Void)? = nil
     ) async throws -> StreamResult {
         let url = BrainBackendConfig.chatCompletionsURL(from: baseURL)
@@ -1443,6 +1950,12 @@ public actor QwenOllamaClient {
             "temperature": 0.05,
             "max_tokens": maxTokens,
         ]
+        if let tools, !tools.isEmpty {
+            payload["tools"] = tools
+            if let parallelToolCalls {
+                payload["parallel_tool_calls"] = parallelToolCalls
+            }
+        }
         if let sanitizedEffort = Self.sanitizedOpenAIReasoningEffort(reasoningEffort, model: model, isOpenCode: isOpenCode) {
             payload["reasoning_effort"] = sanitizedEffort
         }
@@ -1450,9 +1963,11 @@ public actor QwenOllamaClient {
             payload["thinking_budget"] = budget
         }
         // Note: Omit `response_format` because oMLX's VLM lane has no grammar compiler and falls back to
-        // injecting extra prompt tokens + logging warnings on every request; our system prompt already enforces JSON.
+        // injecting extra prompt tokens + logging warnings on every request.
+        // Always serialize with `.sortedKeys` so tool schemas & message dicts produce 100% deterministic
+        // byte prefixes across turns for maximum server-side KV cache hit rates.
         _ = formatJSON
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
 
         let t0 = CFAbsoluteTimeGetCurrent()
         let bytes: URLSession.AsyncBytes
@@ -1479,8 +1994,7 @@ public actor QwenOllamaClient {
         var content = ""
         var thinking = ""
         var finishReason = "unknown"
-        var toolCallName = ""
-        var toolCallArgs = ""
+        var streamedToolCalls: [Int: (id: String, name: String, arguments: String)] = [:]
         var recoveryNote: String? = nil
         var lastSnippetEmit = 0.0
         var promptTokens = 0
@@ -1518,17 +2032,29 @@ public actor QwenOllamaClient {
                             ?? (delta["reasoning"] as? String)
                             ?? ""
                         let ct = (delta["content"] as? String) ?? ""
-                        if let tcs = delta["tool_calls"] as? [[String: Any]], let firstTC = tcs.first {
-                            if let fn = firstTC["function"] as? [String: Any] {
-                                if let name = fn["name"] as? String, !name.isEmpty {
-                                    toolCallName.append(name)
+                        var sawToolDelta = false
+                        if let tcs = delta["tool_calls"] as? [[String: Any]] {
+                            for tc in tcs {
+                                let idx = (tc["index"] as? Int) ?? 0
+                                var entry = streamedToolCalls[idx] ?? (id: "", name: "", arguments: "")
+                                if let tcID = tc["id"] as? String, !tcID.isEmpty {
+                                    entry.id.append(tcID)
+                                    sawToolDelta = true
                                 }
-                                if let args = fn["arguments"] as? String, !args.isEmpty {
-                                    toolCallArgs.append(args)
+                                if let fn = tc["function"] as? [String: Any] {
+                                    if let name = fn["name"] as? String, !name.isEmpty {
+                                        entry.name.append(name)
+                                        sawToolDelta = true
+                                    }
+                                    if let args = fn["arguments"] as? String, !args.isEmpty {
+                                        entry.arguments.append(args)
+                                        sawToolDelta = true
+                                    }
                                 }
+                                streamedToolCalls[idx] = entry
                             }
                         }
-                        if ttftMs == nil, (!th.isEmpty || !ct.isEmpty || !toolCallName.isEmpty || !toolCallArgs.isEmpty) {
+                        if ttftMs == nil, (!th.isEmpty || !ct.isEmpty || sawToolDelta) {
                             ttftMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                         }
                         if !th.isEmpty {
@@ -1556,14 +2082,21 @@ public actor QwenOllamaClient {
         }
         try Task.checkCancellation()
 
-        // If a cloud model (e.g. deepseek-v4.1-flash on Ollama Cloud) emitted its JSON action inside `delta.tool_calls`
-        // instead of `delta.content`, synthesize the exact JSON object directly (saving an entire ~800ms retry round-trip!).
-        if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           (!toolCallArgs.isEmpty || !toolCallName.isEmpty) {
-            if let synthesized = Self.synthesizeJSONFromToolCall(name: toolCallName, arguments: toolCallArgs) {
-                DiagnosticsLog.log("TOOL_CALL_ADAPTED name=\(toolCallName) argsLen=\(toolCallArgs.count) -> 0-retry JSON")
+        let rawAssistantContent = content
+        let orderedToolCalls: [RecordedToolCall] = streamedToolCalls.keys.sorted().compactMap { idx in
+            guard let e = streamedToolCalls[idx], (!e.name.isEmpty || !e.arguments.isEmpty) else { return nil }
+            return RecordedToolCall(id: e.id, name: e.name, arguments: e.arguments)
+        }
+        let nativeToolsEnabled = (tools?.isEmpty == false)
+
+        // Decode primary tool call into action JSON while preserving `rawAssistantContent` & `orderedToolCalls` verbatim!
+        if let primary = orderedToolCalls.first {
+            if let synthesized = Self.synthesizeJSONFromToolCall(name: primary.name, arguments: primary.arguments) {
                 content = synthesized
-                recoveryNote = "tool_call_adapted"
+                if !nativeToolsEnabled {
+                    DiagnosticsLog.log("TOOL_CALL_ADAPTED name=\(primary.name) argsLen=\(primary.arguments.count) -> 0-retry JSON")
+                    recoveryNote = "tool_call_adapted"
+                }
             }
         }
 
@@ -1587,7 +2120,15 @@ public actor QwenOllamaClient {
             reasoningEffort: reasoningEffort,
             recoveryNote: recoveryNote
         )
-        return StreamResult(content: content, thinking: thinking, finishReason: finishReason, cachedTokens: cachedTokens, metrics: metrics)
+        return StreamResult(
+            content: content,
+            rawAssistantContent: rawAssistantContent,
+            thinking: thinking,
+            toolCalls: orderedToolCalls,
+            finishReason: finishReason,
+            cachedTokens: cachedTokens,
+            metrics: metrics
+        )
     }
 
     /// Adapts an OpenAI `delta.tool_calls` emission (`name` + `arguments` JSON) back into our unified action JSON.
@@ -1616,7 +2157,7 @@ public actor QwenOllamaClient {
            let data = trimmedArgs.data(using: .utf8),
            var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let existingAction = (obj["action"] as? String)?.lowercased()
-            if existingAction == nil || existingAction == "action" {
+            if existingAction == nil || existingAction == "action" || existingAction == Self.helldiveActionToolName {
                 let loweredName = trimmedName.lowercased()
                 if validActions.contains(loweredName) {
                     obj["action"] = loweredName
@@ -1668,7 +2209,11 @@ public actor QwenOllamaClient {
                     obj["action"] = "done"
                 }
             }
-            if let out = try? JSONSerialization.data(withJSONObject: obj),
+            // Reject empty/action-less tool arguments (e.g. name="action", args="{}") so recovery preserves thinking cleanly
+            guard let finalAction = obj["action"] as? String, !finalAction.isEmpty else {
+                return nil
+            }
+            if let out = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
                let str = String(data: out, encoding: .utf8) {
                 return str
             }

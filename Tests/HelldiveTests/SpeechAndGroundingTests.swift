@@ -686,4 +686,279 @@ struct HarnessSpeedAndReliabilityTests {
         #expect(harness.activeSession?.id == session.id)
         #expect(harness.pausedSession == nil)
     }
+
+    @Test("Cloud native tool-calling preserves verbatim untruncated reasoning, tool_calls, screenshots, and 100% byte-identical KV prefix across turns")
+    func cloudToolModePreservesReasoningAndKVCachePrefix() throws {
+        // Host capability detection
+        #expect(BrainBackendConfig.supportsMultimodalToolMessages(baseURL: URL(string: "https://ollama.com")!, backendKind: .cloud) == true)
+        #expect(BrainBackendConfig.supportsMultimodalToolMessages(baseURL: URL(string: "https://opencode.ai/zen/go/v1")!, backendKind: .cloud) == false)
+        #expect(BrainBackendConfig.shouldRetainHistoricalFrames(backendKind: .cloud, contextWindowTokens: 400_000) == true)
+        #expect(BrainBackendConfig.shouldRetainHistoricalFrames(backendKind: .ollama, contextWindowTokens: 20_480) == false)
+        #expect(BrainBackendConfig.shouldRetainHistoricalFrames(backendKind: .local, contextWindowTokens: 8_192) == false)
+
+        // Empty `{}` tool call arguments must return nil (prevents 17-step json_retry regressions!)
+        #expect(QwenOllamaClient.synthesizeJSONFromToolCall(name: "action", arguments: "{}") == nil)
+        #expect(QwenOllamaClient.synthesizeJSONFromToolCall(name: "helldive_action", arguments: "{}") == nil)
+        let validTool = QwenOllamaClient.synthesizeJSONFromToolCall(
+            name: "helldive_action",
+            arguments: #"{"action":"scroll","done":false,"scroll_dir":"down","speak":"Scrolling down.","x":250,"y":280}"#
+        )
+        #expect(validTool != nil)
+
+        let session = HarnessSession(goal: "Check Bambu Studio plates", defaultReasoningEffort: "high")
+        let longReasoning1 = "OBSERVED_PLATE_1_01_DRIVE_STL " + String(repeating: "detailed analysis ", count: 220) // > 4000 chars (must NOT truncate!)
+        let longReasoning2 = "OBSERVED_PLATE_2_02_FORK_AND_PLATE_3 " + String(repeating: "more analysis ", count: 220)
+        let rawArgs1 = #"{"x":250,"y":280,"action":"scroll","scroll_dir":"down","done":false,"speak":"Scrolling."}"#
+        let rawArgs2 = #"{"x":18,"y":292,"action":"click","done":false,"speak":"Expanding Plate 3."}"#
+
+        // Turn 1
+        session.stepCount = 1
+        let ctx1 = session.buildTurnContext()
+        let b1 = QwenOllamaClient.buildCloudToolMessages(
+            harnessContext: ctx1,
+            observationHeader: "Step 1/120 | Active app: Bambu Studio | Image: 660x386 px",
+            desktopWinLine: "Visible windows: Bambu Studio (\"* Untitled\")",
+            appProfileSummary: "Bambu Studio, Google Chrome",
+            activeOverlays: [],
+            activeDrawings: [],
+            recentCompletedCommands: [],
+            liveFrameBase64: "FRAME_BASE64_STEP_1",
+            multimodalToolMessages: true
+        )
+        #expect(b1.messages.count == 2) // [system, user]
+        #expect(b1.reportedAppProfile == "Bambu Studio, Google Chrome")
+        #expect(b1.reportedVisibleWindows == "Visible windows: Bambu Studio (\"* Untitled\")")
+        let bytes1 = try JSONSerialization.data(withJSONObject: b1.messages, options: [.sortedKeys])
+
+        let art1 = StepTurnArtifact(
+            sentObservationText: b1.sentObservationText,
+            sentToolResultText: b1.sentToolResultText,
+            assistantContent: "",
+            assistantThinking: longReasoning1,
+            toolCalls: [RecordedToolCall(id: "call_t1", name: "helldive_action", arguments: rawArgs1)],
+            reportedAppProfile: b1.reportedAppProfile,
+            reportedVisibleWindows: b1.reportedVisibleWindows
+        )
+        session.appendTurn(
+            stepNumber: 1,
+            observationHeader: "Step 1/120 | Active app: Bambu Studio | Image: 660x386 px",
+            frameBase64: "FRAME_BASE64_STEP_1",
+            assistantThinking: longReasoning1,
+            assistantJSON: rawArgs1,
+            resultSummary: "Executed scroll (Scrolled down): visual change detected (global=0.042).",
+            hadVisualChange: true,
+            artifact: art1,
+            retainFrame: true,
+            maxThinkingHistoryChars: 0
+        )
+        #expect(session.turnHistory[0].assistantThinking == longReasoning1) // 100% untruncated!
+        #expect(session.turnHistory[0].frameBase64 == "FRAME_BASE64_STEP_1")
+
+        // Turn 2 (with live user speech delivered inside role:"tool" to keep interleaved thinking intact!)
+        session.stepCount = 2
+        session.enqueueUserMessage("Also check Plate 3")
+        let ctx2 = session.buildTurnContext(liveUserMessages: session.drainPendingUserMessages())
+        let b2 = QwenOllamaClient.buildCloudToolMessages(
+            harnessContext: ctx2,
+            observationHeader: "Step 2/120 | Active app: Bambu Studio | Image: 660x386 px",
+            desktopWinLine: "Visible windows: Bambu Studio (\"* Untitled\")", // unchanged -> deduplicated!
+            appProfileSummary: "Bambu Studio, Google Chrome",               // unchanged -> deduplicated!
+            activeOverlays: [],
+            activeDrawings: [],
+            recentCompletedCommands: [],
+            liveFrameBase64: "FRAME_BASE64_STEP_2",
+            multimodalToolMessages: true
+        )
+        #expect(b2.messages.count == 4) // [system, user1, assistant1, tool1]
+        #expect(b2.reportedAppProfile == nil)
+        #expect(b2.reportedVisibleWindows == nil)
+        #expect((b2.messages[3]["role"] as? String) == "tool")
+        #expect((b2.messages[3]["tool_call_id"] as? String) == "call_t1")
+        // Verify messages[0..<2] are 100% BYTE-FOR-BYTE IDENTICAL to Turn 1!
+        let prefix2Bytes = try JSONSerialization.data(withJSONObject: Array(b2.messages.prefix(2)), options: [.sortedKeys])
+        #expect(prefix2Bytes == bytes1)
+        // Verify assistant1 preserves FULL verbatim reasoning_content + verbatim raw arguments
+        #expect((b2.messages[2]["reasoning_content"] as? String) == longReasoning1)
+        let tcArr = b2.messages[2]["tool_calls"] as? [[String: Any]]
+        #expect((tcArr?.first?["id"] as? String) == "call_t1")
+        #expect(((tcArr?.first?["function"] as? [String: Any])?["arguments"] as? String) == rawArgs1)
+
+        let bytes2 = try JSONSerialization.data(withJSONObject: b2.messages, options: [.sortedKeys])
+        let art2 = StepTurnArtifact(
+            sentObservationText: b2.sentObservationText,
+            sentToolResultText: b2.sentToolResultText,
+            assistantContent: "",
+            assistantThinking: longReasoning2,
+            toolCalls: [
+                RecordedToolCall(id: "call_t2_a", name: "helldive_action", arguments: rawArgs2),
+                RecordedToolCall(id: "call_t2_b", name: "helldive_action", arguments: rawArgs2), // extra parallel tool call safety check
+            ],
+            reportedAppProfile: b2.reportedAppProfile,
+            reportedVisibleWindows: b2.reportedVisibleWindows
+        )
+        session.appendTurn(
+            stepNumber: 2,
+            observationHeader: "Step 2/120 | Active app: Bambu Studio | Image: 660x386 px",
+            frameBase64: "FRAME_BASE64_STEP_2",
+            assistantThinking: longReasoning2,
+            assistantJSON: rawArgs2,
+            resultSummary: "Executed click (Expanding Plate 3).",
+            hadVisualChange: true,
+            artifact: art2,
+            retainFrame: true,
+            maxThinkingHistoryChars: 0
+        )
+
+        // Turn 3
+        session.stepCount = 3
+        let ctx3 = session.buildTurnContext()
+        let b3 = QwenOllamaClient.buildCloudToolMessages(
+            harnessContext: ctx3,
+            observationHeader: "Step 3/120 | Active app: Bambu Studio | Image: 660x386 px",
+            desktopWinLine: "Visible windows: Bambu Studio (\"* Untitled\")",
+            appProfileSummary: "Bambu Studio, Google Chrome",
+            activeOverlays: [],
+            activeDrawings: [],
+            recentCompletedCommands: [],
+            liveFrameBase64: "FRAME_BASE64_STEP_3",
+            multimodalToolMessages: true
+        )
+        // [system, user1, asst1, tool1, asst2, tool2_primary, tool2_extra_skipped]
+        #expect(b3.messages.count == 7)
+        let prefix3Bytes = try JSONSerialization.data(withJSONObject: Array(b3.messages.prefix(4)), options: [.sortedKeys])
+        #expect(prefix3Bytes == bytes2) // 100% byte-identical prefix across Turn 2 -> Turn 3!
+        #expect((b3.messages[5]["tool_call_id"] as? String) == "call_t2_a")
+        #expect((b3.messages[6]["tool_call_id"] as? String) == "call_t2_b")
+    }
+
+    @Test("Compaction triggers on retained image byte budget and re-anchors post-compaction history cleanly with role:user")
+    func compactionReAnchorsToolChainWithoutOrphanedToolMessage() {
+        let session = HarnessSession(goal: "Inspect all lower leg plates", defaultReasoningEffort: "high")
+        session.updateWorkspaceNotes("01-drive, 02-fork confirmed", append: false)
+        let dummyFrame = String(repeating: "A", count: 2000)
+
+        for i in 1...10 {
+            session.stepCount = i
+            let art = StepTurnArtifact(
+                sentObservationText: "Result of Step \(i - 1): ok\nStep \(i)/120 | Active app: Bambu Studio",
+                assistantContent: "",
+                assistantThinking: "Thinking step \(i)",
+                toolCalls: [RecordedToolCall(id: "call_\(i)", name: "helldive_action", arguments: #"{"action":"scroll","done":false,"speak":"s"}"#)]
+            )
+            session.appendTurn(
+                stepNumber: i,
+                observationHeader: "Step \(i)/120 | Active app: Bambu Studio",
+                frameBase64: dummyFrame,
+                assistantThinking: "Thinking step \(i)",
+                assistantJSON: #"{"action":"scroll","done":false,"speak":"s"}"#,
+                resultSummary: "Scrolled down.",
+                hadVisualChange: true,
+                artifact: art,
+                retainFrame: true,
+                maxThinkingHistoryChars: 0
+            )
+        }
+
+        // Retained bytes = 10 * 2000 = 20_000 -> triggers compaction when cap is 15_000 even if promptTokens == 0!
+        #expect(session.retainedFrameBase64Bytes == 20_000)
+        #expect(session.needsCompaction(thresholdTokens: 400_000, maxRetainedImageBytes: 15_000) == true)
+
+        let oldTurns = session.oldestTurnsForCompaction(keepRecent: 4)
+        #expect(oldTurns.count == 6)
+        session.applyCompaction(summary: "Steps 1-6: confirmed Plate 1 and Plate 2.", compactedCount: oldTurns.count)
+        #expect(session.turnHistory.count == 4)
+        #expect(session.retainedFrameBase64Bytes == 8_000)
+        #expect(session.compactedContext?.contains("01-drive, 02-fork confirmed") == true)
+
+        // Post-compaction messages MUST start with [system, user (NOT orphaned role:tool!), assistant, tool, ...]
+        session.stepCount = 11
+        let ctx = session.buildTurnContext()
+        let built = QwenOllamaClient.buildCloudToolMessages(
+            harnessContext: ctx,
+            observationHeader: "Step 11/120 | Active app: Bambu Studio",
+            desktopWinLine: "Visible windows: Bambu Studio",
+            appProfileSummary: "Bambu Studio",
+            activeOverlays: [],
+            activeDrawings: [],
+            recentCompletedCommands: [],
+            liveFrameBase64: "FRAME_11",
+            multimodalToolMessages: true
+        )
+        #expect((built.messages[0]["role"] as? String) == "system")
+        #expect((built.messages[1]["role"] as? String) == "user")
+        #expect((built.messages[2]["role"] as? String) == "assistant")
+        #expect((built.messages[3]["role"] as? String) == "tool")
+        #expect((built.messages[3]["tool_call_id"] as? String) == "call_7")
+    }
+
+    @Test("Live Cloud DeepSeek native tool-calling preserves reasoning & hits KV cache end-to-end (opt-in via HELLDIVE_LIVE_CLOUD_CACHE_TEST=1)")
+    func liveCloudDeepSeekReasoningAndKVCache() async throws {
+        guard ProcessInfo.processInfo.environment["HELLDIVE_LIVE_CLOUD_CACHE_TEST"] == "1" else { return }
+        let cfg = BrainBackendConfig.load()
+        guard cfg.isCloud,
+              let urlStr = cfg.baseURL, let baseURL = URL(string: urlStr),
+              let apiKey = cfg.apiKey, let model = cfg.model else { return }
+
+        let client = QwenOllamaClient(
+            baseURL: baseURL,
+            apiKey: apiKey,
+            model: model,
+            backendKind: .cloud,
+            numCtx: cfg.effectiveContextWindowTokens
+        )
+        let session = HarnessSession(
+            goal: "Remember codeword SOLARIS_902 in your thinking, scroll down once, then report both the codeword and what you saw.",
+            defaultReasoningEffort: "low"
+        )
+        let disp = DisplayGeometry(displayID: CGMainDisplayID(), quartzBounds: CGRect(x: 0, y: 0, width: 660, height: 386), scaleFactor: 2.0, imagePixelSize: CGSize(width: 660, height: 386))
+        let ax = AXSnapshot(timestamp: Date(), appName: "Bambu Studio", pid: 1, bundleID: "com.bambulab.bambu-studio", windowTitle: "* Untitled", windowFrame: disp.quartzBounds, caretFrame: nil, mousePosition: CGPoint(x: 100, y: 100), elements: [], captureLatencyMs: 1.0)
+
+        let img1Path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Helldive-runs/20261221-072832-F36D37/step-102-scroll.jpg")
+        let img2Path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Helldive-runs/20261221-072832-F36D37/step-103-scroll.jpg")
+        let b64_1 = (try? Data(contentsOf: img1Path).base64EncodedString()) ?? ""
+        let b64_2 = (try? Data(contentsOf: img2Path).base64EncodedString()) ?? ""
+        let frame1 = b64_1.isEmpty ? nil : ScreenFrameSnapshot(id: 1, timestamp: Date(), display: disp, jpegBase64: b64_1, cgImage: nil, width: 660, height: 386, byteCount: b64_1.count, encodeLatencyMs: 1, changedFraction: 1)
+        let frame2 = b64_2.isEmpty ? nil : ScreenFrameSnapshot(id: 2, timestamp: Date(), display: disp, jpegBase64: b64_2, cgImage: nil, width: 660, height: 386, byteCount: b64_2.count, encodeLatencyMs: 1, changedFraction: 1)
+
+        // Step 1
+        session.stepCount = 1
+        let out1 = try await client.decideNextStep(
+            harnessContext: session.buildTurnContext(),
+            axSnapshot: ax,
+            appProfileSummary: "Bambu Studio",
+            activeOverlays: [],
+            freshFrame: frame1
+        )
+        #expect(!out1.artifact.toolCalls.isEmpty)
+        #expect(out1.metrics.recoveryNote == nil)
+        session.appendTurn(
+            stepNumber: 1,
+            observationHeader: out1.observationHeader,
+            frameBase64: frame1?.jpegBase64,
+            assistantThinking: out1.thinking,
+            assistantJSON: out1.rawJSON,
+            resultSummary: "Executed scroll (Scrolled down): visual change detected (global=0.042).",
+            hadVisualChange: true,
+            artifact: out1.artifact,
+            retainFrame: true,
+            maxThinkingHistoryChars: 0
+        )
+
+        // Step 2
+        session.stepCount = 2
+        session.enqueueUserMessage("Now call done and state your Step 1 codeword plus the filenames visible across both screenshots.")
+        let out2 = try await client.decideNextStep(
+            harnessContext: session.buildTurnContext(liveUserMessages: session.drainPendingUserMessages()),
+            axSnapshot: ax,
+            appProfileSummary: "Bambu Studio",
+            activeOverlays: [],
+            freshFrame: frame2
+        )
+        #expect(!out2.artifact.toolCalls.isEmpty)
+        #expect(out2.metrics.recoveryNote == nil)
+        #expect(out2.metrics.cachedTokens >= 512)
+        let speak2 = out2.decision.speak ?? out2.rawJSON
+        #expect(speak2.contains("SOLARIS_902"))
+        print("LIVE_SWIFT_VERIFY T1: p=\(out1.metrics.promptTokens) c=\(out1.metrics.cachedTokens) rc=\(out1.thinking.count) tc=\(out1.artifact.toolCalls.first?.name ?? "nil") | T2: p=\(out2.metrics.promptTokens) c=\(out2.metrics.cachedTokens) (\(String(format: "%.1f", Double(out2.metrics.cachedTokens) * 100.0 / Double(max(out2.metrics.promptTokens, 1))))%) speak=\(speak2)")
+    }
 }
